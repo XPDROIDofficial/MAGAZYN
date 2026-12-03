@@ -541,11 +541,11 @@ I18N["pl"].update({
     "ptpl.edit_prompt": "Nowa treść szablonu '{name}':", "ptpl.delete_confirm": "Usunąć szablon '{name}'?",
     "email.no_password": "Brak hasła SMTP w config.json — uzupełnij sekcję SMTP (password), aby wysyłać raporty.",
     "kpi.capital": "Zamrożony kapitał",
-    "alt.title": "Kody zamienne (alternatywne kody kreskowe)",
+    "alt.title": "Zamienniki",
     "alt.select": "Zaznacz część w tabeli stanu magazynowego.",
-    "alt.prompt": "Część: {code} — {name}\nPodaj kody zamienne rozdzielone przecinkiem:",
+    "alt.prompt": "Część: {code} — {name}\nPodaj zamienniki rozdzielone przecinkiem:",
     "alt.csv_hint": "Przykład: 5901234567890, ABC-123, XYZ999",
-    "alt.saved": "Zapisano kody zamienne dla {code}.",
+    "alt.saved": "Zapisano zamienniki dla {code}.",
     "res.title": "Rezerwacje serwisowe (PV/REP)",
     "res.repair_nr": "Nr naprawy (PV/REP):",
     "res.created": "Utworzono rezerwację {pv}: {code} × {qty} szt.",
@@ -583,8 +583,8 @@ I18N["pl"].update({
     "issuepdf.sign_prepared": "Sporządził",
     "issuepdf.need_fpdf": "Zainstaluj pakiet 'fpdf2' (pip install fpdf2).",
     "lowstock.reserved": "⚠ Zarezerwowane pod naprawy: {n} szt. (stan dostępny jest mniejszy!)",
-    "lowstock.alt_codes": "Stany pod kodami zamiennymi:",
-    "gsearch.alt_of": "(zamienny {code})",
+    "lowstock.alt_codes": "Stany pod zamiennikami:",
+    "gsearch.alt_of": "(zamiennik {code})",
     "report.abc": "Analiza ABC",
     "report.pdf_pro": "Eksport PDF (dokument)",
     "common.nolib": "Brak biblioteki fpdf2",
@@ -686,9 +686,9 @@ I18N["en"].update({
     "kpi.capital": "Frozen capital",
     "alt.title": "Alternative barcodes",
     "alt.select": "Select a part in the stock table.",
-    "alt.prompt": "Part: {code} — {name}\nEnter alternative barcodes separated by commas:",
+    "alt.prompt": "Part: {code} — {name}\nEnter substitutes separated by commas:",
     "alt.csv_hint": "Example: 5901234567890, ABC-123, XYZ999",
-    "alt.saved": "Alternative barcodes saved for {code}.",
+    "alt.saved": "Substitutes saved for {code}.",
     "res.title": "Service reservations (PV/REP)",
     "res.repair_nr": "Repair no. (PV/REP):",
     "res.created": "Reservation created {pv}: {code} × {qty}",
@@ -726,7 +726,7 @@ I18N["en"].update({
     "issuepdf.sign_prepared": "Prepared by",
     "issuepdf.need_fpdf": "Install the 'fpdf2' package (pip install fpdf2).",
     "lowstock.reserved": "⚠ Reserved for repairs: {n} pcs. (available stock is lower!)",
-    "lowstock.alt_codes": "Stock under alternative barcodes:",
+    "lowstock.alt_codes": "Stock under substitutes:",
     "gsearch.alt_of": "(alt. of {code})",
     "report.abc": "ABC analysis",
     "report.pdf_pro": "PDF export (document)",
@@ -829,9 +829,9 @@ I18N["es"].update({
     "kpi.capital": "Capital inmovilizado",
     "alt.title": "Códigos de barras alternativos",
     "alt.select": "Seleccione una pieza en la tabla de existencias.",
-    "alt.prompt": "Pieza: {code} — {name}\nIntroduzca los códigos alternativos separados por comas:",
+    "alt.prompt": "Pieza: {code} — {name}\nIntroduzca los sustitutos separados por comas:",
     "alt.csv_hint": "Ejemplo: 5901234567890, ABC-123, XYZ999",
-    "alt.saved": "Códigos alternativos guardados para {code}.",
+    "alt.saved": "Sustitutos guardados para {code}.",
     "res.title": "Reservas de servicio (PV/REP)",
     "res.repair_nr": "N.º de reparación (PV/REP):",
     "res.created": "Reserva creada {pv}: {code} × {qty}",
@@ -869,7 +869,7 @@ I18N["es"].update({
     "issuepdf.sign_prepared": "Elaborado por",
     "issuepdf.need_fpdf": "Instale el paquete 'fpdf2' (pip install fpdf2).",
     "lowstock.reserved": "⚠ Reservadas para reparaciones: {n} ud. (¡el stock disponible es menor!)",
-    "lowstock.alt_codes": "Existencias bajo códigos alternativos:",
+    "lowstock.alt_codes": "Existencias bajo sustitutos:",
     "gsearch.alt_of": "(alternativo de {code})",
     "report.abc": "Análisis ABC",
     "report.pdf_pro": "Exportar PDF (documento)",
@@ -2873,6 +2873,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         if len(r) > 13 and str(r[13]).strip():
                             alt_list = [a.strip().replace(" ", "").upper()
                                         for a in str(r[13]).split(",") if a.strip()]
+                        zam_val = str(r[9]).strip().replace(" ", "").upper() if len(r) > 9 else ""
+                        if zam_val and zam_val != clean_code and zam_val not in alt_list:
+                            alt_list.append(zam_val)
+                        if not zam_val and alt_list:
+                            zam_val = alt_list[0]
 
                         stocks = {}
                         for wh_name, wh_info in WAREHOUSES.items():
@@ -2894,7 +2899,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                 "net": net_val,
                                 "gross": gross_val,
                                 "alts": alt_list,
-                                "zamiennik": (str(r[9]).strip().replace(" ", "").upper() if len(r) > 9 else ""),
+                                "zamiennik": zam_val,
                             }
             for c_code, p_info in new_products_db.items():
                 sqlite_upsert_part(c_code, p_info, req_stok=self.stok_wymagane_dict.get(c_code, 0))
@@ -3400,7 +3405,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         tb.Label(win, text=f"Pozycje do zamówienia ({len(shopping_items)} szt.):", font=("Arial", 13, "bold")).pack(pady=10)
 
-        cols = ("Lp.", "Kod części", "Nazwa części", "Stok", "Mag. Główny", "Inne magazyny", "Wymagane", "Do zamówienia", "Kody zamienne")
+        cols = ("Lp.", "Kod części", "Nazwa części", "Stok", "Mag. Główny", "Inne magazyny", "Wymagane", "Do zamówienia", "Zamienniki")
         tree = tb.Treeview(win, columns=cols, show="headings", height=16)
         widths = [40, 125, 270, 55, 80, 85, 80, 95, 135]
         for c, w in zip(cols, widths):
@@ -4641,7 +4646,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         tb.Button(
             top_bar,
-            text="Kody zamienne",
+            text="Zamienniki",
             command=self.edit_selected_stan_alt_codes,
             bootstyle="secondary-outline",
         ).pack(side=tk.RIGHT, padx=4)
@@ -4653,12 +4658,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             bootstyle="warning-outline",
         ).pack(side=tk.RIGHT, padx=4)
 
-        cols = ("Kod", "Nazwa części", "STOK", "MAGAZYN", "S2I3", "SPR", "SUMA", "Wym. STOK", "Lokalizacje", "Kody zamienne")
+        cols = ("Kod", "Nazwa części", "STOK", "MAGAZYN", "S2I3", "SPR", "SUMA", "Wym. STOK", "Lokalizacje", "Zamienniki")
         self.tree_stan = tb.Treeview(self.tab_stan, columns=cols, show="headings", height=22)
         widths = [130, 300, 70, 85, 70, 70, 75, 85, 210, 150]
         for c, w in zip(cols, widths):
             self.tree_stan.heading(c, text=c, command=lambda col=c: self.sort_stan_column(col))
-            self.tree_stan.column(c, width=w, anchor="w" if c in ("Nazwa części", "Lokalizacje", "Kody zamienne") else "center")
+            self.tree_stan.column(c, width=w, anchor="w" if c in ("Nazwa części", "Lokalizacje", "Zamienniki") else "center")
 
         sb = tb.Scrollbar(self.tab_stan, orient="vertical", command=self.tree_stan.yview)
         self.tree_stan.configure(yscrollcommand=sb.set)
@@ -4962,7 +4967,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Button(top_bar, text="Kreator szablonów...", command=open_kreator,
                   bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
         tb.Label(top_bar, text="Treść:").pack(side=tk.LEFT, padx=(16, 0))
-        for txt, val in (("Numer części", "numer"), ("Numer zamienny", "zamienny"), ("Oba", "oba")):
+        for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(top_bar, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=4)
 
         preview_frame = tb.LabelFrame(win, text="Podgląd na żywo (Taśma DK-22212 62 mm)", padding=8)
@@ -5716,7 +5721,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         l_bar.pack(fill=tk.X, pady=(0, 6))
         tb.Button(l_bar, text="Edytuj minimum zaznaczonej pozycji", command=self._edit_req_from_tree, bootstyle="warning").pack(side=tk.LEFT)
 
-        cols_req = ("Kod", "Nazwa części", "Dostępne STOK", "Wymagane STOK", "Status", "Kody zamienne")
+        cols_req = ("Kod", "Nazwa części", "Dostępne STOK", "Wymagane STOK", "Status", "Zamienniki")
         self.tree_req = tb.Treeview(left_f, columns=cols_req, show="headings", height=20)
         for c, w in zip(cols_req, [120, 215, 85, 100, 95, 150]):
             self.tree_req.heading(c, text=c)
@@ -5728,7 +5733,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         r_bar.pack(fill=tk.X, pady=(0, 6))
         tb.Button(r_bar, text="Eksportuj Listę Zakupową (PDF / XLSX / CSV)", command=self.generate_shopping_list_dialog, bootstyle="danger").pack(side=tk.RIGHT)
 
-        cols_re = ("Kod", "Nazwa części", "Stan łącznie", "Wymagane", "Do zamówienia", "Kody zamienne")
+        cols_re = ("Kod", "Nazwa części", "Stan łącznie", "Wymagane", "Do zamówienia", "Zamienniki")
         self.tree_reorder = tb.Treeview(right_f, columns=cols_re, show="headings", height=20)
         for c, w in zip(cols_re, [120, 215, 85, 85, 105, 150]):
             self.tree_reorder.heading(c, text=c)
@@ -8650,7 +8655,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         row_m.pack(fill=tk.X, padx=14, pady=2)
         tb.Label(row_m, text="Treść na etykiecie:").pack(side=tk.LEFT)
         var_mode = tk.StringVar(value="numer")
-        for txt, val in (("Numer części", "numer"), ("Numer zamienny", "zamienny"), ("Oba", "oba")):
+        for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(row_m, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=6)
 
         def on_tmpl(evt=None):
@@ -8662,7 +8667,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Szerokość taśmy stała (62 mm), "
                             "długość etykiety z szablonu. Kod kreskowy podąża za wybraną treścią "
-                            "(Oba = kod części + mniejszy kod zamiennika). QR zawiera numer zamienny."),
+                            "(Oba = kod części + mniejszy kod zamiennika). QR zawiera zamiennik."),
                  bootstyle="secondary", wraplength=730, justify=tk.LEFT).pack(anchor="w", padx=14, pady=(2, 4))
 
         lst = tk.Listbox(win, height=12)
@@ -8891,11 +8896,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         grid_row(4, "Font nazwy/lokalizacji:", tb.Spinbox(f, from_=10, to=110,
                                                             textvariable=vars_["font_info"], width=8))
         row5 = tb.Frame(f)
-        for txt, val in (("Numer części", "numer"), ("Numer zamienny", "zamienny"), ("Oba", "oba")):
+        for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(row5, text=txt, value=val, variable=vars_["number_mode"]).pack(side=tk.LEFT, padx=4)
         grid_row(5, "Treść na etykiecie:", row5)
         row6 = tb.Frame(f)
-        for txt, val in (("Numer części", "numer"), ("Numer zamienny", "zamienny")):
+        for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny")):
             tb.Radiobutton(row6, text=txt, value=val, variable=vars_["barcode_mode"]).pack(side=tk.LEFT, padx=4)
         grid_row(6, "Kod kreskowy z:", row6)
         row7 = tb.Frame(f)
@@ -9343,7 +9348,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return [str(a).strip().upper() for a in info.get("alts", []) if str(a).strip()]
 
     def edit_selected_stan_alt_codes(self):
-        if not self._require_write("stan", "edycji kodów zamiennych"):
+        if not self._require_write("stan", "edycji zamienników"):
             return
         sel = self.tree_stan.selection()
         if not sel:
@@ -9383,7 +9388,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             "type": "CELL_UPDATE", "row_idx": row_idx, "col_idx": 14,
                             "value": cloud_val, "code": code})
                         save_local_db(self.db)
-                        self.log_error(f"Kody zamienne -> kolejka offline: {e}")
+                        self.log_error(f"Zamienniki -> kolejka offline: {e}")
                 threading.Thread(target=_cloud, daemon=True).start()
             else:
                 self.db.setdefault("offline_queue", []).append({
@@ -10098,11 +10103,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 doc.set_font(doc._font_name, "", 8)
                 doc.cell(0, 5, self._pdf_txt(doc, "Brak wyda\u0144 w tym okresie."), ln=True)
 
-            # 5. Cz\u0119\u015bci z numerami zamiennymi (STOK / MAG / S2I3)
+            # 5. Cz\u0119\u015bci z zamiennikami (STOK / MAG / S2I3)
             if wh_key != "ILO\u015a\u0106_SPR":
                 sub_rows = self._warehouse_substitute_rows(wh_key)
                 doc.set_font(doc._font_name, "B" if doc._font_bold else "", 9)
-                doc.cell(0, 6, self._pdf_txt(doc, f"Cz\u0119\u015bci z numerami zamiennymi na {wh_short} ({len(sub_rows)} poz.):"), ln=True)
+                doc.cell(0, 6, self._pdf_txt(doc, f"Cz\u0119\u015bci z zamiennikami na {wh_short} ({len(sub_rows)} poz.):"), ln=True)
                 if sub_rows:
                     self._pdf_table(doc, ["Kod", "Nazwa", "Numery zamiennne / zamienniki"], [36, 72, 82],
                                     [(c, n[:40], z) for c, n, z in sub_rows[:200]])

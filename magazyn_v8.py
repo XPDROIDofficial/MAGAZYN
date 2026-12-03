@@ -4087,7 +4087,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             r[5] if len(r) > 5 else "",
                             st,
                         ))
-                self.after(0, _fill)
+                self._ui_after(0, _fill)
             except Exception as e:
                 print(f"Błąd pobierania wydań: {e}")
         threading.Thread(target=_worker, daemon=True).start()
@@ -6180,7 +6180,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             continue
                         padded = (r + [""] * 9)[:9]
                         self.tree_part_hist.insert("", tk.END, values=padded)
-                self.after(0, _fill)
+                self._ui_after(0, _fill)
             except Exception as e:
                 print(f"Błąd pobierania historii: {e}")
 
@@ -7864,24 +7864,37 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         search = (self.logi_search_var.get() or "").strip().lower()
 
         def _worker():
-            rows = self._collect_history(op_type=op_type, date_from=d_from, date_to=d_to,
-                                         wh=wh_f, emp=emp_f)
-            if search:
-                rows = [n for n in rows if search in " ".join(n).lower()]
-            rows = rows[-1000:]
+            try:
+                rows = self._collect_history(op_type=op_type, date_from=d_from, date_to=d_to,
+                                             wh=wh_f, emp=emp_f)
+                if search:
+                    rows = [n for n in rows if search in " ".join(n).lower()]
+                rows = rows[-1000:]
 
-            def _fill():
-                if not hasattr(self, "tree_logi"):
-                    return
-                self.tree_logi.delete(*self.tree_logi.get_children())
-                for n in rows:
-                    self.tree_logi.insert("", tk.END, values=tuple(n))
-                if hasattr(self, "lbl_logi_info"):
-                    self.lbl_logi_info.config(text=f"Logi: {len(rows)} wpisów (max 1000)")
+                def _fill():
+                    if not hasattr(self, "tree_logi"):
+                        return
+                    self.tree_logi.delete(*self.tree_logi.get_children())
+                    for n in rows:
+                        self.tree_logi.insert("", tk.END, values=tuple(n))
+                    if hasattr(self, "lbl_logi_info"):
+                        self.lbl_logi_info.config(text=f"Logi: {len(rows)} wpisów (max 1000)")
 
-            self.after(0, _fill)
+                self._ui_after(0, _fill)
+            except Exception as e:
+                self.log_error(f"Logi (odswiezanie): {e}")
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _ui_after(self, delay_ms, fn):
+        """Bezpieczne self.after z watku tla: nie wywala sie przy zamykaniu okna
+        (RuntimeError: main thread is not in main loop)."""
+        if getattr(self, "closing", False):
+            return
+        try:
+            self.after(delay_ms, fn)
+        except RuntimeError:
+            pass
 
     def _open_file_if_possible(self, path):
         try:
@@ -8748,7 +8761,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception as e:
             self.log_error(f"Powiadomienia auto: {e}")
         try:
-            self.after(6 * 3600 * 1000,
+            self._ui_after(6 * 3600 * 1000,
                        lambda: threading.Thread(target=self._auto_notify_loop, daemon=True).start())
         except Exception:
             pass
@@ -8939,7 +8952,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             continue
                         qty = sum(self._hist_qty_int(i[6]) for i in g["items"])
                         tree.insert("", tk.END, values=(doc_id, g["typ"], g["data"], len(g["items"]), qty))
-                self.after(0, _fill)
+                self._ui_after(0, _fill)
             threading.Thread(target=_worker, daemon=True).start()
 
         filt_var.trace_add("write", lambda *a: _reload())

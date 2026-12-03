@@ -317,7 +317,7 @@ def parse_tab_list(raw) -> list:
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v6.0",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.3",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.pricer": " 8. Wyceniarka ", "tab.panasonic": " 9. Mail Panasonic & Odbiór ",
@@ -1548,6 +1548,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         account_menu.add_command(label="Zmień użytkownika / Wyloguj...", command=self.logout_user)
         account_menu.add_command(label="Moje zakładki (pokaż / ukryj)...", command=self.open_my_tabs_dialog)
         account_menu.add_command(label="Panel Administratora...", command=self.open_admin_panel)
+        account_menu.add_command(label="Napraw widok zakładek...", command=self.repair_tab_view)
         menubar.add_cascade(label="Konto", menu=account_menu)
 
         tools_menu = tk.Menu(menubar, tearoff=0)
@@ -1936,37 +1937,86 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             if "self_hide_tabs" in role.get("perms", set()):
                 own = set(parse_tab_list(self.db.get("user_hidden_tabs", {}).get(self.current_user, "")))
                 hidden |= (own & allowed)
+        hidden &= set(TAB_KEYS)
 
-        for key in TAB_KEYS:
-            frame, text = self._tab_meta[key]
-            visible = key in allowed and key not in hidden
-            try:
-                if visible and str(frame) not in nb.tabs():
-                    base = self._tab_base_index.get(str(frame), 99)
-                    shown = [tw for tw in nb.tabs() if self._tab_base_index.get(tw, 999) < base]
-                    if shown:
-                        nb.insert(len(shown), frame, text=text)
-                    else:
-                        nb.add(frame, text=text)
-                elif not visible and str(frame) in nb.tabs():
-                    nb.forget(frame)
-            except Exception as e:
-                self.log_error(f"apply_permissions tab '{key}': {e}")
+        sel_before = None
         try:
-            if nb.tabs() and str(nb.select()) not in nb.tabs():
-                nb.select(nb.tabs()[0])
-        except Exception as e:
-            self.log_error(f"apply_permissions select: {e}")
-        if self.current_user and not nb.tabs():
-            self.log_error("apply_permissions: brak widocznych zakładek — przywracam podgląd (gość)")
-            self.current_role = "gosc"
-            for key in ROLES["gosc"]["tabs"]:
+            sel_before = str(nb.select()) or None
+        except Exception:
+            sel_before = None
+
+        for frame, _t in self._tab_meta.values():
+            try:
+                nb.forget(frame)
+            except Exception:
+                pass
+
+        added = []
+        for key in TAB_KEYS:
+            if key not in allowed or key in hidden:
+                continue
+            frame, text = self._tab_meta[key]
+            try:
+                nb.add(frame, text=text)
+                added.append(key)
+            except Exception as e:
+                self.log_error(f"apply_permissions add '{key}': {e}")
+
+        if added:
+            want = None
+            if sel_before:
+                for k in added:
+                    if str(self._tab_meta[k][0]) == sel_before:
+                        want = k
+                        break
+            try:
+                nb.select(str(self._tab_meta[want or added[0]][0]))
+            except Exception as e:
+                self.log_error(f"apply_permissions select: {e}")
+
+        if self.current_user and not added:
+            self.log_error(f"apply_permissions: 0 zakładek dla {self.current_user} — czyszczę preferencje ukrywania i przywracam podgląd")
+            try:
+                self.db.get("user_hidden_tabs", {}).pop(self.current_user, None)
+                u = self.users.get(self.current_user)
+                if u is not None:
+                    u["hidden_tabs"] = ""
+                    self.save_users_to_cloud(reason="samonaprawa widoczności zakładek")
+                role2 = get_role_def(self.current_role)
+                for key in TAB_KEYS:
+                    if key in set(role2["tabs"]):
+                        frame, text = self._tab_meta[key]
+                        try:
+                            nb.add(frame, text=text)
+                            added.append(key)
+                        except Exception as e:
+                            self.log_error(f"apply_permissions samonaprawa add '{key}': {e}")
+            except Exception as e:
+                self.log_error(f"apply_permissions samonaprawa: {e}")
+            if not added:
+                self.current_role = "gosc"
+            for key in (ROLES["gosc"]["tabs"] if not added else []):
                 frame, text = self._tab_meta[key]
                 try:
-                    if str(frame) not in nb.tabs():
-                        nb.add(frame, text=text)
+                    nb.add(frame, text=text)
                 except Exception as e:
                     self.log_error(f"apply_permissions fallback '{key}': {e}")
+
+        try:
+            self.log_operation(
+                "APPLY_PERMS",
+                f"user={self.current_user or 'podglad'} rola={self.current_role} "
+                f"widoczne={','.join(added) or '-'} ukryte={','.join(sorted(hidden)) or '-'}")
+        except Exception:
+            pass
+
+    def repair_tab_view(self):
+        self.apply_permissions()
+        try:
+            cnt = len(self.notebook.tabs())
+            self.show_toast("Zakładki", f"Przebudowano widok — widocznych zakładek: {cnt}.", "info")
+        except Exception:
+            pass
 
     def has_perm(self, perm: str) -> bool:
         if not self.current_user:

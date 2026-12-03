@@ -1920,9 +1920,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if force_hide_all:
             for frame, _t in self._tab_meta.values():
                 try:
-                    nb.hide(frame)
-                except Exception as e:
-                    self.log_error(f"apply_permissions hide: {e}")
+                    nb.forget(frame)
+                except Exception:
+                    pass
             return
         if not self.current_user:
             allowed = set(ROLES["gosc"]["tabs"])
@@ -1943,10 +1943,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             try:
                 if visible and str(frame) not in nb.tabs():
                     base = self._tab_base_index.get(str(frame), 99)
-                    pos = sum(1 for tw in nb.tabs() if self._tab_base_index.get(tw, 999) < base)
-                    nb.insert(pos, frame, text=text)
+                    shown = [tw for tw in nb.tabs() if self._tab_base_index.get(tw, 999) < base]
+                    if shown:
+                        nb.insert(len(shown), frame, text=text)
+                    else:
+                        nb.add(frame, text=text)
                 elif not visible and str(frame) in nb.tabs():
-                    nb.hide(frame)
+                    nb.forget(frame)
             except Exception as e:
                 self.log_error(f"apply_permissions tab '{key}': {e}")
         try:
@@ -3954,7 +3957,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
     def _build_admin_users_tab(self, nb, win):
         tab_users = tb.Frame(nb, padding=8)
-        nb.insert(0, tab_users, text="Użytkownicy i Role")
+        nb.add(tab_users, text="Użytkownicy i Role")
 
         cols = ("Użytkownik", "Rola", "PIN", "Aktywny", "Ważne do", "Ukryte zakładki (admin)")
         tree = tb.Treeview(tab_users, columns=cols, show="headings")

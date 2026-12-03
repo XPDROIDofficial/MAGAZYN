@@ -317,7 +317,7 @@ def parse_tab_list(raw) -> list:
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.3",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.4",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.pricer": " 8. Wyceniarka ", "tab.panasonic": " 9. Mail Panasonic & Odbiór ",
@@ -828,6 +828,11 @@ def tr(key: str, **kwargs) -> str:
 # =============================================================================
 # BRAMKA GOOGLE SHEETS: ponawianie z wydłużanym odstępem + zapisy wsadowe
 # =============================================================================
+def _is_quota_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "Quota exceeded" in msg
+
+
 def _is_retryable_error(exc: Exception) -> bool:
     msg = str(exc)
     if isinstance(exc, (socket.error, ConnectionError, TimeoutError, OSError)):
@@ -859,6 +864,8 @@ class SheetsGateway:
                 if not _is_retryable_error(exc) or attempt == self.max_retries - 1:
                     raise
                 delay = self.base_delay * (2 ** attempt) + random.uniform(0, 0.8)
+                if _is_quota_error(exc):
+                    delay = max(delay, 15 * (attempt + 1))
                 time.sleep(min(delay, 60))
         raise last_exc
 
@@ -2727,7 +2734,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception as e:
             self.is_online = False
             self.log_error(f"Polaczenie z Google Sheets nieudane: {e}")
-            self.after(0, lambda: self._set_connection_status("offline", str(e)))
+            self.after(0, lambda e=e: self._set_connection_status("offline", str(e)))
             self.after(0, lambda: self.update_status(tr("status.offline")))
             self.after(0, self.post_connect_setup)
 
@@ -2749,13 +2756,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.start_refresh_data()
 
     def start_refresh_data(self):
+        if getattr(self, "_refresh_in_progress", False):
+            self.update_status("Odświeżanie już trwa — poczekaj na zakończenie.")
+            return
+        self._refresh_in_progress = True
         self.update_status("Pobieranie danych z Google Sheets...")
         self.lbl_cloud_status.config(text="Synchronizacja z Google Sheets...", bootstyle="warning")
         if hasattr(self, "btn_refresh_wyd"):
             self.btn_refresh_wyd.config(state=tk.DISABLED)
         if hasattr(self, "btn_refresh_prz"):
             self.btn_refresh_prz.config(state=tk.DISABLED)
-        threading.Thread(target=self.refresh_data_thread, daemon=True).start()
+        def _refresh_worker():
+            try:
+                self.refresh_data_thread()
+            finally:
+                self._refresh_in_progress = False
+
+        threading.Thread(target=_refresh_worker, daemon=True).start()
 
     def refresh_data_thread(self):
         if not self.is_online:
@@ -2849,7 +2866,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception as e:
             self.log_error(f"Blad pobierania danych z Google Sheets: {e}")
             self.after(0, lambda: self._set_connection_status("error"))
-            self.after(0, lambda: self.update_status(f"Błąd pobierania danych: {e}"))
+            self.after(0, lambda e=e: self.update_status(f"Błąd pobierania danych: {e}"))
 
     def _fetch_recent_activity_feed_gspread(self) -> list:
         items = []
@@ -6668,7 +6685,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 self.after(0, self.start_refresh_data)
             except Exception as e:
                 self.log_error(f"Cofanie operacji: {e}")
-                self.after(0, lambda: self.show_toast("Błąd cofania", str(e), "danger"))
+                self.after(0, lambda e=e: self.show_toast("Błąd cofania", str(e), "danger"))
 
         if local is not None and code in self.products_db:
             self.products_db[code]["stocks"] = dict(local)
@@ -7735,7 +7752,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                                              tr("editissue.not_found", doc=doc_id), parent=self))
             except Exception as e:
                 self.log_error(f"Edycja wydania: {e}")
-                self.after(0, lambda: messagebox.showerror(tr("editissue.title"), str(e), parent=self))
+                self.after(0, lambda e=e: messagebox.showerror(tr("editissue.title"), str(e), parent=self))
 
         threading.Thread(target=_work, daemon=True).start()
 

@@ -1720,17 +1720,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.db["users_dirty"] = True
             save_local_db(self.db)
             return False
+        rows = [SHEET_SCHEMAS["UŻYTKOWNICY"]]
+        for u in self.users.values():
+            rows.append([
+                u.get("user", ""), u.get("pin", ""), u.get("role", "gosc"),
+                u.get("hidden_tabs", ""), u.get("active", "TAK"), u.get("valid_until", ""),
+                u.get("changed", ""), u.get("changed_by", ""),
+            ])
+        ws = self.ws_uzytkownicy
         try:
-            ws = self.ws_uzytkownicy
-            self.gw.retry(ws.clear)
-            rows = [SHEET_SCHEMAS["UŻYTKOWNICY"]]
-            for u in self.users.values():
-                rows.append([
-                    u.get("user", ""), u.get("pin", ""), u.get("role", "gosc"),
-                    u.get("hidden_tabs", ""), u.get("active", "TAK"), u.get("valid_until", ""),
-                    u.get("changed", ""), u.get("changed_by", ""),
-                ])
-            self.gw.retry(ws.update, range_name="A1", values=rows)
+            try:
+                self.gw.retry(ws.clear)
+            except Exception as e:
+                self.log_error(f"Czyszczenie UŻYTKOWNICY nie powiodło się (kontynuuję zapis): {e}")
+            try:
+                self.gw.retry(ws.update, range_name="A1", values=rows)
+            except Exception as e:
+                self.log_error(f"ws.update UŻYTKOWNICY nie powiódł się, próbuję append_row: {e}")
+                for row in rows:
+                    self.gw.retry(ws.append_row, value_list=row, value_input_option="RAW")
             self.db["users_dirty"] = False
             save_local_db(self.db)
             if reason:
@@ -1786,10 +1794,17 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def show_login_dialog(self):
         win = tb.Toplevel(self)
         win.title("Logowanie — system magazynowy")
-        win.geometry("380x260")
+        win.geometry("380x300")
         win.resizable(False, False)
         win.transient(self)
-        win.grab_set()
+        try:
+            win.wait_visibility()
+        except Exception:
+            pass
+        try:
+            win.grab_set()
+        except Exception:
+            pass
 
         tb.Label(win, text="Logowanie użytkownika", font=("Segoe UI", 12, "bold"),
                  bootstyle="primary").pack(pady=(16, 4))
@@ -1809,6 +1824,18 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         lbl_err.pack()
 
         result = {"ok": False}
+
+        def preview_mode():
+            self.current_user = None
+            self.current_role = "gosc"
+            self.blind_mode = False
+            self.apply_permissions()
+            try:
+                self.update_status("Tryb podglądu (tylko odczyt) — aby edytować, zaloguj się: Konto → Zmień użytkownika / Wyloguj")
+            except Exception:
+                pass
+            result["ok"] = False
+            win.destroy()
 
         def try_login(event=None):
             name = user_var.get().strip()
@@ -1844,9 +1871,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         btns = tb.Frame(win)
         btns.pack(pady=8)
         tb.Button(btns, text="Zaloguj", command=try_login, bootstyle="success", width=12).pack(side=tk.LEFT, padx=6)
-        tb.Button(btns, text="Podgląd bez logowania", command=win.destroy,
+        tb.Button(btns, text="Podgląd (tylko odczyt)", command=preview_mode,
                   bootstyle="secondary-outline", width=20).pack(side=tk.LEFT, padx=6)
+        tb.Label(win, text="Startowy PIN: 0000 — zmień go w panelu administratora.",
+                 bootstyle="secondary", font=("Segoe UI", 8)).pack(pady=(2, 6))
         pin_ent.bind("<Return>", try_login)
+        win.protocol("WM_DELETE_WINDOW", preview_mode)
         if saved in active_names:
             pin_ent.focus_set()
         else:
@@ -1858,8 +1888,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if self.current_user:
             self.log_operation("WYLOGOWANIE", self.current_user)
         self.current_user = None
-        self.current_role = None
-        self.apply_permissions(force_hide_all=True)
+        self.current_role = "gosc"
+        self.blind_mode = False
+        self.apply_permissions()
         self.show_login_dialog()
 
     def _capture_tab_meta(self):
@@ -1886,22 +1917,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return
         if not getattr(self, "_tab_meta", None):
             self._capture_tab_meta()
-        if force_hide_all or not self.current_user:
+        if force_hide_all:
             for frame, _t in self._tab_meta.values():
                 try:
                     nb.hide(frame)
-                except Exception:
-                    pass
+                except Exception as e:
+                    self.log_error(f"apply_permissions hide: {e}")
             return
-
-        role = get_role_def(self.current_role)
-        allowed = set(role["tabs"])
-        user = self.users.get(self.current_user, {})
-        hidden = set(role.get("hidden_by_default", []))
-        hidden |= set(parse_tab_list(user.get("hidden_tabs", "")))
-        if "self_hide_tabs" in role.get("perms", set()):
-            own = set(parse_tab_list(self.db.get("user_hidden_tabs", {}).get(self.current_user, "")))
-            hidden |= (own & allowed)
+        if not self.current_user:
+            allowed = set(ROLES["gosc"]["tabs"])
+            hidden = set()
+        else:
+            role = get_role_def(self.current_role)
+            allowed = set(role["tabs"])
+            user = self.users.get(self.current_user, {})
+            hidden = set(role.get("hidden_by_default", []))
+            hidden |= set(parse_tab_list(user.get("hidden_tabs", "")))
+            if "self_hide_tabs" in role.get("perms", set()):
+                own = set(parse_tab_list(self.db.get("user_hidden_tabs", {}).get(self.current_user, "")))
+                hidden |= (own & allowed)
 
         for key in TAB_KEYS:
             frame, text = self._tab_meta[key]
@@ -1913,13 +1947,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     nb.insert(pos, frame, text=text)
                 elif not visible and str(frame) in nb.tabs():
                     nb.hide(frame)
-            except Exception:
-                pass
+            except Exception as e:
+                self.log_error(f"apply_permissions tab '{key}': {e}")
         try:
             if nb.tabs() and str(nb.select()) not in nb.tabs():
                 nb.select(nb.tabs()[0])
-        except Exception:
-            pass
+        except Exception as e:
+            self.log_error(f"apply_permissions select: {e}")
+        if self.current_user and not nb.tabs():
+            self.log_error("apply_permissions: brak widocznych zakładek — przywracam podgląd (gość)")
+            self.current_role = "gosc"
+            for key in ROLES["gosc"]["tabs"]:
+                frame, text = self._tab_meta[key]
+                try:
+                    if str(frame) not in nb.tabs():
+                        nb.add(frame, text=text)
+                except Exception as e:
+                    self.log_error(f"apply_permissions fallback '{key}': {e}")
 
     def has_perm(self, perm: str) -> bool:
         if not self.current_user:
@@ -3804,8 +3848,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.log_operation("BLOKADA_PANELU_ADMINA", f"nieudana próba wejścia ({self.current_user or 'niezalogowany'})")
             return messagebox.showerror("Autoryzacja", "Nieprawidłowe hasło administratora.")
         if self.current_user and not self.has_perm("manage_users"):
-            self.log_operation("BLOKADA_PANELU_ADMINA", f"rola bez manage_users ({self.current_user})")
-            return messagebox.showwarning("Brak uprawnień", "Twoja rola nie pozwala na zarządzanie użytkownikami.\nMożesz przejrzeć pozostałe funkcje panelu po podaniu hasła.")
+            self.log_permissions_change("DOSTEP_PANELU_ADMINA", self.current_user, "brak roli admin", "dostep przez haslo")
+            self.log_operation("DOSTEP_PANELU_ADMINA", f"{self.current_user} wszedł do panelu przez hasło (rola bez manage_users)")
         win = tb.Toplevel(self)
         win.title("Panel Administratora")
         win.geometry("1020x680")
@@ -3813,7 +3857,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         nb = tb.Notebook(win, bootstyle="danger")
         nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
-        self._build_admin_users_tab(nb, win)
+        try:
+            self._build_admin_users_tab(nb, win)
+        except Exception as e:
+            self.log_error(f"Błąd budowy zakładki Użytkownicy w panelu admina: {e}")
+            try:
+                tab_fallback = tb.Frame(nb, padding=12)
+                nb.add(tab_fallback, text="Użytkownicy i Role")
+                tb.Label(tab_fallback, text=f"Nie udało się wczytać zakładki użytkowników:\n{e}\n\nPozostałe zakładki panelu działają normalnie.", bootstyle="warning").pack(pady=10)
+            except Exception:
+                pass
 
         # 1. Wnioski o cofnięcie
         tab_reqs = tb.Frame(nb, padding=8)
@@ -6821,7 +6874,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             parsed = json.loads(raw)
                         except Exception:
                             parsed = raw
-                        if key in ("backup_dir", "language", "smtp_sender", "smtp_recipient", "backup_freq"):
+                        if key in ("backup_dir", "language", "smtp_sender", "smtp_recipient", "backup_freq", "admin_password"):
                             s[key] = parsed
                         elif key not in s:
                             s[key] = parsed

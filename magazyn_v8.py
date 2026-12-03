@@ -7615,13 +7615,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "stanowisko": self.get_operator_signature(),
             }
             if self.is_online:
-                try:
-                    ok = self._apply_cloud_transfer(op)
-                except Exception as e:
-                    ok = False
-                    self.log_error(f"Przesunięcie online: {e}")
-                if not ok:
-                    self.db.setdefault("offline_queue", []).append(op)
+                def _cloud_tr():
+                    try:
+                        ok = self._apply_cloud_transfer(op)
+                    except Exception as e:
+                        ok = False
+                        self.log_error(f"Przesunięcie online: {e}")
+                    if not ok:
+                        self.db.setdefault("offline_queue", []).append(op)
+                        save_local_db(self.db)
+                threading.Thread(target=_cloud_tr, daemon=True).start()
             else:
                 self.db.setdefault("offline_queue", []).append(op)
                 info["stocks"][from_wh] = avail - qty
@@ -7732,6 +7735,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             doc_id = self.generate_next_id("WYD" if kind == "WYDANIE" else "PRZ")
             applied = 0
+            cloud_ops = []
             for iid, vals in items:
                 raw_code, name, wh, qty_s, _stan = str(vals[0]), str(vals[1]), str(vals[2]), self.get_safe_int(vals[3]), 0
                 raw_code, clean, info = self.resolve_barcode(raw_code)
@@ -7756,16 +7760,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     apply_fn = self._apply_cloud_receipt
                     hist_typ = "PRZYJĘCIE"
                     delta = qty_s
-                if self.is_online:
-                    try:
-                        ok = apply_fn(op)
-                    except Exception as e:
-                        ok = False
-                        self.log_error(f"Kosz dokumentu: {e}")
-                    if not ok:
-                        self.db.setdefault("offline_queue", []).append(op)
-                else:
-                    self.db.setdefault("offline_queue", []).append(op)
+                cloud_ops.append((apply_fn, op))
                 new_stan = max(0, expected + delta)
                 info.setdefault("stocks", {})[wh] = new_stan if kind == "PRZYJECIE" else max(0, expected - qty_s)
                 self.record_historia_operacji(hist_typ, doc_id, clean, info.get("name", ""), wh,
@@ -7775,8 +7770,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 applied += 1
             if kind == "WYDANIE":
                 self.push_undo({"type": "KOSZ_WYDANIE", "doc_id": doc_id,
-                                "items": [(iid, dict(tree.item(iid, "values"))) for iid, _v in items]})
+                                "items": [(iid, dict(vals)) for iid, vals in items]})
             save_local_db(self.db)
+
+            def _cloud_basket():
+                for apply_fn, op in cloud_ops:
+                    if self.is_online:
+                        try:
+                            ok = apply_fn(op)
+                        except Exception as e:
+                            ok = False
+                            self.log_error(f"Kosz dokumentu: {e}")
+                        if not ok:
+                            self.db.setdefault("offline_queue", []).append(op)
+                            save_local_db(self.db)
+                    else:
+                        self.db.setdefault("offline_queue", []).append(op)
+                save_local_db(self.db)
+            threading.Thread(target=_cloud_basket, daemon=True).start()
+
             self.update_status(tr("basket.applied", n=applied, doc=doc_id))
             self.show_toast(tr("basket.title"), tr("basket.applied", n=applied, doc=doc_id))
             win.destroy()
@@ -7958,13 +7970,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
               "qty": qty, "issue_data": row, "stanowisko": self.get_operator_signature(),
               "expected": expected, "doc_id": doc_id}
         if self.is_online:
-            try:
-                ok = self._apply_cloud_receipt(op)
-            except Exception as e:
-                ok = False
-                self.log_error(f"PZ scan: {e}")
-            if not ok:
-                self.db.setdefault("offline_queue", []).append(op)
+            def _cloud_pz():
+                try:
+                    ok = self._apply_cloud_receipt(op)
+                except Exception as e:
+                    ok = False
+                    self.log_error(f"PZ scan: {e}")
+                if not ok:
+                    self.db.setdefault("offline_queue", []).append(op)
+                    save_local_db(self.db)
+            threading.Thread(target=_cloud_pz, daemon=True).start()
         else:
             self.db.setdefault("offline_queue", []).append(op)
         info.setdefault("stocks", {})[wh] = expected + qty

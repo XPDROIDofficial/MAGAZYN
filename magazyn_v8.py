@@ -114,9 +114,19 @@ def _label_font(size, bold=True):
         return ImageFont.load_default()
 
 
+def _default_label_layout():
+    """Domyślny układ elementów szablonu (wyrównanie, przesunięcia, rozmiary kodu/QR)."""
+    return {
+        "text_align": "center",
+        "pos": {k: [0, 0] for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
+        "barcode_h": 0,
+        "qr_size": 0,
+    }
+
+
 def _default_label_templates():
     """Wbudowane szablony etykiet dla Brother QL-600 (taśma 62 mm, długość dowolna)."""
-    return [
+    out = [
         {"name": "Standardowa", "length_mm": 97, "font_badge": 52, "font_part": 42, "font_info": 38,
          "number_mode": "numer", "barcode_mode": "numer", "show_name": True, "show_warehouse": True,
          "show_location": True, "show_qr": True, "badge_text": ""},
@@ -133,6 +143,9 @@ def _default_label_templates():
          "number_mode": "zamienny", "barcode_mode": "zamienny", "show_name": True, "show_warehouse": False,
          "show_location": True, "show_qr": True, "badge_text": ""},
     ]
+    for _t in out:
+        _t.update(_default_label_layout())
+    return out
 
 
 # =============================================================================
@@ -366,7 +379,7 @@ def parse_tab_list(raw) -> list:
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.6",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.7",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.pricer": " 8. Wyceniarka ", "tab.panasonic": " 9. Mail Panasonic & Odbiór ",
@@ -4569,7 +4582,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.show_toast("Przesunięto towar", f"{code}: +{move_qty} szt. na STOK", "success")
 
     # =========================================================================
-    # ZAKŁADKA 4: STAN MAGAZYNOWY & ETYKIETY BROTHER QL-600 (DK-22205)
+    # ZAKŁADKA 4: STAN MAGAZYNOWY & ETYKIETY BROTHER QL-600 (DK-22212)
     # =========================================================================
     def build_tab_stan(self):
         top_bar = tb.Frame(self.tab_stan, padding=(0, 4))
@@ -4600,7 +4613,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         tb.Button(
             top_bar,
-            text="Drukuj etykietę Brother QL-600 (DK-22205)",
+            text="Drukuj etykietę Brother QL-600 (DK-22212)",
             command=self.open_brother_label_dialog,
             bootstyle="primary",
         ).pack(side=tk.RIGHT, padx=4)
@@ -4901,17 +4914,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             nazwa = info.get("name", prefill_code)
             loc_disp = self._format_locations_display(info.get("locations", {}))
         else:
-            return messagebox.showinfo("Wybór", "Zaznacz część w tabeli, aby wygenerować etykietę Brother QL-600 (62mm DK-22205).")
+            return messagebox.showinfo("Wybór", "Zaznacz część w tabeli, aby wygenerować etykietę Brother QL-600 (62mm DK-22212).")
 
         if Image is None or ImageTk is None:
             return messagebox.showerror("Brak bibliotek", "Zainstaluj Pillow oraz python-barcode:\npip install Pillow python-barcode")
 
+        templates = self.get_label_templates()
+        clean = kod.replace(" ", "").upper()
+        info = self.products_db.get(clean, {})
+        zam = info.get("zamiennik", "")
+
         win = tb.Toplevel(self)
-        win.title(f"Drukowanie etykiety Brother QL-600 (DK-22205) - {kod}")
-        win.geometry("960x740")
+        win.title(f"Drukowanie etykiety Brother QL-600 (DK-22212) - {kod}")
+        win.geometry("1060x800")
+
+        var_tmpl = tk.StringVar(value=(templates[0].get("name", "") if templates else ""))
+        var_mode = tk.StringVar(value=(templates[0].get("number_mode", "numer") if templates else "numer"))
 
         var_mag = tk.StringVar(value="MAGAZYN")
-        var_part = tk.StringVar(value=f"{kod} | {nazwa}")
+        var_part = tk.StringVar(value=nazwa)
         var_loc = tk.StringVar(value=loc_disp)
 
         offsets = {
@@ -4919,47 +4940,80 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "part_x": tk.IntVar(value=0), "part_y": tk.IntVar(value=0),
             "loc_x": tk.IntVar(value=0), "loc_y": tk.IntVar(value=0),
             "bc_x": tk.IntVar(value=0), "bc_y": tk.IntVar(value=0),
+            "qr_x": tk.IntVar(value=0), "qr_y": tk.IntVar(value=0),
         }
         state = {"pil_image": None, "tk_image": None}
 
-        preview_frame = tb.LabelFrame(win, text="Podgląd na żywo (Taśma DK-22205 62 mm)", padding=8)
+        top_bar = tb.Frame(win)
+        top_bar.pack(fill=tk.X, padx=15, pady=(10, 0))
+        tb.Label(top_bar, text="Szablon:").pack(side=tk.LEFT)
+        combo_tmpl = tb.Combobox(top_bar, textvariable=var_tmpl,
+                                 values=[t.get("name", "?") for t in templates],
+                                 state="readonly", width=30)
+        combo_tmpl.pack(side=tk.LEFT, padx=6)
+
+        def open_kreator():
+            self.open_label_templates_manager()
+            new_names = [t.get("name", "?") for t in self.get_label_templates()]
+            combo_tmpl.config(values=new_names)
+            if var_tmpl.get() not in new_names and new_names:
+                var_tmpl.set(new_names[0])
+                update_preview()
+        tb.Button(top_bar, text="Kreator szablonów...", command=open_kreator,
+                  bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
+        tb.Label(top_bar, text="Treść:").pack(side=tk.LEFT, padx=(16, 0))
+        for txt, val in (("Numer części", "numer"), ("Numer zamienny", "zamienny"), ("Oba", "oba")):
+            tb.Radiobutton(top_bar, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=4)
+
+        preview_frame = tb.LabelFrame(win, text="Podgląd na żywo (Taśma DK-22212 62 mm)", padding=8)
         preview_frame.pack(fill=tk.X, padx=15, pady=8)
         canvas = tk.Canvas(preview_frame, width=860, height=320, bg="#333333", highlightthickness=1)
         canvas.pack()
 
+        def _build_template():
+            t = next((x for x in self.get_label_templates() if x.get("name") == var_tmpl.get()), None) or {}
+            t = dict(t)
+            mode = var_mode.get()
+            t["number_mode"] = mode
+            if mode == "zamienny":
+                t["barcode_mode"] = "zamienny"
+            elif mode == "numer":
+                t["barcode_mode"] = "numer"
+            base_pos = t.get("pos") or {}
+            slider_map = {"badge": ("mag_x", "mag_y"), "part": ("part_x", "part_y"),
+                          "loc": ("loc_x", "loc_y"), "barcode": ("bc_x", "bc_y"),
+                          "qr": ("qr_x", "qr_y")}
+            pos = {}
+            for key in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
+                b = list(base_pos.get(key) or [0, 0])
+                try:
+                    bx, by_ = int(b[0]), int(b[1])
+                except Exception:
+                    bx, by_ = 0, 0
+                kx, ky = slider_map.get(key, (None, None))
+                if kx:
+                    try:
+                        bx += int(offsets[kx].get())
+                        by_ += int(offsets[ky].get())
+                    except Exception:
+                        pass
+                pos[key] = [bx, by_]
+            t["pos"] = pos
+            if var_part.get().strip():
+                t["show_name"] = True
+            if var_loc.get().strip():
+                t["show_location"] = True
+            return t
+
         def _render_img():
-            width, height = 1150, 696
-            img = Image.new("RGB", (width, height), "white")
-            draw = ImageDraw.Draw(img)
-            try:
-                f_mag = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", 52)
-                f_part = ImageFont.truetype(r"C:\Windows\Fonts\arialbd.ttf", 42)
-                f_loc = ImageFont.truetype(r"C:\Windows\Fonts\arial.ttf", 38)
-            except Exception:
-                f_mag = f_part = f_loc = ImageFont.load_default()
-
-            def draw_c(txt, by, fnt, ox, oy):
-                if not txt:
-                    return
-                bb = draw.textbbox((0, 0), txt, font=fnt)
-                draw.text(((width - (bb[2] - bb[0])) // 2 + ox, by + oy), txt, fill="black", font=fnt)
-
-            draw_c(var_mag.get(), 35, f_mag, offsets["mag_x"].get(), offsets["mag_y"].get())
-            draw.line([(40, 110), (width - 40, 110)], fill="black", width=3)
-            draw_c(var_part.get(), 135, f_part, offsets["part_x"].get(), offsets["part_y"].get())
-            draw_c(var_loc.get(), 210, f_loc, offsets["loc_x"].get(), offsets["loc_y"].get())
-
-            if barcode and ImageWriter:
-                clean_c = re.sub(r'[^\x20-\x7E]', '', kod).strip() or "000000"
-                bc_obj = barcode.get_barcode_class('code128')(clean_c, writer=ImageWriter())
-                bc_img = bc_obj.render({"write_text": False, "module_height": 18.0, "quiet_zone": 2.0, "dpi": 300})
-                tw, th = min(width - 120, max(650, bc_img.width)), 330
-                img.paste(bc_img.resize((tw, th)), ((width - tw) // 2 + offsets["bc_x"].get(), 310 + offsets["bc_y"].get()))
-            self._paste_qr_on_label(img, kod, var_loc.get())
-            return img
+            t = _build_template()
+            return self._render_label_image(kod, var_part.get(), var_mag.get(), var_loc.get(),
+                                            template=t, zamiennik=zam)
 
         def update_preview(*_):
             pil_img = _render_img()
+            if pil_img is None:
+                return
             state["pil_image"] = pil_img
             scale = min(840 / pil_img.width, 300 / pil_img.height)
             tk_img = ImageTk.PhotoImage(pil_img.resize((int(pil_img.width * scale), int(pil_img.height * scale))))
@@ -4974,16 +5028,22 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         left_c.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 8))
         tb.Label(left_c, text="Magazyn:").pack(anchor="w")
         tb.Combobox(left_c, textvariable=var_mag, values=["MAGAZYN", "STOK", "S2I3", "SPR"]).pack(fill=tk.X, pady=3)
-        tb.Label(left_c, text="Kod + Nazwa:").pack(anchor="w")
+        tb.Label(left_c, text="Nazwa (pod numerem):").pack(anchor="w")
         tb.Entry(left_c, textvariable=var_part).pack(fill=tk.X, pady=3)
         tb.Label(left_c, text="Lokalizacja:").pack(anchor="w")
         tb.Entry(left_c, textvariable=var_loc).pack(fill=tk.X, pady=3)
-        for v in (var_mag, var_part, var_loc):
+        for v in (var_mag, var_part, var_loc, var_mode):
             v.trace_add("write", update_preview)
+
+        def on_tmpl(evt=None):
+            t = next((x for x in self.get_label_templates() if x.get("name") == var_tmpl.get()), None)
+            if t:
+                var_mode.set(t.get("number_mode", "numer"))
+        combo_tmpl.bind("<<ComboboxSelected>>", on_tmpl)
 
         right_c = tb.LabelFrame(ctrl, text="Pozycjonowanie X / Y (px)", padding=8)
         right_c.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
-        for idx, (lbl, kx, ky) in enumerate([("Magazyn:", "mag_x", "mag_y"), ("Kod+Nazwa:", "part_x", "part_y"), ("Lokalizacja:", "loc_x", "loc_y"), ("Kod kresk.:", "bc_x", "bc_y")]):
+        for idx, (lbl, kx, ky) in enumerate([("Magazyn:", "mag_x", "mag_y"), ("Nazwa:", "part_x", "part_y"), ("Lokalizacja:", "loc_x", "loc_y"), ("Kod kresk.:", "bc_x", "bc_y"), ("Kod QR:", "qr_x", "qr_y")]):
             tb.Label(right_c, text=lbl).grid(row=idx, column=0, sticky="w", pady=3)
             tk.Scale(right_c, from_=-250, to=250, orient=tk.HORIZONTAL, variable=offsets[kx], length=110, command=update_preview).grid(row=idx, column=1, padx=4)
             tk.Scale(right_c, from_=-150, to=150, orient=tk.HORIZONTAL, variable=offsets[ky], length=110, command=update_preview).grid(row=idx, column=2, padx=4)
@@ -8424,12 +8484,31 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         zamiennik = str(zamiennik or "").strip()
         number_mode = t.get("number_mode", "numer")
         barcode_mode = t.get("barcode_mode", "numer")
+        align = t.get("text_align", "center")
+        if align not in ("left", "center", "right"):
+            align = "center"
+        margin = 40
+
+        def _pos(key):
+            p = t.get("pos") or {}
+            v = p.get(key) or [0, 0]
+            try:
+                return int(v[0]), int(v[1])
+            except Exception:
+                return 0, 0
 
         show_qr = bool(t.get("show_qr", True)) and qrcode is not None and width >= 520
         qr_w = min(240, max(150, width // 4)) if show_qr else 0
+        try:
+            qr_side_cfg = int(t.get("qr_size", 0) or 0)
+        except Exception:
+            qr_side_cfg = 0
+        if show_qr and qr_side_cfg > 0:
+            qr_w = min(width // 2, qr_side_cfg)
         text_max_w = width - 80 - qr_w
 
-        def draw_fit(txt, by, fnt_sz, bold=True, max_w=None):
+        def draw_fit(txt, by, fnt_sz, bold=True, max_w=None, key=None):
+            dx, dy = _pos(key) if key else (0, 0)
             if not txt:
                 return by
             max_w = max_w or text_max_w
@@ -8452,7 +8531,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 chosen = (fnt, draw.textlength(txt, font=fnt))
             fnt, w_px = chosen
             bb = draw.textbbox((0, 0), txt, font=fnt)
-            draw.text(((width - (bb[2] - bb[0])) // 2, by), txt, fill="black", font=fnt)
+            if align == "left":
+                x = margin + dx
+            elif align == "right":
+                x = width - margin - qr_w - w_px + dx
+            else:
+                x = (width - (bb[2] - bb[0])) // 2 + dx
+            draw.text((x, by + dy), txt, fill="black", font=fnt)
             return by + (bb[3] - bb[1]) + max(6, int((bb[3] - bb[1]) * 0.28))
 
         y = 30
@@ -8460,8 +8545,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not badge_txt and t.get("show_warehouse", True):
             badge_txt = mag_txt or ""
         if badge_txt:
-            y = draw_fit(badge_txt, y, int(t.get("font_badge", 52))) + 2
-            draw.line([(40, y), (width - 40 - qr_w, y)], fill="black", width=3)
+            bdy = _pos("badge")[1]
+            y = draw_fit(badge_txt, y, int(t.get("font_badge", 52)), key="badge") + 2
+            draw.line([(margin, y + bdy), (width - margin - qr_w, y + bdy)], fill="black", width=3)
             y += 14
 
         main_code = kod
@@ -8469,14 +8555,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             if zamiennik:
                 main_code = zamiennik
             else:
-                y = draw_fit("(brak zamiennika — numer części)", y, int(t.get("font_info", 38)), bold=False)
-        y = draw_fit(main_code, y, int(t.get("font_part", 42)))
+                y = draw_fit("(brak zamiennika — numer części)", y, int(t.get("font_info", 38)), bold=False, key="zam")
+        y = draw_fit(main_code, y, int(t.get("font_part", 42)), key="part")
         if number_mode == "oba" and zamiennik:
-            y = draw_fit(f"ZAMIENNIK: {zamiennik}", y, int(t.get("font_info", 38)))
+            y = draw_fit(f"ZAMIENNIK: {zamiennik}", y, int(t.get("font_info", 38)), key="zam")
         if t.get("show_name", True) and nazwa:
-            y = draw_fit(nazwa, y, int(t.get("font_info", 38)), bold=False)
+            y = draw_fit(nazwa, y, int(t.get("font_info", 38)), bold=False, key="name")
         if t.get("show_location", True) and loc_txt:
-            y = draw_fit(loc_txt, y, int(t.get("font_info", 38)), bold=False)
+            y = draw_fit(loc_txt, y, int(t.get("font_info", 38)), bold=False, key="loc")
 
         bc_codes = []
         if barcode and ImageWriter:
@@ -8487,22 +8573,36 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             else:
                 bc_codes = [kod]
         if bc_codes:
+            bdx, bdy = _pos("barcode")
+            b2dx, b2dy = _pos("barcode2")
             zone_top = min(y + 12, height - 130)
             zone_bottom = height - 26
+            try:
+                bh_cfg = int(t.get("barcode_h", 0) or 0)
+            except Exception:
+                bh_cfg = 0
             n_bc = len(bc_codes)
             if n_bc == 1:
                 each_w = min(width - 100, 640)
-                each_h = max(120, min(330, zone_bottom - zone_top))
-                self._paste_barcode(img, bc_codes[0], ((width - each_w) // 2, zone_top, each_w, each_h))
+                each_h = max(60, min(330, zone_bottom - zone_top))
+                if bh_cfg > 0:
+                    each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
+                self._paste_barcode(img, bc_codes[0],
+                                    ((width - each_w) // 2 + bdx, zone_top + bdy, each_w, each_h))
             else:
                 half = width // 2
                 each_w = min(half - 60, 520)
-                each_h = max(100, min(300, zone_bottom - zone_top))
+                each_h = max(80, min(300, zone_bottom - zone_top))
+                if bh_cfg > 0:
+                    each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
                 for i, c in enumerate(bc_codes):
-                    x0 = 40 + i * half + (half - each_w) // 2
-                    self._paste_barcode(img, c, (x0, zone_top, each_w, each_h))
+                    ddx, ddy = (bdx, bdy) if i == 0 else (b2dx, b2dy)
+                    x0 = margin + i * half + (half - each_w) // 2
+                    self._paste_barcode(img, c, (x0 + ddx, zone_top + ddy, each_w, each_h))
         if show_qr:
-            self._paste_qr_on_label(img, kod, loc_txt, zamiennik=zamiennik, size=qr_w)
+            qdx, qdy = _pos("qr")
+            self._paste_qr_on_label(img, kod, loc_txt, zamiennik=zamiennik,
+                                    size=(qr_side_cfg or qr_w), ox=qdx, oy=qdy)
         return img
 
     def _paste_barcode(self, img, code, box):
@@ -8648,7 +8748,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         templates = [dict(t) for t in self.get_label_templates()]
         win = tb.Toplevel(self)
         win.title(f"Kreator szablonów etykiet ({LABEL_PRINTER_INFO})")
-        win.geometry("1000x700")
+        win.geometry("1120x860")
         try:
             win.grab_set()
         except Exception:
@@ -8681,7 +8781,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "show_name": tk.BooleanVar(value=True), "show_warehouse": tk.BooleanVar(value=True),
             "show_location": tk.BooleanVar(value=True), "show_qr": tk.BooleanVar(value=True),
             "badge_text": tk.StringVar(),
+            "text_align": tk.StringVar(value="center"),
+            "barcode_h": tk.IntVar(value=0), "qr_size": tk.IntVar(value=0),
         }
+        for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
+            vars_[f"pos_{_k}_x"] = tk.IntVar(value=0)
+            vars_[f"pos_{_k}_y"] = tk.IntVar(value=0)
         cur = {"name": None}
 
         def load_editor(t):
@@ -8697,6 +8802,22 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             vars_["show_location"].set(bool(t.get("show_location", True)))
             vars_["show_qr"].set(bool(t.get("show_qr", True)))
             vars_["badge_text"].set(t.get("badge_text", "") or "")
+            vars_["text_align"].set(t.get("text_align", "center"))
+            try:
+                vars_["barcode_h"].set(int(float(t.get("barcode_h", 0) or 0)))
+                vars_["qr_size"].set(int(float(t.get("qr_size", 0) or 0)))
+            except Exception:
+                vars_["barcode_h"].set(0)
+                vars_["qr_size"].set(0)
+            p = t.get("pos") or {}
+            for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
+                v = p.get(_k) or [0, 0]
+                try:
+                    vars_[f"pos_{_k}_x"].set(int(v[0]))
+                    vars_[f"pos_{_k}_y"].set(int(v[1]))
+                except Exception:
+                    vars_[f"pos_{_k}_x"].set(0)
+                    vars_[f"pos_{_k}_y"].set(0)
 
         def current_edited():
             return {
@@ -8712,6 +8833,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "show_location": vars_["show_location"].get(),
                 "show_qr": vars_["show_qr"].get(),
                 "badge_text": vars_["badge_text"].get().strip(),
+                "text_align": vars_["text_align"].get(),
+                "barcode_h": max(0, min(400, vars_["barcode_h"].get())),
+                "qr_size": max(0, min(400, vars_["qr_size"].get())),
+                "pos": {k: [max(-250, min(250, vars_[f"pos_{k}_x"].get())),
+                            max(-250, min(250, vars_[f"pos_{k}_y"].get()))]
+                        for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
             }
 
         f = tb.Frame(right)
@@ -8745,6 +8872,36 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Checkbutton(row7, text="QR", variable=vars_["show_qr"]).pack(side=tk.LEFT, padx=4)
         grid_row(7, "Pokaż:", row7)
         grid_row(8, "Napis dodatkowy (np. STOK):", tb.Entry(f, textvariable=vars_["badge_text"], width=28))
+        row9 = tb.Frame(f)
+        for txt, val in (("Do lewej", "left"), ("Do środka", "center"), ("Do prawej", "right")):
+            tb.Radiobutton(row9, text=txt, value=val, variable=vars_["text_align"]).pack(side=tk.LEFT, padx=4)
+        grid_row(9, "Wyrównanie tekstu:", row9)
+        grid_row(10, "Wysokość kodu kresk. [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
+                                                                          textvariable=vars_["barcode_h"], width=8))
+        grid_row(11, "Rozmiar QR [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
+                                                                textvariable=vars_["qr_size"], width=8))
+
+        pos_frame = tb.Labelframe(right, text=" Przesuwanie elementów (px: X = w bok, Y = w dół) ", padding=6)
+        pos_frame.pack(fill=tk.X, pady=(6, 0))
+        elems = [("Nagłówek", "badge"), ("Numer części", "part"), ("Zamiennik", "zam"), ("Nazwa", "name"),
+                 ("Lokalizacja", "loc"), ("Kod kreskowy 1", "barcode"), ("Kod kreskowy 2", "barcode2"), ("Kod QR", "qr")]
+        tb.Label(pos_frame, text="Element").grid(row=0, column=0, sticky="w", padx=4)
+        tb.Label(pos_frame, text="X").grid(row=0, column=1, padx=4)
+        tb.Label(pos_frame, text="Y").grid(row=0, column=2, padx=4)
+        for r_i, (lbl_e, key_e) in enumerate(elems, start=1):
+            tb.Label(pos_frame, text=lbl_e).grid(row=r_i, column=0, sticky="w", padx=4, pady=1)
+            tb.Spinbox(pos_frame, from_=-250, to=250, increment=5,
+                       textvariable=vars_[f"pos_{key_e}_x"], width=7).grid(row=r_i, column=1, padx=4, pady=1)
+            tb.Spinbox(pos_frame, from_=-250, to=250, increment=5,
+                       textvariable=vars_[f"pos_{key_e}_y"], width=7).grid(row=r_i, column=2, padx=4, pady=1)
+
+        def align_one_level():
+            for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
+                vars_[f"pos_{_k}_x"].set(0)
+                vars_[f"pos_{_k}_y"].set(0)
+        tb.Button(pos_frame, text="Wyrównaj do jednego poziomu (zeruje przesunięcia)",
+                  command=align_one_level, bootstyle="info-outline").grid(row=len(elems) + 1, column=0,
+                                                                          columnspan=3, sticky="we", pady=4)
 
         prev_frame = tb.Labelframe(right, text=" Podgląd (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
         prev_frame.pack(fill=tk.BOTH, expand=True, pady=6)
@@ -9670,7 +9827,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # QR NA ETYKIECIE (BROTHER QL-600)
     # =========================================================================
 
-    def _paste_qr_on_label(self, img, kod, loc_txt, zamiennik="", size=None):
+    def _paste_qr_on_label(self, img, kod, loc_txt, zamiennik="", size=None, ox=0, oy=0):
         if qrcode is None or img is None:
             return
         try:
@@ -9685,7 +9842,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             qr_img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
             side = max(120, min(240, int(size) if size else 230))
             qr_img = qr_img.resize((side, side))
-            img.paste(qr_img, (img.width - side - 20, 30))
+            img.paste(qr_img, (int(img.width - side - 20 + ox), int(30 + oy)))
         except Exception as e:
             self.log_error(f"QR na etykiecie: {e}")
 

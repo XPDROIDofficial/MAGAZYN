@@ -391,7 +391,7 @@ def _var_int(var, default=0):
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.9",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v9.0",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -1030,6 +1030,15 @@ def init_sqlite_db(db_path: str = CACHE_DB_FILE):
             employee TEXT NOT NULL
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS price_history (
+            code TEXT NOT NULL,
+            date TEXT NOT NULL,
+            price REAL NOT NULL,
+            source TEXT DEFAULT '',
+            PRIMARY KEY (code, date, price)
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -1092,6 +1101,70 @@ def sqlite_upsert_valuation(val_obj: dict, db_path: str = CACHE_DB_FILE):
         conn.close()
     except Exception as e:
         print(f"Cache SQLite (valuation): {e}")
+
+
+def sqlite_insert_price_history(code: str, price: float, source: str = "", db_path: str = CACHE_DB_FILE):
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "INSERT OR IGNORE INTO price_history (code, date, price, source) VALUES (?, ?, ?, ?)",
+            (code, datetime.now().strftime("%Y-%m-%d %H:%M"), float(price), source),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"Cache SQLite (price_history): {e}")
+
+
+def sqlite_load_price_history(code: str, db_path: str = CACHE_DB_FILE):
+    try:
+        conn = sqlite3.connect(db_path)
+        rows = conn.execute(
+            "SELECT date, price, source FROM price_history WHERE code = ? ORDER BY date DESC LIMIT 500",
+            (code,),
+        ).fetchall()
+        conn.close()
+        return rows
+    except Exception:
+        return []
+
+
+def sqlite_load_all_parts(db_path: str = CACHE_DB_FILE):
+    """Snapshot wszystkich części z SQLite (tryb offline) + czas ostatniej synchronizacji."""
+    try:
+        conn = sqlite3.connect(db_path)
+        rows = conn.execute(
+            "SELECT code, name, stok, magazyn, s2i3, spr, locations, cost, net, gross, updated_at FROM parts"
+        ).fetchall()
+        conn.close()
+    except Exception:
+        return {}, ""
+    out = {}
+    last_ts = ""
+    for code, name, stok, mag, s2i3, spr, loc_json, cost, net, gross, upd in rows:
+        try:
+            locs = json.loads(loc_json) if loc_json else {w: "" for w in WAREHOUSES.keys()}
+        except Exception:
+            locs = {w: "" for w in WAREHOUSES.keys()}
+        if upd > last_ts:
+            last_ts = upd
+        out[str(code).strip().upper()] = {
+            "name": str(name or ""),
+            "stocks": {
+                "ILOŚĆ_STOK": int(stok or 0),
+                "ILOŚĆ_MAGAZYN": int(mag or 0),
+                "ILOŚĆ_S2I3": int(s2i3 or 0),
+                "ILOŚĆ_SPR": int(spr or 0),
+            },
+            "locations": locs,
+            "row_index": -1,
+            "cost": float(cost or 0.0),
+            "net": float(net or 0.0),
+            "gross": float(gross or 0.0),
+            "alts": [],
+            "zamiennik": "",
+        }
+    return out, last_ts
 
 
 def sqlite_insert_history(row: list, db_path: str = CACHE_DB_FILE):
@@ -1495,6 +1568,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.selected_warehouses = []
         self.warehouse_scans = {}
         self.alt_barcode_map = {}
+        self.consistency_warnings = {"negatives": [], "duplicates": [], "time": ""}
         self.reservations_cache = list(self.db.get("reservations", []))
         self.all_scans_log = []
         self.start_time = 0.0
@@ -1607,6 +1681,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         settings_menu.add_command(label="Kopie zapasowe (częstotliwość / folder / przywracanie)...", command=self.open_backup_manager)
         settings_menu.add_separator()
         settings_menu.add_command(label="Włącz / Wyłącz auto-odświeżanie co godzinę", command=self.toggle_auto_refresh)
+        settings_menu.add_command(label="Powiadomienia e-mail (auto) / numeracja ciągła WZ-PZ...", command=self.open_email_notify_settings)
         settings_menu.add_command(label="Przełącz motyw (Ciemny/Jasny)", command=self.toggle_theme)
 
         lang_menu = tk.Menu(settings_menu, tearoff=0)
@@ -1622,6 +1697,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         db_menu.add_separator()
         db_menu.add_command(label="Test połączenia i diagnostyka...", command=self.run_diagnostics)
         db_menu.add_command(label="Kontrola spójności danych (duplikaty / braki / ujemne)...", command=self.check_data_consistency)
+        db_menu.add_command(label="Historia cen części (zapisy zmian)...", command=self.open_price_history_dialog)
         db_menu.add_command(label="Eksportuj całą bazę (wszystkie arkusze)...", command=self.export_database_full)
         db_menu.add_separator()
         db_menu.add_command(label="Eksportuj historię operacji do Excela (.xlsx)", command=self.export_history)
@@ -1657,6 +1733,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tools_menu.add_command(label="Analiza rotacji ABC...", command=self.report_abc_analysis)
         tools_menu.add_command(label="Oferta PDF dla klienta (Wyceniarka)...", command=self.generate_offer_pdf)
         tools_menu.add_command(label="PDF wydania (WZ z podpisami)...", command=self.generate_issue_pdf)
+        tools_menu.add_command(label="Podgląd wydruków WZ/PZ (historia dokumentów)...", command=self.open_print_preview_dialog)
         tools_menu.add_command(label="Raport remanentowy PDF (sekcje A–F)...", command=self.generate_remanent_pdf_report)
         tools_menu.add_command(label="Dziennik uprawnień i zmian ról...", command=self.open_permissions_journal)
         menubar.add_cascade(label="Narzędzia", menu=tools_menu)
@@ -1686,6 +1763,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "Ctrl + Z : Cofnij ostatnią operację (wydanie / przyjęcie / przesunięcie / skan)\n"
             "Ctrl + F : Globalna wyszukiwarka części\n"
             "Ctrl + B : Zrób kopię zapasową teraz\n"
+            "F2 : Przyjęcia (pole skanowania) | F3 : Wydania (pole skanowania) | F4 : Szybkie przesunięcie\n"
             "F5 : Odśwież dane z Google Sheets\n"
             "Enter (Wydania/Przyjęcia, tryb skanowania ciągłego): zatwierdź i skanuj następny"
         )
@@ -1711,6 +1789,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.bind('<Control-F>', lambda e: self.open_global_search())
         self.bind('<Control-b>', lambda e: self.backup_now())
         self.bind('<Control-B>', lambda e: self.backup_now())
+        self.bind_all('<F2>', lambda e: self._focus_tab_combo(self.tab_przyjecia, "search_combo_prz"))
+        self.bind_all('<F3>', lambda e: self._focus_tab_combo(self.tab_wydania, "search_combo_wyd"))
+        self.bind_all('<F4>', lambda e: self.open_quick_transfer())
 
     def setup_auto_refresh(self):
         if self.auto_refresh_job is not None:
@@ -2479,9 +2560,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return 0.0
 
     def generate_next_id(self, prefix):
+        counters = self.db.get("daily_counters", {})
+        if self.db.get("settings", {}).get("numeracja_ciagla"):
+            key = f"{prefix}-CONT"
+            current_cnt = counters.get(key, 0) + 1
+            counters[key] = current_cnt
+            self.db["daily_counters"] = counters
+            save_local_db(self.db)
+            return f"{prefix}-{current_cnt:05d}"
         today_str = datetime.now().strftime("%Y%m%d")
         host = self.get_clean_hostname()
-        counters = self.db.get("daily_counters", {})
         key = f"{prefix}-{host}-{today_str}"
         current_cnt = counters.get(key, 0) + 1
         counters[key] = current_cnt
@@ -2840,8 +2928,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         else:
             self._set_connection_status("offline")
             self.show_toast("Tryb Offline", tr("offline.info"), "warning", duration=5000)
+            self._load_offline_snapshot()
         self.check_proforma_notifications()
         threading.Thread(target=self.startup_reminders, daemon=True).start()
+        threading.Thread(target=self._auto_notify_loop, daemon=True).start()
         self.start_refresh_data()
 
     def start_refresh_data(self):
@@ -2929,8 +3019,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             }
             for c_code, p_info in new_products_db.items():
                 sqlite_upsert_part(c_code, p_info, req_stok=self.stok_wymagane_dict.get(c_code, 0))
+            old_db = self.products_db or {}
+            try:
+                for _c, _new in new_products_db.items():
+                    _new_cost = self.get_safe_float(_new.get("cost", 0))
+                    _old_cost = self.get_safe_float(old_db.get(_c, {}).get("cost", 0))
+                    if _old_cost > 0 and _new_cost > 0 and abs(_new_cost - _old_cost) > 0.005:
+                        sqlite_insert_price_history(
+                            _c, _new_cost,
+                            f"zmiana {_old_cost:.2f} -> {_new_cost:.2f}",
+                        )
+            except Exception as _pe:
+                self.log_error(f"Historia cen (zapis zmiany): {_pe}")
             self.products_db = new_products_db
             self._rebuild_alt_map()
+            try:
+                self.consistency_warnings = self._compute_consistency_warnings()
+            except Exception as _ce:
+                self.log_error(f"Kontrola spójności (auto): {_ce}")
 
             # Połączenie STOK_WYMAGANE z lokalnymi limitami
             self.stok_wymagane_dict = {}
@@ -3046,6 +3152,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.lbl_capital_detail = tb.Label(self.tab_dashboard, text="", bootstyle="secondary")
         self.lbl_capital_detail.pack(anchor="w", padx=10)
 
+        for _kpi in (self.kpi_deficits, self.kpi_critical):
+            try:
+                _kpi.bind("<Button-1>", lambda e: self.show_deficit_details())
+            except Exception:
+                pass
+
         # 2. Pasek ostrzeżenia, zamówienia i raportu e-mail
         alert_bar = tb.Frame(self.tab_dashboard, padding=(5, 4))
         alert_bar.pack(fill=tk.X, pady=(0, 6))
@@ -3054,6 +3166,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             alert_bar, text="Trwa analiza braków...", font=("Segoe UI", 11, "bold"), bootstyle="danger"
         )
         self.lbl_braki.pack(side=tk.LEFT, padx=5)
+
+        self.lbl_consistency = tb.Label(
+            alert_bar, text="Kontrola spójności...", font=("Segoe UI", 9), bootstyle="secondary"
+        )
+        self.lbl_consistency.pack(side=tk.LEFT, padx=12)
+        self.lbl_consistency.bind("<Button-1>", lambda e: self.show_consistency_details())
+        try:
+            self.lbl_braki.bind("<Button-1>", lambda e: self.show_deficit_details())
+        except Exception:
+            pass
 
         tb.Button(
             alert_bar,
@@ -3258,11 +3380,27 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         if deficits > 0:
             self.lbl_braki.config(
-                text=f"⚠ UWAGA: Posiadasz {deficits} pozycji poniżej minimum magazynowego (STOK)!",
+                text=f"⚠ UWAGA: Posiadasz {deficits} pozycji poniżej minimum magazynowego (STOK)! (kliknij, aby zobaczyć listę)",
                 bootstyle="danger"
             )
         else:
             self.lbl_braki.config(text="✔ Wszystkie stany magazynowe (STOK) w normie.", bootstyle="success")
+
+        if hasattr(self, "lbl_consistency"):
+            cw = getattr(self, "consistency_warnings", None) or {}
+            negs = cw.get("negatives", [])
+            dups = cw.get("duplicates", [])
+            if negs or dups:
+                self.lbl_consistency.config(
+                    text=(f"⚠ Kontrola spójności: {len(negs)} stanów ujemnych, "
+                          f"{len(dups)} zduplikowanych kodów zamiennych "
+                          f"(spr. {cw.get('time', '')}) — kliknij, aby zobaczyć"),
+                    bootstyle="warning",
+                )
+            else:
+                self.lbl_consistency.config(
+                    text="✔ Kontrola spójności: brak problemów.", bootstyle="success"
+                )
 
         for item in self.tree_feed.get_children():
             self.tree_feed.delete(item)
@@ -5772,6 +5910,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
             def _cloud_remanent():
                 try:
+                    self._backup_arkusz1_csv("remanent")
                     batch_data = []
                     corrected = 0
                     diff_value = 0.0
@@ -7603,7 +7742,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 continue
         return None
 
-    def _collect_history(self, op_type=None, code=None, date_from=None, date_to=None):
+    def _collect_history(self, op_type=None, code=None, date_from=None, date_to=None, wh=None, emp=None):
         def _norm(r):
             r = list(r) + [""] * 9
             return [str(x).strip() for x in r[:9]]
@@ -7637,12 +7776,18 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             dt_ = dt_.replace(hour=23, minute=59)
         op_up = (op_type or "").strip().upper()
         code_up = (code or "").strip().replace(" ", "").upper()
+        wh_up = (wh or "").strip().upper()
+        emp_up = (emp or "").strip().lower()
 
         out = []
         for n in raw:
             if op_up and op_up not in n[1].upper():
                 continue
             if code_up and code_up != n[3].replace(" ", "").upper():
+                continue
+            if wh_up and not (wh_up in ("NIEWPISANA",) and not n[5].strip()) and wh_up not in n[5].upper():
+                continue
+            if emp_up and emp_up not in n[8].lower():
                 continue
             d = self._parse_hist_dt(n[0])
             if df and (not d or d < df):
@@ -7667,6 +7812,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Label(top, text="Do (RRRR-MM-DD):").pack(side=tk.LEFT)
         self.logi_date_to = tb.Entry(top, width=11)
         self.logi_date_to.pack(side=tk.LEFT, padx=(2, 8))
+        tb.Label(top, text="Magazyn:").pack(side=tk.LEFT)
+        self.logi_wh_var = tk.StringVar(value="WSZYSTKIE")
+        tb.Combobox(top, textvariable=self.logi_wh_var,
+                    values=["WSZYSTKIE"] + list(WAREHOUSES.keys()) + ["NIEWPISANA"], width=12,
+                    state="readonly").pack(side=tk.LEFT, padx=(2, 8))
+        tb.Label(top, text="Pracownik:").pack(side=tk.LEFT)
+        self.logi_emp_var = tk.StringVar()
+        tb.Entry(top, textvariable=self.logi_emp_var, width=14).pack(side=tk.LEFT, padx=(2, 8))
         tb.Label(top, text="Szukaj:").pack(side=tk.LEFT)
         self.logi_search_var = tk.StringVar()
         tb.Entry(top, textvariable=self.logi_search_var, width=18).pack(side=tk.LEFT, padx=(2, 8))
@@ -7706,10 +7859,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         op_type = None if typ in ("", "WSZYSTKIE") else typ
         d_from = self.logi_date_from.get().strip()
         d_to = self.logi_date_to.get().strip()
+        wh_f = "" if (self.logi_wh_var.get() or "WSZYSTKIE").strip().upper() in ("", "WSZYSTKIE") else self.logi_wh_var.get().strip()
+        emp_f = (self.logi_emp_var.get() or "").strip()
         search = (self.logi_search_var.get() or "").strip().lower()
 
         def _worker():
-            rows = self._collect_history(op_type=op_type, date_from=d_from, date_to=d_to)
+            rows = self._collect_history(op_type=op_type, date_from=d_from, date_to=d_to,
+                                         wh=wh_f, emp=emp_f)
             if search:
                 rows = [n for n in rows if search in " ".join(n).lower()]
             rows = rows[-1000:]
@@ -8493,6 +8649,447 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "Części nie ma w bazie — dodaj ją najpierw przyciskiem '+ Dodaj zupełnie nową kartotekę części'.")
         self.show_warehouse_selection_prz(raw, clean, info)
 
+    # =========================================================================
+    # v9.0: SNAPSHOT OFFLINE, AUTO-KONTROLA SPÓJNOŚCI, KOPIE PRZED REMANENTEM,
+    #       POWIADOMIENIA E-MAIL, WZ/PZ CIĄGŁA NUMERACJA + PODGLĄD, KPI BRAKI,
+    #       HISTORIA CEN, SKRÓTY F2-F4
+    # =========================================================================
+
+    def _load_offline_snapshot(self):
+        try:
+            snap, last_ts = sqlite_load_all_parts()
+            if not snap:
+                return
+            self.products_db = snap
+            self._rebuild_alt_map()
+            self.parts_list = [f"{code} | {info.get('name', '')}" for code, info in snap.items()]
+            ts_disp = last_ts if last_ts else "nieznany"
+            self.update_status(f"Tryb offline — dane z ostatniej synchronizacji: {ts_disp}")
+        except Exception as e:
+            self.log_error(f"Snapshot offline: {e}")
+
+    def _compute_consistency_warnings(self):
+        negs = []
+        dups_map = {}
+        for code, info in (self.products_db or {}).items():
+            for wh, q in (info.get("stocks", {}) or {}).items():
+                if self.get_safe_int(q) < 0:
+                    negs.append((code, info.get("name", ""), wh, self.get_safe_int(q)))
+            for alt in info.get("alts", []) or []:
+                a = str(alt).strip().upper()
+                if a and a != code:
+                    dups_map.setdefault(a, []).append(code)
+        dups = [(a, ps) for a, ps in dups_map.items() if len(ps) > 1]
+        return {"negatives": negs, "duplicates": dups, "time": datetime.now().strftime("%H:%M")}
+
+    def show_consistency_details(self):
+        cw = getattr(self, "consistency_warnings", None) or {"negatives": [], "duplicates": [], "time": ""}
+        win = tb.Toplevel(title="Kontrola spójności danych")
+        win.geometry("760x520+220+140")
+        tb.Label(win, text=f"Kontrola spójności (sprawdzono o {cw.get('time', '')})",
+                 font=("Segoe UI", 11, "bold"), bootstyle="primary").pack(pady=(10, 4))
+        f1 = tb.Labelframe(win, text=f" Stany ujemne ({len(cw.get('negatives', []))}) ", padding=6, bootstyle="danger")
+        f1.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        cols1 = ("Kod", "Nazwa", "Magazyn", "Stan")
+        t1 = ttk.Treeview(f1, columns=cols1, show="headings", height=8)
+        for c, w in zip(cols1, (140, 300, 140, 80)):
+            t1.heading(c, text=c)
+            t1.column(c, width=w, anchor="w" if c == "Nazwa" else "center")
+        for n in cw.get("negatives", []):
+            t1.insert("", tk.END, values=tuple(n))
+        t1.pack(fill=tk.BOTH, expand=True)
+        f2 = tb.Labelframe(win, text=f" Zduplikowane kody zamienników ({len(cw.get('duplicates', []))}) ", padding=6, bootstyle="warning")
+        f2.pack(fill=tk.BOTH, expand=True, padx=10, pady=4)
+        cols2 = ("Kod zamienny", "Części główne")
+        t2 = ttk.Treeview(f2, columns=cols2, show="headings", height=8)
+        for c, w in zip(cols2, (240, 440)):
+            t2.heading(c, text=c)
+            t2.column(c, width=w, anchor="w")
+        for a, ps in cw.get("duplicates", []):
+            t2.insert("", tk.END, values=(a, ", ".join(ps)))
+        t2.pack(fill=tk.BOTH, expand=True)
+        tb.Button(win, text="Zamknij", command=win.destroy,
+                  bootstyle="secondary-outline").pack(pady=(4, 10))
+
+    def _backup_arkusz1_csv(self, reason="manual"):
+        if not (self.is_online and self.ws_arkusz1):
+            return ""
+        try:
+            values = self.gw.get_all_values(self.ws_arkusz1)
+            kopie_dir = os.path.join(APP_DIR, "kopie")
+            try:
+                os.makedirs(kopie_dir, exist_ok=True)
+            except Exception:
+                kopie_dir = APP_DIR
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            safe_reason = "".join(ch for ch in str(reason) if ch.isalnum() or ch in "-_") or "op"
+            path = os.path.join(kopie_dir, f"arkusz1_{safe_reason}_{stamp}.csv")
+            with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f, delimiter=";")
+                for r in values:
+                    w.writerow(list(r))
+            files = sorted(
+                [p for p in os.listdir(kopie_dir) if p.startswith("arkusz1_") and p.endswith(".csv")]
+            )
+            while len(files) > 20:
+                try:
+                    os.remove(os.path.join(kopie_dir, files.pop(0)))
+                except Exception:
+                    break
+            self.log_operation("KOPIA_ARKUSZ1", f"Kopia przed: {reason} -> {os.path.basename(path)} ({len(values)} wierszy)")
+            return path
+        except Exception as e:
+            self.log_error(f"Kopia Arkusz1 ({reason}): {e}")
+            return ""
+
+    def _auto_notify_loop(self):
+        try:
+            self.maybe_send_auto_notifications()
+        except Exception as e:
+            self.log_error(f"Powiadomienia auto: {e}")
+        try:
+            self.after(6 * 3600 * 1000,
+                       lambda: threading.Thread(target=self._auto_notify_loop, daemon=True).start())
+        except Exception:
+            pass
+
+    def maybe_send_auto_notifications(self, force=False):
+        settings = self.db.get("settings", {})
+        cfg = settings.get("email_notify", {}) or {}
+        if not cfg.get("enabled"):
+            return False
+        today = datetime.now().strftime("%Y-%m-%d")
+        if not force and settings.get("email_notify_last") == today:
+            return False
+        recipients = [r.strip() for r in str(cfg.get("recipients", "")).replace(";", ",").split(",") if r.strip()]
+        if not recipients:
+            return False
+
+        deficits = []
+        for code, info in (self.products_db or {}).items():
+            req = self.stok_wymagane_dict.get(code, self.stock_limits.get(code, {}).get("ILOŚĆ_STOK", 0))
+            if req <= 0:
+                continue
+            cur = self.get_safe_int(info.get("stocks", {}).get("ILOŚĆ_STOK", 0))
+            if cur < req:
+                deficits.append((code, info.get("name", ""), cur, req, req - cur))
+        deficits.sort(key=lambda x: x[4], reverse=True)
+        deficits = deficits[:40]
+
+        threshold = self.get_safe_int(settings.get("proforma_alert_days", 14))
+        today_dt = datetime.now()
+        overdue = []
+        for pid, p in (self.db.get("proformas", {}) or {}).items():
+            if str(p.get("status", "")) != "OCZEKUJE_NA_FV":
+                continue
+            d = None
+            for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+                try:
+                    d = datetime.strptime(str(p.get("date", ""))[:16].strip(), fmt)
+                    break
+                except Exception:
+                    continue
+            if d and (today_dt - d).days > threshold:
+                overdue.append((p.get("id", pid), str(p.get("date", ""))[:10],
+                                (today_dt - d).days, p.get("code", ""), p.get("name", "")))
+
+        if not deficits and not overdue:
+            self.db.setdefault("settings", {})["email_notify_last"] = today
+            save_local_db(self.db)
+            return False
+
+        rows_def = "".join(
+            f"<tr><td>{c}</td><td>{n}</td><td style='text-align:right;'>{s}</td><td style='text-align:right;'>{w}</td><td style='text-align:right; color:#c0392b;'><b>{b}</b></td></tr>"
+            for c, n, s, w, b in deficits
+        ) or "<tr><td colspan='5'>Brak braków.</td></tr>"
+        rows_ovr = "".join(
+            f"<tr><td>{i}</td><td>{d}</td><td style='text-align:right;'>{dd}</td><td>{c}</td><td>{n}</td></tr>"
+            for i, d, dd, c, n in overdue
+        ) or "<tr><td colspan='5'>Brak przeterminowanych proform.</td></tr>"
+
+        body = f"""
+        <html><body style="font-family: Arial, sans-serif;">
+        <h2 style="color:#0055A4;">Automatyczne powiadomienie magazynowe — {today_dt.strftime('%d.%m.%Y')}</h2>
+        <h3>Braki niskiego stanu (STOK) — top {len(deficits)}</h3>
+        <table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;">
+        <tr style="background:#f2f2f2;"><th>Kod</th><th>Nazwa</th><th>Stan</th><th>Wymagane</th><th>Brak</th></tr>
+        {rows_def}
+        </table>
+        <h3>Proformy przeterminowane (powyżej {threshold} dni bez FV)</h3>
+        <table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse;">
+        <tr style="background:#f2f2f2;"><th>ID</th><th>Data</th><th>Dni</th><th>Kod</th><th>Nazwa</th></tr>
+        {rows_ovr}
+        </table>
+        <p style="font-size:11px;color:grey;">Wiadomość automatyczna (raz dziennie) — Zintegrowany System Magazynowy GHP Eko-Serwis.</p>
+        </body></html>"""
+
+        ok = self._send_auto_email(
+            f"[MAGAZYN] Powiadomienie: {len(deficits)} braków, {len(overdue)} proform po terminie",
+            body, recipients,
+        )
+        if ok:
+            self.db.setdefault("settings", {})["email_notify_last"] = today
+            save_local_db(self.db)
+        return ok
+
+    def _send_auto_email(self, subject, html_body, recipients):
+        try:
+            settings = self.db.get("settings", {})
+            sender_email = settings.get("smtp_sender", "twoj_magazyn@ghpeko-serwis.pl")
+            msg = MIMEMultipart()
+            msg["From"] = sender_email
+            msg["To"] = ", ".join(recipients)
+            msg["Subject"] = subject
+            msg.attach(MIMEText(html_body, "html"))
+            smtp_host = str(APP_CONFIG["SMTP"].get("host") or SMTP_HOST)
+            smtp_port = int(APP_CONFIG["SMTP"].get("port") or SMTP_PORT)
+            smtp_user = str(APP_CONFIG["SMTP"].get("user") or SMTP_USER or sender_email)
+            smtp_pass = str(APP_CONFIG["SMTP"].get("password") or SMTP_PASSWORD or "")
+            if not smtp_pass:
+                self.log_error("Powiadomienia e-mail: brak hasła SMTP w konfiguracji.")
+                return False
+            if smtp_port == 465:
+                server = smtplib.SMTP_SSL(smtp_host, smtp_port)
+            else:
+                server = smtplib.SMTP(smtp_host, smtp_port)
+                server.starttls()
+            with server:
+                server.login(smtp_user, smtp_pass)
+                server.sendmail(sender_email, recipients, msg.as_string())
+            return True
+        except Exception as e:
+            self.log_error(f"Powiadomienia e-mail (wysyłka): {e}")
+            return False
+
+    def open_email_notify_settings(self):
+        settings = self.db.get("settings", {})
+        cfg = settings.get("email_notify", {}) or {}
+        win = tb.Toplevel(title="Powiadomienia e-mail (auto)")
+        win.geometry("520x360+280+170")
+        win.grab_set()
+        tb.Label(win, text="Powiadomienia e-mail (raz dziennie)", font=("Segoe UI", 11, "bold"),
+                 bootstyle="primary").pack(pady=(12, 6))
+        var_en = tk.BooleanVar(value=bool(cfg.get("enabled")))
+        tb.Checkbutton(win, text="Włącz automatyczne powiadomienia (niski stan + proformy po terminie)",
+                       variable=var_en, bootstyle="round-toggle").pack(anchor="w", padx=16, pady=4)
+        tb.Label(win, text="Odbiorcy (adresy e-mail po przecinku):", font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=16)
+        ent_rcp = tb.Entry(win, width=58)
+        ent_rcp.insert(0, cfg.get("recipients", settings.get("smtp_recipient", "")))
+        ent_rcp.pack(padx=16, pady=4, fill=tk.X)
+        var_cont = tk.BooleanVar(value=bool(settings.get("numeracja_ciagla")))
+        tb.Checkbutton(win, text="Numeracja ciągła dokumentów WZ/PZ (bez daty w numerze)",
+                       variable=var_cont, bootstyle="round-toggle").pack(anchor="w", padx=16, pady=4)
+
+        def _save():
+            st = self.db.setdefault("settings", {})
+            st["email_notify"] = {"enabled": bool(var_en.get()), "recipients": ent_rcp.get().strip()}
+            st["numeracja_ciagla"] = bool(var_cont.get())
+            st.pop("email_notify_last", None)
+            save_local_db(self.db)
+            messagebox.showinfo("Zapisano", "Ustawienia powiadomień i numeracji zapisane.", parent=win)
+            win.destroy()
+
+        bf = tb.Frame(win)
+        bf.pack(pady=10)
+        tb.Button(bf, text="Zapisz", command=_save, bootstyle="success").pack(side=tk.LEFT, padx=6)
+        tb.Button(bf, text="Wyślij test teraz", command=lambda: threading.Thread(
+            target=lambda: self.maybe_send_auto_notifications(force=True), daemon=True).start(),
+            bootstyle="info-outline").pack(side=tk.LEFT, padx=6)
+        tb.Button(bf, text="Anuluj", command=win.destroy, bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
+
+    def open_print_preview_dialog(self):
+        if not FPDF:
+            return messagebox.showwarning("Brak biblioteki", "Zainstaluj pakiet 'fpdf2' (pip install fpdf2).")
+        win = tb.Toplevel(title="Podgląd wydruków WZ/PZ — historia dokumentów")
+        win.geometry("900x600+180+80")
+        top = tb.Frame(win)
+        top.pack(fill=tk.X, padx=8, pady=6)
+        tb.Label(top, text="Filtr:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        filt_var = tk.StringVar(value="WSZYSTKIE")
+        tb.Combobox(top, textvariable=filt_var, values=["WSZYSTKIE", "WYDANIE", "PRZYJĘCIE"],
+                    width=13, state="readonly").pack(side=tk.LEFT, padx=(4, 14))
+        tree = ttk.Treeview(win, columns=("ID Dok.", "Typ", "Data", "Pozycji", "Sztuki"), show="headings", height=20)
+        for c, w in zip(("ID Dok.", "Typ", "Data", "Pozycji", "Sztuki"), (200, 110, 150, 80, 90)):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, anchor="center" if c != "ID Dok." else "w")
+        sb = tb.Scrollbar(win, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(8, 0), pady=4)
+        sb.pack(side=tk.LEFT, fill=tk.Y, pady=4)
+
+        self._doc_preview_map = {}
+
+        def _reload():
+            filt = (filt_var.get() or "WSZYSTKIE").strip().upper()
+            def _worker():
+                rows = self._collect_history()
+                groups = {}
+                for n in rows:
+                    doc_id = n[2]
+                    if not doc_id:
+                        continue
+                    g = groups.setdefault(doc_id, {"typ": n[1], "data": n[0], "items": []})
+                    g["items"].append(n)
+                def _fill():
+                    tree.delete(*tree.get_children())
+                    self._doc_preview_map = groups
+                    for doc_id, g in sorted(groups.items(), key=lambda kv: kv[1]["data"], reverse=True):
+                        typ_up = g["typ"].upper()
+                        if filt != "WSZYSTKIE" and filt not in typ_up:
+                            continue
+                        qty = sum(self._hist_qty_int(i[6]) for i in g["items"])
+                        tree.insert("", tk.END, values=(doc_id, g["typ"], g["data"], len(g["items"]), qty))
+                self.after(0, _fill)
+            threading.Thread(target=_worker, daemon=True).start()
+
+        filt_var.trace_add("write", lambda *a: _reload())
+
+        def _pdf_selected():
+            sel = tree.selection()
+            if not sel:
+                return messagebox.showinfo("Podgląd wydruków", "Zaznacz dokument z listy.", parent=win)
+            doc_id = tree.item(sel[0], "values")[0]
+            g = (getattr(self, "_doc_preview_map", {}) or {}).get(doc_id)
+            if not g:
+                return messagebox.showwarning("Brak danych", "Nie znaleziono pozycji dokumentu.", parent=win)
+            path = self._build_doc_pdf(doc_id, g["items"])
+            if path:
+                self._open_file_if_possible(path)
+
+        btns = tb.Frame(win)
+        btns.pack(fill=tk.X, padx=8, pady=6)
+        tb.Button(btns, text="Generuj PDF (WZ/PZ) z podpisami", command=_pdf_selected,
+                  bootstyle="primary").pack(side=tk.LEFT, padx=4)
+        tb.Button(btns, text="Odśwież", command=_reload, bootstyle="info-outline").pack(side=tk.LEFT, padx=4)
+        tb.Button(btns, text="Zamknij", command=win.destroy, bootstyle="secondary-outline").pack(side=tk.LEFT, padx=4)
+        _reload()
+
+    def _build_doc_pdf(self, doc_id, items):
+        try:
+            doc = self._pdf_setup_doc(
+                f"Dokument {doc_id}",
+                f"Wydruk z historii operacji — {datetime.now().strftime('%d.%m.%Y %H:%M')}",
+            )
+            doc.add_page()
+            typ_up = " ".join(str(i[1]).upper() for i in items)
+            doc_type = "PZ — PRZYJĘCIE" if "PRZYJ" in typ_up else "WZ — WYDANIE"
+            self._pdf_section(doc, doc_type)
+            headers = ("Data", "Typ", "Kod", "Nazwa", "Magazyn", "Ilość", "Stan po", "Stanowisko")
+            widths = (30, 22, 28, 46, 18, 12, 14, 30)
+            rows = [tuple(n) for n in items]
+            self._pdf_table(doc, headers, widths, rows, align_map={5: "C", 6: "C"})
+            total = sum(self._hist_qty_int(i[6]) for i in items)
+            self._pdf_section(doc, f"PODSUMOWANIE: pozycji {len(items)}, łącznie sztuk {total}")
+            self._pdf_signatures(doc, ("Wydał / Przyjął", "Odebrał", "Sprawdził"))
+            fname = f"{doc_type.split(' ')[0]}_{doc_id}.pdf"
+            path = os.path.join(self._raporty_dir(), fname)
+            doc.output(path)
+            return path
+        except Exception as e:
+            self.log_error(f"PDF dokumentu {doc_id}: {e}")
+            messagebox.showerror("Błąd PDF", f"Nie udało się wygenerować PDF:\n{e}")
+            return ""
+
+    def show_deficit_details(self, critical_only=False):
+        win = tb.Toplevel(title="Braki — wymagane vs stan")
+        win.geometry("820x560+240+120")
+        tb.Label(win, text="Braki na STOK — wymagane vs stan", font=("Segoe UI", 11, "bold"),
+                 bootstyle="danger").pack(pady=(10, 4))
+        var_crit = tk.BooleanVar(value=bool(critical_only))
+        top = tb.Frame(win)
+        top.pack(fill=tk.X, padx=10)
+        tb.Checkbutton(top, text="Tylko krytyczne (stan 0)", variable=var_crit,
+                       command=lambda: _fill(), bootstyle="round-toggle").pack(side=tk.LEFT)
+        cols = ("Kod", "Nazwa", "Stan STOK", "Wymagane", "Brak")
+        tree = ttk.Treeview(win, columns=cols, show="headings", height=18)
+        for c, w in zip(cols, (140, 320, 90, 100, 80)):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, anchor="w" if c == "Nazwa" else "center")
+        sb = tb.Scrollbar(win, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(10, 0), pady=4)
+        sb.pack(side=tk.LEFT, fill=tk.Y, pady=4)
+
+        def _fill():
+            tree.delete(*tree.get_children())
+            only_crit = bool(var_crit.get())
+            rows = []
+            for code, info in (self.products_db or {}).items():
+                req = self.stok_wymagane_dict.get(code, self.stock_limits.get(code, {}).get("ILOŚĆ_STOK", 0))
+                if req <= 0:
+                    continue
+                cur = self.get_safe_int(info.get("stocks", {}).get("ILOŚĆ_STOK", 0))
+                if cur >= req:
+                    continue
+                if only_crit and cur != 0:
+                    continue
+                rows.append((cur - req, code, info.get("name", ""), cur, req, req - cur))
+            rows.sort(key=lambda r: r[0])
+            for _, code, name, cur, req, brak in rows:
+                tree.insert("", tk.END, values=(code, name, cur, req, brak))
+            if hasattr(self, "lbl_deficit_info"):
+                self.lbl_deficit_info.config(text=f"Pozycji z brakiem: {len(rows)}")
+
+        _fill()
+        btns = tb.Frame(win)
+        btns.pack(fill=tk.X, padx=10, pady=6)
+        self.lbl_deficit_info = tb.Label(btns, text="", font=("Segoe UI", 9, "bold"))
+        self.lbl_deficit_info.pack(side=tk.LEFT, padx=6)
+        tb.Button(btns, text="Przejdź do uzupełnień STOK (przyjęcia)",
+                  command=lambda: (win.destroy(), self.notebook.select(self.tab_przyjecia)),
+                  bootstyle="success").pack(side=tk.RIGHT, padx=4)
+        tb.Button(btns, text="Generuj zamówienie (lista zakupowa)", command=self.generate_shopping_list_dialog,
+                  bootstyle="warning").pack(side=tk.RIGHT, padx=4)
+        tb.Button(btns, text="Zamknij", command=win.destroy, bootstyle="secondary-outline").pack(side=tk.RIGHT, padx=4)
+
+    def open_price_history_dialog(self):
+        win = tb.Toplevel(title="Historia cen części (zapisy zmian)")
+        win.geometry("640x520+280+140")
+        tb.Label(win, text="Historia cen części", font=("Segoe UI", 11, "bold"),
+                 bootstyle="primary").pack(pady=(10, 4))
+        top = tb.Frame(win)
+        top.pack(fill=tk.X, padx=10, pady=4)
+        tb.Label(top, text="Część:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        combo = tb.Combobox(top, values=[], width=48)
+        combo.pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+        cols = ("Data", "Cena kupna (PLN)", "Źródło zmiany")
+        tree = ttk.Treeview(win, columns=cols, show="headings", height=16)
+        for c, w in zip(cols, (150, 140, 290)):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, anchor="center" if c != "Źródło zmiany" else "w")
+        sb = tb.Scrollbar(win, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(10, 0), pady=4)
+        sb.pack(side=tk.LEFT, fill=tk.Y, pady=4)
+
+        def _load_part():
+            raw = combo.get().split("|")[0].strip().replace(" ", "").upper()
+            tree.delete(*tree.get_children())
+            for d, p, s in sqlite_load_price_history(raw):
+                try:
+                    p_disp = f"{float(p):.2f}"
+                except Exception:
+                    p_disp = str(p)
+                tree.insert("", tk.END, values=(d, p_disp, s))
+
+        parts_sorted = sorted(
+            (f"{c} | {i.get('name', '')}" for c, i in (self.products_db or {}).items()),
+        )
+        combo["values"] = parts_sorted
+        tb.Button(top, text="Pokaż", command=_load_part, bootstyle="info-outline").pack(side=tk.LEFT, padx=4)
+        tb.Label(win, text="Zmiany cen kupna są zapisywane automatycznie po każdej synchronizacji danych.",
+                 bootstyle="secondary").pack(pady=6)
+        tb.Button(win, text="Zamknij", command=win.destroy, bootstyle="secondary-outline").pack(pady=(0, 10))
+
+    def _focus_tab_combo(self, tab, attr):
+        try:
+            self.notebook.select(tab)
+            widget = getattr(self, attr, None)
+            if widget is not None and hasattr(widget, "focus_set"):
+                widget.focus_set()
+        except Exception:
+            pass
+
     def show_warehouse_selection_prz(self, raw_code, clean_code, info):
         if not self._require_write("przyjecia", "przyjęcia towaru"):
             return
@@ -8531,6 +9128,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         qty_var = tk.IntVar(value=1)
         tb.Spinbox(qf, from_=1, to=9999, textvariable=qty_var, width=7).pack(side=tk.LEFT, padx=6)
 
+        loc_var = tk.StringVar(value=self._serialize_locations(info.get("locations", {})))
+        lf = tb.Frame(win)
+        lf.pack(fill=tk.X, padx=12, pady=4)
+        tb.Label(lf, text="Lokalizacja (półka):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        tb.Entry(lf, textvariable=loc_var, width=28).pack(side=tk.LEFT, padx=6, fill=tk.X, expand=True)
+
         box = tb.Labelframe(win, text=" Wybierz magazyn docelowy ", padding=8, bootstyle="info")
         box.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
         for wh_key, wh_meta in WAREHOUSES.items():
@@ -8538,7 +9141,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             tb.Button(
                 box,
                 text=f"{wh_meta['short']} | Stan: {cur}",
-                command=lambda wk=wh_key: self._commit_receipt_popup(win, raw_code, clean_code, info, wk, _var_int(qty_var, 1)),
+                command=lambda wk=wh_key: self._commit_receipt_popup(
+                    win, raw_code, clean_code, info, wk, _var_int(qty_var, 1), loc_var.get().strip()),
                 bootstyle="success-outline",
             ).pack(fill=tk.X, pady=3)
 
@@ -8548,12 +9152,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                   bootstyle="secondary-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(btns, text="Anuluj", command=win.destroy, bootstyle="danger-outline").pack(side=tk.LEFT, padx=4)
 
-    def _commit_receipt_popup(self, win, raw_code, clean_code, info, wh, qty):
+    def _commit_receipt_popup(self, win, raw_code, clean_code, info, wh, qty, new_loc=""):
         win.destroy()
-        if self._execute_receipt(raw_code, clean_code, info, wh, qty):
+        if self._execute_receipt(raw_code, clean_code, info, wh, qty, new_loc=new_loc):
             threading.Thread(target=self._safe_refresh_data, daemon=True).start()
 
-    def _execute_receipt(self, raw_code, clean_code, info, wh, qty):
+    def _execute_receipt(self, raw_code, clean_code, info, wh, qty, new_loc=""):
         if not self._require_write("przyjecia", "przyjęcia towaru"):
             return False
         if not info or wh not in WAREHOUSES:
@@ -8582,6 +9186,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         else:
             self.db.setdefault("offline_queue", []).append(op)
         info.setdefault("stocks", {})[wh] = expected + qty
+        if str(new_loc or "").strip() and str(new_loc).strip() != self._serialize_locations(info.get("locations", {})):
+            info["locations"] = self._parse_locations(new_loc)
+            if row_idx > 0 and self.is_online and self.ws_arkusz1:
+                def _cloud_loc():
+                    try:
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, 9, str(new_loc).strip())
+                    except Exception as e:
+                        self.log_error(f"Zapis lokalizacji (przyjęcie): {e}")
+                threading.Thread(target=_cloud_loc, daemon=True).start()
         self.push_undo({"type": "PRZYJECIE", "op": op, "code": clean_code,
                         "local": {"wh": wh, "from": expected, "to": expected + qty}})
         self.record_historia_operacji("PRZYJĘCIE", doc_id, clean_code, info.get("name", ""), wh,

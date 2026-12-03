@@ -8748,7 +8748,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         templates = [dict(t) for t in self.get_label_templates()]
         win = tb.Toplevel(self)
         win.title(f"Kreator szablonów etykiet ({LABEL_PRINTER_INFO})")
-        win.geometry("1120x860")
+        win.geometry("1280x840")
+        win.minsize(1150, 680)
+        try:
+            win.state("zoomed")
+        except Exception:
+            pass
         try:
             win.grab_set()
         except Exception:
@@ -8762,6 +8767,34 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         right = tb.Frame(win)
         right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(4, 12), pady=12)
+
+        editor_wrap = tb.Labelframe(right, text=" Ustawienia szablonu ", padding=4)
+        editor_wrap.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+
+        ed_canvas = tk.Canvas(editor_wrap, highlightthickness=0, width=470)
+        ed_vsb = tb.Scrollbar(editor_wrap, orient="vertical", command=ed_canvas.yview)
+        ed_inner = tb.Frame(ed_canvas)
+        ed_inner.bind("<Configure>",
+                      lambda _e: ed_canvas.configure(scrollregion=ed_canvas.bbox("all")))
+        ed_canvas.create_window((0, 0), window=ed_inner, anchor="nw")
+        ed_canvas.configure(yscrollcommand=ed_vsb.set)
+        ed_canvas.pack(side=tk.LEFT, fill=tk.Y, expand=True)
+        ed_vsb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        def _ed_wheel(event):
+            try:
+                num = getattr(event, "num", None)
+                delta = getattr(event, "delta", 0) or 0
+                if num == 4 or delta > 0:
+                    ed_canvas.yview_scroll(-2, "units")
+                elif num == 5 or delta < 0:
+                    ed_canvas.yview_scroll(2, "units")
+            except Exception:
+                pass
+        for _w in (ed_canvas, ed_inner):
+            _w.bind("<MouseWheel>", _ed_wheel)
+            _w.bind("<Button-4>", _ed_wheel)
+            _w.bind("<Button-5>", _ed_wheel)
 
         def refresh_listbox(select_name=None):
             lb.delete(0, tk.END)
@@ -8841,7 +8874,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
             }
 
-        f = tb.Frame(right)
+        f = tb.Frame(ed_inner)
         f.pack(fill=tk.X)
 
         def grid_row(r, label, widget):
@@ -8881,7 +8914,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         grid_row(11, "Rozmiar QR [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
                                                                 textvariable=vars_["qr_size"], width=8))
 
-        pos_frame = tb.Labelframe(right, text=" Przesuwanie elementów (px: X = w bok, Y = w dół) ", padding=6)
+        pos_frame = tb.Labelframe(ed_inner, text=" Przesuwanie elementów (px: X = w bok, Y = w dół) ", padding=6)
         pos_frame.pack(fill=tk.X, pady=(6, 0))
         elems = [("Nagłówek", "badge"), ("Numer części", "part"), ("Zamiennik", "zam"), ("Nazwa", "name"),
                  ("Lokalizacja", "loc"), ("Kod kreskowy 1", "barcode"), ("Kod kreskowy 2", "barcode2"), ("Kod QR", "qr")]
@@ -8904,9 +8937,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                                                           columnspan=3, sticky="we", pady=4)
 
         prev_frame = tb.Labelframe(right, text=" Podgląd (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
-        prev_frame.pack(fill=tk.BOTH, expand=True, pady=6)
-        prev_lbl = tb.Label(prev_frame, text="(brak podglądu)")
-        prev_lbl.pack()
+        prev_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, pady=6)
+        prev_lbl = tb.Label(prev_frame, text="(brak podglądu)", anchor="center")
+        prev_lbl.pack(fill=tk.BOTH, expand=True)
         self._lbl_preview_photo = None
 
         def render_preview():
@@ -8919,9 +8952,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     return
                 try:
                     from PIL import ImageTk
-                    scale = min(1.0, 760.0 / img.width)
+                    scale = min(1.0, 620.0 / img.width, (prev_frame.winfo_height() - 40) / img.height) \
+                        if prev_frame.winfo_height() > 80 else min(1.0, 620.0 / img.width)
                     self._lbl_preview_photo = ImageTk.PhotoImage(
-                        image=img.resize((int(img.width * scale), int(img.height * scale))))
+                        image=img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale)))))
                     prev_lbl.config(image=self._lbl_preview_photo, text="")
                 except Exception:
                     pth = os.path.join(os.getcwd(), "etykiety", "_podglad_szablonu.png")

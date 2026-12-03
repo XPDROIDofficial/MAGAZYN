@@ -248,7 +248,7 @@ DEFAULT_ADMIN_PASSWORD = "admin123"
 
 TAB_KEYS = [
     "dashboard", "wydania", "przyjecia", "stan", "scanning", "stock",
-    "history", "pricer", "panasonic", "proformy", "reports", "control",
+    "history", "logi", "pricer", "panasonic", "proformy", "reports", "control",
 ]
 
 TAB_LABELS = {
@@ -259,6 +259,7 @@ TAB_LABELS = {
     "scanning": "Remanent",
     "stock": "Wymagane & Zakupy",
     "history": "Historia & Sesje",
+    "logi": "Logi Przyjęć & Wydań",
     "pricer": "Wyceniarka",
     "panasonic": "Mail Panasonic & Odbiór",
     "proformy": "Proformy & Dokumenty",
@@ -289,7 +290,7 @@ ROLES = {
     },
     "magazynier": {
         "label": "Magazynier",
-        "tabs": ["dashboard", "wydania", "przyjecia", "stan", "scanning", "stock", "reports", "control"],
+        "tabs": ["dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "reports", "control"],
         "read_only": False,
         "perms": {"edit_part", "undo", "issue", "receive", "inventory", "edit_required", "blind_scan"},
     },
@@ -308,14 +309,14 @@ ROLES = {
     },
     "kierownik_magazynu": {
         "label": "Kierownik magazynu (zatwierdzający)",
-        "tabs": ["dashboard", "wydania", "przyjecia", "stan", "scanning", "stock", "proformy", "reports", "control"],
+        "tabs": ["dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "proformy", "reports", "control"],
         "read_only": False,
         "perms": {"edit_part", "delete_part", "undo", "approve_undo_requests", "resolve_conflicts",
                   "issue", "receive", "inventory", "edit_required", "prices_edit", "settle_proforma", "blind_scan"},
     },
     "ksiegowosc": {
         "label": "Księgowość / fakturowanie",
-        "tabs": ["dashboard", "proformy", "reports"],
+        "tabs": ["dashboard", "logi", "proformy", "reports"],
         "read_only": False,
         "perms": {"settle_proforma", "documents_generate"},
     },
@@ -335,7 +336,7 @@ ROLES = {
     },
     "audytor": {
         "label": "Audytor (tylko odczyt)",
-        "tabs": ["dashboard", "history", "reports", "control"],
+        "tabs": ["dashboard", "history", "logi", "reports", "control"],
         "read_only": True,
         "perms": {"documents_generate"},
     },
@@ -379,11 +380,12 @@ def parse_tab_list(raw) -> list:
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.7",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.8",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
-        "tab.history": " 7. Historia & Sesje ", "tab.pricer": " 8. Wyceniarka ", "tab.panasonic": " 9. Mail Panasonic & Odbiór ",
-        "tab.proformy": " 10. Proformy & Dokumenty ", "tab.reports": " 11. Raporty ", "tab.control": " 12. Kontrola & Dane ",
+        "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
+        "tab.panasonic": " 10. Mail Panasonic & Odbiór ",
+        "tab.proformy": " 11. Proformy & Dokumenty ", "tab.reports": " 12. Raporty ", "tab.control": " 13. Kontrola & Dane ",
         "menu.settings": "Ustawienia i Widok", "menu.db": "Dane & Eksport", "menu.help": "Pomoc",
         "menu.lang": "Język / Language / Idioma",
         "status.online": "Połączono z Google Sheets", "status.offline": "Tryb Offline — praca lokalna, zmiany zostaną zsynchronizowane",
@@ -396,8 +398,9 @@ I18N = {
         "app.title": "Integrated Warehouse, Inventory-Count & Quotation System v6.0",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Issues (Out) ", "tab.przyjecia": " 3. Receipts (In) ",
         "tab.stan": " 4. Stock Levels ", "tab.remanent": " 5. Inventory Count ", "tab.stock": " 6. Targets & Purchasing ",
-        "tab.history": " 7. History & Sessions ", "tab.pricer": " 8. Quotations ", "tab.panasonic": " 9. Panasonic Mail & Pickup ",
-        "tab.proformy": " 10. Proformas & Documents ", "tab.reports": " 11. Reports ", "tab.control": " 12. Control & Data ",
+        "tab.history": " 7. History & Sessions ", "tab.logi": " 8. Receipts & Issues Log ", "tab.pricer": " 9. Quotations ",
+        "tab.panasonic": " 10. Panasonic Mail & Pickup ",
+        "tab.proformy": " 11. Proformas & Documents ", "tab.reports": " 12. Reports ", "tab.control": " 13. Control & Data ",
         "menu.settings": "Settings & View", "menu.db": "Data & Export", "menu.help": "Help",
         "menu.lang": "Language / Język / Idioma",
         "status.online": "Connected to Google Sheets", "status.offline": "Offline mode — working locally, changes will be synced",
@@ -410,8 +413,9 @@ I18N = {
         "app.title": "Sistema Integrado de Almacén, Inventario y Cotizaciones v6.0",
         "tab.dashboard": " 1. Panel ", "tab.wydania": " 2. Salidas ", "tab.przyjecia": " 3. Entradas ",
         "tab.stan": " 4. Existencias ", "tab.remanent": " 5. Inventario ", "tab.stock": " 6. Mínimos & Compras ",
-        "tab.history": " 7. Historial & Sesiones ", "tab.pricer": " 8. Cotizaciones ", "tab.panasonic": " 9. Correo Panasonic & Recogida ",
-        "tab.proformy": " 10. Proformas & Documentos ", "tab.reports": " 11. Informes ", "tab.control": " 12. Control & Datos ",
+        "tab.history": " 7. Historial & Sesiones ", "tab.logi": " 8. Registro de Entradas & Salidas ", "tab.pricer": " 9. Cotizaciones ",
+        "tab.panasonic": " 10. Correo Panasonic & Recogida ",
+        "tab.proformy": " 11. Proformas & Documentos ", "tab.reports": " 12. Informes ", "tab.control": " 13. Control & Datos ",
         "menu.settings": "Ajustes y Vista", "menu.db": "Datos & Exportación", "menu.help": "Ayuda",
         "menu.lang": "Idioma / Language / Język",
         "status.online": "Conectado a Google Sheets", "status.offline": "Modo sin conexión: cambios en cola, se sincronizarán",
@@ -1973,7 +1977,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "scanning": (self.tab_scanning, " 5. Remanent "),
             "stock": (self.tab_stock, " 6. Wymagane & Zakupy "),
             "history": (self.tab_history, " 7. Historia & Sesje "),
-            "pricer": (self.tab_pricer, " 8. Wyceniarka "),
+            "logi": (self.tab_logi, " 8. Logi Przyjęć & Wydań "),
+            "pricer": (self.tab_pricer, " 9. Wyceniarka "),
             "panasonic": (self.tab_panasonic, tr("tab.panasonic")),
             "proformy": (self.tab_proformy, tr("tab.proformy")),
             "reports": (self.tab_reports, tr("tab.reports")),
@@ -2312,6 +2317,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.tab_scanning = tb.Frame(self.notebook, padding=8)
         self.tab_stock = tb.Frame(self.notebook, padding=8)
         self.tab_history = tb.Frame(self.notebook, padding=8)
+        self.tab_logi = tb.Frame(self.notebook, padding=8)
         self.tab_pricer = tb.Frame(self.notebook, padding=8)
         self.tab_panasonic = tb.Frame(self.notebook, padding=8)
         self.tab_proformy = tb.Frame(self.notebook, padding=8)
@@ -2325,7 +2331,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.notebook.add(self.tab_scanning, text=" 5. Remanent ")
         self.notebook.add(self.tab_stock, text=" 6. Wymagane & Zakupy ")
         self.notebook.add(self.tab_history, text=" 7. Historia & Sesje ")
-        self.notebook.add(self.tab_pricer, text=" 8. Wyceniarka ")
+        self.notebook.add(self.tab_logi, text=" 8. Logi Przyjęć & Wydań ")
+        self.notebook.add(self.tab_pricer, text=" 9. Wyceniarka ")
         self.notebook.add(self.tab_panasonic, text=tr("tab.panasonic"))
         self.notebook.add(self.tab_proformy, text=tr("tab.proformy"))
         self.notebook.add(self.tab_reports, text=tr("tab.reports"))
@@ -2338,6 +2345,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self._build_scanning_tab()
         self._build_stock_tab()
         self._build_history_tab()
+        self.build_tab_logi()
         self._build_pricer_tab()
         self._build_panasonic_and_pickup_tab()
         self.build_tab_proformy()
@@ -3602,6 +3610,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Button(act_bar, text="Rozlicz Proformę (FV w chmurze)", command=self.settle_selected_proforma, bootstyle="warning-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(act_bar, text="Uzupełnienia FV (po ID)", command=self.open_uzupelnienia, bootstyle="info-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(act_bar, text="Pełny Podgląd Wydań (Filtry/CSV)", command=self.open_podglad_wydan, bootstyle="info").pack(side=tk.LEFT, padx=4)
+        tb.Button(act_bar, text="Kreator wydania (wybór magazynu)", command=self.open_wyd_kreator, bootstyle="success-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(act_bar, text="Panel Admina", command=self.open_admin_panel, bootstyle="danger").pack(side=tk.RIGHT, padx=4)
         tb.Button(act_bar, text="Wczytaj ostatnie wydania", command=self.load_recent_wydania_tree, bootstyle="secondary-outline").pack(side=tk.RIGHT, padx=4)
         
@@ -3684,8 +3693,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.show_toast("Rozliczono Proformę", f"Przypisano FV: {fv_num} (zaktualizowano w Google Sheets)", "success")
 
     def submit_wydanie(self):
-        if not self._require_write("wydania", "wydania części"):
-            return
         raw_sel = self.search_combo_wyd.get().strip()
         if not raw_sel:
             return messagebox.showwarning("Brak części", "Wybierz lub zeskanuj część do wydania.")
@@ -3693,13 +3700,19 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         raw_code, clean_code, part_info = self.resolve_barcode(raw_sel)
         part_name = part_info["name"] if part_info else (raw_sel.split("|")[1].strip() if "|" in raw_sel else "CZĘŚĆ SPOZA BAZY")
 
-        mag_name = self.wyd_mag_var.get()
-        qty = max(1, int(self.wyd_qty_var.get()))
+        self._execute_issue(
+            raw_code, clean_code, part_info, part_name,
+            self.wyd_mag_var.get(), self.wyd_qty_var.get(),
+            self.wyd_pv_ent.get().strip(), self.wyd_fv_ent.get().strip(),
+            self.wyd_proforma_var.get(),
+        )
+
+    def _execute_issue(self, raw_code, clean_code, part_info, part_name, mag_name, qty, pv_val, fv_val, is_proforma):
+        if not self._require_write("wydania", "wydania części"):
+            return False
+        qty = max(1, int(qty or 1))
         if not self._confirm_reservation_availability(clean_code, part_name, mag_name, qty):
-            return
-        pv_val = self.wyd_pv_ent.get().strip()
-        fv_val = self.wyd_fv_ent.get().strip()
-        is_proforma = self.wyd_proforma_var.get()
+            return False
 
         if is_proforma and not fv_val:
             fv_val = "PROFORMA"
@@ -3769,12 +3782,131 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         if self.continuous_scan_var.get():
             self.after(50, lambda: (self.search_combo_wyd.focus_set(), self.search_combo_wyd.set("")))
+        return True
 
     def _wyd_enter_scan(self, event=None):
         if self.continuous_scan_var.get():
             self.submit_wydanie()
-        else:
+            return
+        raw_sel = self.search_combo_wyd.get().strip()
+        if not raw_sel:
             self.on_wyd_part_selected()
+            return
+        raw_code, clean_code, part_info = self.resolve_barcode(raw_sel)
+        if part_info is None:
+            self.on_wyd_part_selected()
+            return
+        self.show_warehouse_selection_wyd(raw_code, clean_code, part_info, part_info["name"])
+
+    def open_wyd_kreator(self):
+        raw_sel = self.search_combo_wyd.get().strip()
+        if not raw_sel:
+            return messagebox.showwarning("Brak części", "Wybierz lub zeskanuj część do wydania.")
+        raw_code, clean_code, part_info = self.resolve_barcode(raw_sel)
+        part_name = part_info["name"] if part_info else (raw_sel.split("|")[1].strip() if "|" in raw_sel else "CZĘŚĆ SPOZA BAZY")
+        self.show_warehouse_selection_wyd(raw_code, clean_code, part_info, part_name)
+
+    def show_warehouse_selection_wyd(self, raw_code, clean_code, part_info, part_name):
+        if not self._require_write("wydania", "wydania części"):
+            return
+        stocks = part_info.get("stocks", {}) if part_info else {}
+        total = sum(self.get_safe_int(q) for q in stocks.values())
+        win = tb.Toplevel(title="Wydanie — Wybór Magazynu")
+        win.geometry("490x470+260+150")
+        win.grab_set()
+        tb.Label(win, text=f"Wydanie: {clean_code}", font=("Segoe UI", 12, "bold"), bootstyle="primary").pack(pady=(12, 2))
+        tb.Label(win, text=part_name or "", font=("Segoe UI", 9), wraplength=460).pack(pady=(0, 8))
+
+        def _switch_to(sub_code):
+            win.destroy()
+            sub_info = self.products_db.get(sub_code)
+            if sub_info:
+                self.show_warehouse_selection_wyd(sub_code, sub_code, sub_info, sub_info.get("name", ""))
+
+        if total <= 0:
+            subs_ok = [s for s in self._get_substitutes(clean_code)
+                       if sum(self.get_safe_int(q) for q in s["stocks"].values()) > 0]
+            if subs_ok:
+                warn = tb.Labelframe(win, text=" Brak stanu — dostępny zamiennik ", padding=8, bootstyle="danger")
+                warn.pack(fill=tk.X, padx=12, pady=4)
+                for s in subs_ok[:3]:
+                    s_tot = sum(self.get_safe_int(q) for q in s["stocks"].values())
+                    tb.Button(
+                        warn,
+                        text=f"Przełącz na zamiennik: {s['code']} ({s['name'] or '-'}) — {s_tot} szt.",
+                        command=lambda sc=s["code"]: _switch_to(sc),
+                        bootstyle="danger-outline",
+                    ).pack(fill=tk.X, pady=2)
+            else:
+                tb.Label(win, text="Brak stanu we wszystkich magazynach.", bootstyle="danger",
+                         font=("Segoe UI", 9, "bold")).pack(pady=4)
+
+        box = tb.Labelframe(win, text=" Wybierz magazyn źródłowy ", padding=8, bootstyle="info")
+        box.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
+        for wh_key, wh_meta in WAREHOUSES.items():
+            cur = self.get_safe_int(stocks.get(wh_key, 0))
+            btn = tb.Button(
+                box,
+                text=f"{wh_meta['short']} | Stan: {cur}",
+                command=lambda wk=wh_key: self._after_wh_choice_wyd(win, raw_code, clean_code, part_info, part_name, wk),
+                bootstyle="info-outline",
+            )
+            btn.pack(fill=tk.X, pady=3)
+            if cur <= 0:
+                btn.configure(state="disabled")
+
+        tb.Button(
+            win,
+            text="Wydaj bez pobierania (niewpisana)",
+            command=lambda: self._after_wh_choice_wyd(win, raw_code, clean_code, None, part_name, "niewpisana"),
+            bootstyle="secondary-outline",
+        ).pack(pady=(2, 10))
+
+    def _after_wh_choice_wyd(self, win, raw_code, clean_code, part_info, part_name, mag_name):
+        win.destroy()
+        self.show_action_selection_wyd(raw_code, clean_code, part_info, part_name, mag_name)
+
+    def show_action_selection_wyd(self, raw_code, clean_code, part_info, part_name, mag_name):
+        win = tb.Toplevel(title="Wydanie — Wybór Operacji")
+        win.geometry("420x380+280+180")
+        win.grab_set()
+        tb.Label(win, text=f"{clean_code} — {part_name or ''}", font=("Segoe UI", 10, "bold"),
+                 bootstyle="primary", wraplength=380).pack(pady=(12, 2))
+        tb.Label(win, text=f"Magazyn źródłowy: {WAREHOUSES.get(mag_name, {}).get('short', mag_name)}",
+                 font=("Segoe UI", 9)).pack(pady=(0, 6))
+
+        op_var = tk.StringVar(value="sprzedaz")
+        doc_var = tk.StringVar(value="")
+        qty_var = tk.IntVar(value=1)
+
+        box = tb.Labelframe(win, text=" Typ operacji ", padding=8, bootstyle="info")
+        box.pack(fill=tk.X, padx=12)
+        tb.Radiobutton(box, text="Sprzedaż (bez dokumentu)", variable=op_var, value="sprzedaz",
+                       bootstyle="info").pack(anchor="w")
+        tb.Radiobutton(box, text="Sprzedaż — Proforma / Faktura nr:", variable=op_var, value="proforma",
+                       bootstyle="info").pack(anchor="w", pady=(4, 0))
+        tb.Entry(box, textvariable=doc_var, width=22).pack(anchor="w", padx=18, pady=2)
+        tb.Radiobutton(box, text="Naprawa (numer REP):", variable=op_var, value="naprawa",
+                       bootstyle="info").pack(anchor="w", pady=(4, 0))
+
+        qbox = tb.Labelframe(win, text=" Ilość ", padding=8, bootstyle="secondary")
+        qbox.pack(fill=tk.X, padx=12, pady=8)
+        tb.Spinbox(qbox, from_=1, to=9999, textvariable=qty_var, width=8).pack(anchor="w")
+
+        def _confirm():
+            d = doc_var.get().strip()
+            pv_val, fv_val, is_proforma = "", "", False
+            if op_var.get() == "proforma":
+                is_proforma = True
+                pv_val = d
+            elif op_var.get() == "naprawa":
+                pv_val = d
+            win.destroy()
+            self._execute_issue(raw_code, clean_code, part_info, part_name, mag_name,
+                                qty_var.get(), pv_val, fv_val, is_proforma)
+
+        tb.Button(win, text="Potwierdź wydanie", command=_confirm, bootstyle="success",
+                  padding=(14, 6)).pack(pady=(2, 12))
 
     def load_recent_wydania_tree(self):
         if not self.is_online or not self.ws_wydania:
@@ -4358,7 +4490,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             variable=self.continuous_scan_var, bootstyle="info-round-toggle",
         ).pack(side=tk.LEFT)
         tb.Button(r3, text="Kosz dokumentu (wiele pozycji naraz)", command=self.open_doc_basket, bootstyle="warning-outline").pack(side=tk.LEFT, padx=10)
-        tb.Button(r3, text="Szybkie przesunięcie X → Y", command=self.open_quick_transfer, bootstyle="success-outline").pack(side=tk.LEFT)
+        tb.Button(r3, text="Kreator przyjęcia (podpowiedź STOK/MAGAZYN)", command=self.open_prz_kreator, bootstyle="success-outline").pack(side=tk.LEFT)
+        tb.Button(r3, text="Szybkie przesunięcie X → Y", command=self.open_quick_transfer, bootstyle="success-outline").pack(side=tk.LEFT, padx=10)
 
         # Sugerowane przesunięcia z Magazynu Głównego na STOK
         trans_box = tb.Labelframe(
@@ -7434,6 +7567,360 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return getattr(self, "_historia_rows_cache", [])
 
     # =========================================================================
+    # LOGI PRZYJĘĆ & WYDAŃ + RAPORTY PDF (wydań / przyjęć / części)
+    # =========================================================================
+
+    def _parse_hist_dt(self, s):
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(str(s)[:16].strip(), fmt)
+            except Exception:
+                continue
+        return None
+
+    def _collect_history(self, op_type=None, code=None, date_from=None, date_to=None):
+        def _norm(r):
+            r = list(r) + [""] * 9
+            return [str(x).strip() for x in r[:9]]
+
+        raw, seen = [], set()
+        for r in self._get_historia_rows(force=False):
+            n = _norm(r)
+            key = tuple(n[:8])
+            if key in seen:
+                continue
+            seen.add(key)
+            raw.append(n)
+        try:
+            conn = sqlite3.connect(SQLITE_DB_FILE)
+            for row in conn.execute(
+                "SELECT timestamp, op_type, doc_id, part_code, part_name, warehouse, qty_str, stock_after, employee FROM history"
+            ):
+                n = [str(x).strip() for x in (list(row) + [""] * 9)[:9]]
+                key = tuple(n[:8])
+                if key in seen:
+                    continue
+                seen.add(key)
+                raw.append(n)
+            conn.close()
+        except Exception:
+            pass
+
+        df = self._parse_hist_dt(date_from) if date_from else None
+        dt_ = self._parse_hist_dt(date_to) if date_to else None
+        if dt_:
+            dt_ = dt_.replace(hour=23, minute=59)
+        op_up = (op_type or "").strip().upper()
+        code_up = (code or "").strip().replace(" ", "").upper()
+
+        out = []
+        for n in raw:
+            if op_up and op_up not in n[1].upper():
+                continue
+            if code_up and code_up != n[3].replace(" ", "").upper():
+                continue
+            d = self._parse_hist_dt(n[0])
+            if df and (not d or d < df):
+                continue
+            if dt_ and (not d or d > dt_):
+                continue
+            out.append(n)
+        out.sort(key=lambda n: n[0])
+        return out
+
+    def build_tab_logi(self):
+        top = tb.Frame(self.tab_logi)
+        top.pack(fill=tk.X, pady=(0, 6))
+        tb.Label(top, text="Typ:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 4))
+        self.logi_typ_var = tk.StringVar(value="WSZYSTKIE")
+        tb.Combobox(top, textvariable=self.logi_typ_var,
+                    values=["WSZYSTKIE", "WYDANIE", "PRZYJĘCIE"], width=13,
+                    state="readonly").pack(side=tk.LEFT, padx=(0, 10))
+        tb.Label(top, text="Od (RRRR-MM-DD):").pack(side=tk.LEFT)
+        self.logi_date_from = tb.Entry(top, width=11)
+        self.logi_date_from.pack(side=tk.LEFT, padx=(2, 8))
+        tb.Label(top, text="Do (RRRR-MM-DD):").pack(side=tk.LEFT)
+        self.logi_date_to = tb.Entry(top, width=11)
+        self.logi_date_to.pack(side=tk.LEFT, padx=(2, 8))
+        tb.Label(top, text="Szukaj:").pack(side=tk.LEFT)
+        self.logi_search_var = tk.StringVar()
+        tb.Entry(top, textvariable=self.logi_search_var, width=18).pack(side=tk.LEFT, padx=(2, 8))
+        tb.Button(top, text="Odśwież", command=self.refresh_logi_tree,
+                  bootstyle="info-outline").pack(side=tk.LEFT, padx=4)
+
+        top2 = tb.Frame(self.tab_logi)
+        top2.pack(fill=tk.X, pady=(0, 6))
+        tb.Button(top2, text="Raport PDF wydań (zakres dat)",
+                  command=lambda: self.open_movement_pdf_dialog("WYDANIE"),
+                  bootstyle="danger-outline").pack(side=tk.LEFT, padx=4)
+        tb.Button(top2, text="Raport PDF przyjęć (zakres dat)",
+                  command=lambda: self.open_movement_pdf_dialog("PRZYJĘCIE"),
+                  bootstyle="success-outline").pack(side=tk.LEFT, padx=4)
+        tb.Button(top2, text="Raport PDF części (wszystkie ruchy)",
+                  command=self.open_part_movement_pdf_dialog,
+                  bootstyle="primary-outline").pack(side=tk.LEFT, padx=4)
+        self.lbl_logi_info = tb.Label(top2, text="", bootstyle="info")
+        self.lbl_logi_info.pack(side=tk.LEFT, padx=12)
+
+        cols = ("Data", "Typ", "ID Dok.", "Kod", "Nazwa", "Magazyn", "Ilość", "Stan po", "Stanowisko")
+        self.tree_logi = ttk.Treeview(self.tab_logi, columns=cols, show="headings", height=20)
+        widths = (120, 95, 90, 120, 240, 100, 70, 80, 190)
+        for c, w in zip(cols, widths):
+            self.tree_logi.heading(c, text=c)
+            self.tree_logi.column(c, width=w, anchor="w" if c in ("Nazwa", "Stanowisko") else "center")
+        sb = tb.Scrollbar(self.tab_logi, orient="vertical", command=self.tree_logi.yview)
+        self.tree_logi.configure(yscrollcommand=sb.set)
+        self.tree_logi.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(6, 0), pady=4)
+        sb.pack(side=tk.LEFT, fill=tk.Y, pady=4)
+        self.refresh_logi_tree()
+
+    def refresh_logi_tree(self):
+        if not hasattr(self, "tree_logi"):
+            return
+        typ = (self.logi_typ_var.get() or "WSZYSTKIE").strip().upper()
+        op_type = None if typ in ("", "WSZYSTKIE") else typ
+        d_from = self.logi_date_from.get().strip()
+        d_to = self.logi_date_to.get().strip()
+        search = (self.logi_search_var.get() or "").strip().lower()
+
+        def _worker():
+            rows = self._collect_history(op_type=op_type, date_from=d_from, date_to=d_to)
+            if search:
+                rows = [n for n in rows if search in " ".join(n).lower()]
+            rows = rows[-1000:]
+
+            def _fill():
+                if not hasattr(self, "tree_logi"):
+                    return
+                self.tree_logi.delete(*self.tree_logi.get_children())
+                for n in rows:
+                    self.tree_logi.insert("", tk.END, values=tuple(n))
+                if hasattr(self, "lbl_logi_info"):
+                    self.lbl_logi_info.config(text=f"Logi: {len(rows)} wpisów (max 1000)")
+
+            self.after(0, _fill)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_file_if_possible(self, path):
+        try:
+            if path and os.path.exists(path) and hasattr(os, "startfile"):
+                os.startfile(path)
+        except Exception:
+            pass
+
+    def _raporty_dir(self):
+        d = os.path.join(APP_DIR, "raporty")
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            d = APP_DIR
+        return d
+
+    def open_movement_pdf_dialog(self, op_type="WYDANIE"):
+        if not FPDF:
+            return messagebox.showwarning("Brak biblioteki", "Zainstaluj pakiet 'fpdf2' (pip install fpdf2).")
+        today = datetime.now()
+        label = "wydań" if op_type == "WYDANIE" else "przyjęć"
+        win = tb.Toplevel(title=f"Raport {label} — zakres dat")
+        win.geometry("380x240+300+200")
+        win.grab_set()
+        tb.Label(win, text=f"Raport {label} — zakres dat", font=("Segoe UI", 11, "bold"),
+                 bootstyle="primary").pack(pady=(12, 8))
+        f1 = tb.Frame(win)
+        f1.pack(pady=3)
+        tb.Label(f1, text="Od (RRRR-MM-DD):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        e_from = tb.Entry(f1, width=12)
+        e_from.pack(side=tk.LEFT, padx=6)
+        e_from.insert(0, today.replace(day=1).strftime("%Y-%m-%d"))
+        f2 = tb.Frame(win)
+        f2.pack(pady=3)
+        tb.Label(f2, text="Do (RRRR-MM-DD):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        e_to = tb.Entry(f2, width=12)
+        e_to.pack(side=tk.LEFT, padx=6)
+        e_to.insert(0, today.strftime("%Y-%m-%d"))
+        lbl_st = tb.Label(win, text="", bootstyle="info")
+        lbl_st.pack(pady=6)
+
+        def _gen():
+            d_from, d_to = e_from.get().strip(), e_to.get().strip()
+            btn.config(state="disabled")
+            lbl_st.config(text="Generowanie PDF w tle...")
+
+            def _worker():
+                err, path = "", ""
+                try:
+                    path = self._build_movement_pdf(op_type, d_from, d_to)
+                except Exception as e:
+                    err = str(e)
+
+                def _done():
+                    btn.config(state="normal")
+                    if err:
+                        lbl_st.config(text=f"Błąd: {err}", bootstyle="danger")
+                        return
+                    win.destroy()
+                    self._open_file_if_possible(path)
+                    messagebox.showinfo("Raport gotowy", f"Zapisano raport:\n{path}")
+
+                self.after(0, _done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        btn = tb.Button(win, text="Generuj PDF", command=_gen, bootstyle="success", padding=(12, 5))
+        btn.pack(pady=8)
+
+    def _hist_qty_int(self, qty_str):
+        digits = re.sub(r"[^0-9]", "", str(qty_str or ""))
+        return self.get_safe_int(digits) if digits else 0
+
+    def _build_movement_pdf(self, op_type, d_from, d_to):
+        rows = self._collect_history(op_type=op_type, date_from=d_from, date_to=d_to)
+        doc = self._pdf_setup_doc(
+            f"Raport {'wydań' if op_type == 'WYDANIE' else 'przyjęć'}",
+            f"Zakres: {d_from or 'początek'} — {d_to or datetime.now().strftime('%Y-%m-%d')}    Operacji: {len(rows)}")
+        if doc is None:
+            raise RuntimeError("Brak biblioteki fpdf2")
+
+        self._pdf_section(doc, "LISTA OPERACJI")
+        headers = ["Data", "ID Dok.", "Kod", "Nazwa", "Magazyn", "Ilość", "Stan po", "Stanowisko"]
+        widths = [26, 20, 24, 48, 18, 12, 14, 28]
+        table_rows = [[n[0], n[2], n[3], n[4], n[5], n[6], n[7], n[8]] for n in rows]
+        self._pdf_table(doc, headers, widths, table_rows, font_size=7.0, align_map={5: "C", 6: "C"})
+
+        total_qty = sum(self._hist_qty_int(n[6]) for n in rows)
+        per_wh, per_part = {}, {}
+        for n in rows:
+            q = self._hist_qty_int(n[6])
+            per_wh[n[5] or "-"] = per_wh.get(n[5] or "-", 0) + q
+            key = (n[3] or "-", n[4] or "-")
+            per_part[key] = per_part.get(key, 0) + q
+
+        self._pdf_section(doc, "PODSUMOWANIE")
+        doc.set_font(doc._font_name, "", 9)
+        doc.cell(0, 6, self._pdf_txt(doc, f"Liczba operacji: {len(rows)}    Suma sztuk: {total_qty}"), ln=True)
+        doc.ln(2)
+        self._pdf_table(doc, ["Magazyn", "Sztuki"], [60, 30],
+                        [[w, q] for w, q in sorted(per_wh.items())],
+                        font_size=8.5, align_map={1: "C"})
+        doc.ln(3)
+        top_parts = sorted(per_part.items(), key=lambda kv: kv[1], reverse=True)[:10]
+        self._pdf_table(doc, ["Top część (Kod)", "Nazwa", "Sztuki"], [40, 90, 25],
+                        [[k, nm, q] for (k, nm), q in top_parts],
+                        font_size=8.5, align_map={2: "C"})
+
+        fname = f"raport_{'wydan' if op_type == 'WYDANIE' else 'przyjec'}_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf"
+        full = os.path.join(self._raporty_dir(), fname)
+        doc.output(full)
+        return full
+
+    def open_part_movement_pdf_dialog(self):
+        if not FPDF:
+            return messagebox.showwarning("Brak biblioteki", "Zainstaluj pakiet 'fpdf2' (pip install fpdf2).")
+        win = tb.Toplevel(title="Raport PDF — historia części")
+        win.geometry("460x310+300+180")
+        win.grab_set()
+        tb.Label(win, text="Raport ruchów części (wydania + przyjęcia)", font=("Segoe UI", 11, "bold"),
+                 bootstyle="primary").pack(pady=(12, 8))
+        f0 = tb.Frame(win)
+        f0.pack(pady=3, fill=tk.X, padx=14)
+        tb.Label(f0, text="Część:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        combo = tb.Combobox(f0, values=self.parts_list, width=34)
+        combo.pack(side=tk.LEFT, padx=6)
+        if self.parts_list:
+            combo.set(self.parts_list[0])
+        f1 = tb.Frame(win)
+        f1.pack(pady=3)
+        tb.Label(f1, text="Od (RRRR-MM-DD):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        e_from = tb.Entry(f1, width=12)
+        e_from.pack(side=tk.LEFT, padx=6)
+        f2 = tb.Frame(win)
+        f2.pack(pady=3)
+        tb.Label(f2, text="Do (RRRR-MM-DD):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        e_to = tb.Entry(f2, width=12)
+        e_to.pack(side=tk.LEFT, padx=6)
+        lbl_st = tb.Label(win, text="", bootstyle="info")
+        lbl_st.pack(pady=6)
+
+        def _gen():
+            raw = combo.get().strip()
+            if not raw:
+                return messagebox.showwarning("Brak części", "Wybierz część.", parent=win)
+            code = raw.split("|")[0].strip().replace(" ", "").upper()
+            d_from, d_to = e_from.get().strip(), e_to.get().strip()
+            btn.config(state="disabled")
+            lbl_st.config(text="Generowanie PDF w tle...")
+
+            def _worker():
+                err, path = "", ""
+                try:
+                    path = self._build_part_movement_pdf(code, d_from, d_to)
+                except Exception as e:
+                    err = str(e)
+
+                def _done():
+                    btn.config(state="normal")
+                    if err:
+                        lbl_st.config(text=f"Błąd: {err}", bootstyle="danger")
+                        return
+                    win.destroy()
+                    self._open_file_if_possible(path)
+                    messagebox.showinfo("Raport gotowy", f"Zapisano raport:\n{path}")
+
+                self.after(0, _done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        btn = tb.Button(win, text="Generuj PDF", command=_gen, bootstyle="success", padding=(12, 5))
+        btn.pack(pady=8)
+
+    def _build_part_movement_pdf(self, code, d_from, d_to):
+        clean = str(code).replace(" ", "").upper()
+        info = self.products_db.get(clean, {})
+        name = info.get("name", "")
+        wyd = self._collect_history(op_type="WYDANIE", code=clean, date_from=d_from, date_to=d_to)
+        prz = self._collect_history(op_type="PRZYJĘCIE", code=clean, date_from=d_from, date_to=d_to)
+        doc = self._pdf_setup_doc(
+            f"Raport ruchów części: {clean}",
+            f"{name}    Zakres: {d_from or 'początek'} — {d_to or datetime.now().strftime('%Y-%m-%d')}")
+        if doc is None:
+            raise RuntimeError("Brak biblioteki fpdf2")
+
+        doc.set_font(doc._font_name, "", 9)
+        st = info.get("stocks", {})
+        st_txt = " | ".join(f"{WAREHOUSES[w]['short']}: {self.get_safe_int(st.get(w, 0))}" for w in WAREHOUSES)
+        doc.cell(0, 6, self._pdf_txt(doc, f"Stany aktualne: {st_txt}"), ln=True)
+        alts = ", ".join(info.get("alts", [])) or "brak"
+        doc.cell(0, 6, self._pdf_txt(doc, f"Zamienniki: {alts}"), ln=True)
+        doc.ln(2)
+
+        headers = ["Data", "ID Dok.", "Magazyn", "Ilość", "Stan po", "Stanowisko"]
+        widths = [30, 24, 22, 16, 18, 70]
+        self._pdf_section(doc, f"WYDANIA ({len(wyd)})")
+        self._pdf_table(doc, headers, widths,
+                        [[n[0], n[2], n[5], n[6], n[7], n[8]] for n in wyd],
+                        font_size=7.5, align_map={3: "C", 4: "C"})
+        self._pdf_section(doc, f"PRZYJĘCIA ({len(prz)})")
+        self._pdf_table(doc, headers, widths,
+                        [[n[0], n[2], n[5], n[6], n[7], n[8]] for n in prz],
+                        font_size=7.5, align_map={3: "C", 4: "C"})
+
+        wyd_szt = sum(self._hist_qty_int(n[6]) for n in wyd)
+        prz_szt = sum(self._hist_qty_int(n[6]) for n in prz)
+        self._pdf_section(doc, "PODSUMOWANIE")
+        doc.set_font(doc._font_name, "", 9)
+        doc.cell(0, 6, self._pdf_txt(
+            doc,
+            f"Wydano łącznie: {wyd_szt} szt.    Przyjęto łącznie: {prz_szt} szt.    "
+            f"Bilans: {prz_szt - wyd_szt:+d} szt."), ln=True)
+
+        safe_code = re.sub(r"[^A-Za-z0-9_-]", "_", clean)
+        fname = f"raport_czesci_{safe_code}_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf"
+        full = os.path.join(self._raporty_dir(), fname)
+        doc.output(full)
+        return full
+
+    # =========================================================================
     # OSTRZEŻENIE O STANIE, ZAMIENNIKI, SZYBKIE PRZESUNIĘCIE
     # =========================================================================
 
@@ -7956,15 +8443,102 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return
         clean = raw.split("|")[0].strip().replace(" ", "").upper()
         info = self.products_db.get(clean)
-        wh = self.prz_mag_var.get() if hasattr(self, "prz_mag_var") else list(WAREHOUSES.keys())[0]
-        if not info or wh not in WAREHOUSES:
+        if self.continuous_scan_var.get():
+            wh = self.prz_mag_var.get() if hasattr(self, "prz_mag_var") else list(WAREHOUSES.keys())[0]
+            ok = self._execute_receipt(raw, clean, info, wh, int(self.prz_qty_var.get() or 1))
+            if ok:
+                self.search_combo_prz.set("")
+                self.after(150, lambda: self.search_combo_prz.focus_set())
             return
-        qty = max(1, int(self.prz_qty_var.get() or 1))
+        if not info:
+            return messagebox.showwarning(
+                "Nieznana część",
+                "Części nie ma w bazie — dodaj ją najpierw przyciskiem '+ Dodaj zupełnie nową kartotekę części'.")
+        self.show_warehouse_selection_prz(raw, clean, info)
+
+    def open_prz_kreator(self):
+        raw = (self.search_combo_prz.get() or "").strip()
+        if not raw:
+            return messagebox.showwarning("Brak części", "Wybierz lub zeskanuj część do przyjęcia.")
+        clean = raw.split("|")[0].strip().replace(" ", "").upper()
+        info = self.products_db.get(clean)
+        if not info:
+            return messagebox.showwarning(
+                "Nieznana część",
+                "Części nie ma w bazie — dodaj ją najpierw przyciskiem '+ Dodaj zupełnie nową kartotekę części'.")
+        self.show_warehouse_selection_prz(raw, clean, info)
+
+    def show_warehouse_selection_prz(self, raw_code, clean_code, info):
+        if not self._require_write("przyjecia", "przyjęcia towaru"):
+            return
+        stocks = info.get("stocks", {})
+        stok_req = self.get_safe_int(self.stok_wymagane_dict.get(clean_code, 0))
+        stok_cur = self.get_safe_int(stocks.get("ILOŚĆ_STOK", 0))
+        win = tb.Toplevel(title="Przyjęcie do Magazynu")
+        win.geometry("480x560+260+140")
+        win.grab_set()
+        tb.Label(win, text=f"Przyjęcie: {clean_code}", font=("Segoe UI", 12, "bold"),
+                 bootstyle="success").pack(pady=(12, 2))
+        tb.Label(win, text=info.get("name", ""), font=("Segoe UI", 9), wraplength=440).pack(pady=(0, 6))
+
+        if stok_req > stok_cur:
+            warn = tb.Labelframe(win, text=" Brak na STOK ", padding=8, bootstyle="danger")
+            warn.pack(fill=tk.X, padx=12, pady=4)
+            tb.Label(
+                warn,
+                text=("⚠ NALEŻY PRZYJĄĆ NA 'STOK'!\n"
+                      f"Wymagane na STOK: {stok_req} szt. | Obecnie: {stok_cur} szt. | "
+                      f"Brak: {stok_req - stok_cur} szt."),
+                bootstyle="danger", font=("Segoe UI", 9, "bold"), justify=tk.LEFT,
+            ).pack()
+        else:
+            okf = tb.Labelframe(win, text=" Stan STOK ", padding=8, bootstyle="success")
+            okf.pack(fill=tk.X, padx=12, pady=4)
+            tb.Label(
+                okf,
+                text=f"STOK w normie ({stok_cur}/{stok_req}) — można przyjąć na MAGAZYN.",
+                bootstyle="success", font=("Segoe UI", 9),
+            ).pack()
+
+        qf = tb.Frame(win)
+        qf.pack(fill=tk.X, padx=12, pady=4)
+        tb.Label(qf, text="Ilość (+):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        qty_var = tk.IntVar(value=1)
+        tb.Spinbox(qf, from_=1, to=9999, textvariable=qty_var, width=7).pack(side=tk.LEFT, padx=6)
+
+        box = tb.Labelframe(win, text=" Wybierz magazyn docelowy ", padding=8, bootstyle="info")
+        box.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
+        for wh_key, wh_meta in WAREHOUSES.items():
+            cur = self.get_safe_int(stocks.get(wh_key, 0))
+            tb.Button(
+                box,
+                text=f"{wh_meta['short']} | Stan: {cur}",
+                command=lambda wk=wh_key: self._commit_receipt_popup(win, raw_code, clean_code, info, wk, qty_var.get()),
+                bootstyle="success-outline",
+            ).pack(fill=tk.X, pady=3)
+
+        btns = tb.Frame(win)
+        btns.pack(pady=(2, 10))
+        tb.Button(btns, text="Drukuj etykietę (Brother)", command=lambda: self.open_brother_label_dialog(clean_code),
+                  bootstyle="secondary-outline").pack(side=tk.LEFT, padx=4)
+        tb.Button(btns, text="Anuluj", command=win.destroy, bootstyle="danger-outline").pack(side=tk.LEFT, padx=4)
+
+    def _commit_receipt_popup(self, win, raw_code, clean_code, info, wh, qty):
+        win.destroy()
+        if self._execute_receipt(raw_code, clean_code, info, wh, qty):
+            threading.Thread(target=self._safe_refresh_data, daemon=True).start()
+
+    def _execute_receipt(self, raw_code, clean_code, info, wh, qty):
+        if not self._require_write("przyjecia", "przyjęcia towaru"):
+            return False
+        if not info or wh not in WAREHOUSES:
+            return False
+        qty = max(1, int(qty or 1))
         row_idx = info.get("row_index", -1)
         col_idx = WAREHOUSES[wh]["sheet_col"]
         doc_id = self.generate_next_id("PRZ")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        row = [doc_id, now_str, raw, info.get("name", ""), wh, qty]
+        row = [doc_id, now_str, raw_code, info.get("name", ""), wh, qty]
         expected = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
         op = {"type": "PRZYJECIE", "row_idx": row_idx, "col_idx": col_idx, "mag_name": wh,
               "qty": qty, "issue_data": row, "stanowisko": self.get_operator_signature(),
@@ -7983,17 +8557,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         else:
             self.db.setdefault("offline_queue", []).append(op)
         info.setdefault("stocks", {})[wh] = expected + qty
-        self.push_undo({"type": "PRZYJECIE", "op": op, "code": clean,
+        self.push_undo({"type": "PRZYJECIE", "op": op, "code": clean_code,
                         "local": {"wh": wh, "from": expected, "to": expected + qty}})
-        self.record_historia_operacji("PRZYJĘCIE", doc_id, clean, info.get("name", ""), wh,
+        self.record_historia_operacji("PRZYJĘCIE", doc_id, clean_code, info.get("name", ""), wh,
                                       str(qty), str(expected + qty))
         save_local_db(self.db)
-        self.update_status(tr("scan.receipt_ok", code=clean, qty=qty, wh=wh))
-        self.search_combo_prz.set("")
-        if self.continuous_scan_var.get():
-            self.after(150, lambda: self.search_combo_prz.focus_set())
-        else:
-            threading.Thread(target=self._safe_refresh_data, daemon=True).start()
+        self.update_status(tr("scan.receipt_ok", code=clean_code, qty=qty, wh=wh))
+        return True
 
     # =========================================================================
     # ZAKŁADKA PROFORMY — STARZENIE, STATUSY
@@ -8108,6 +8678,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                   bootstyle="danger-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(top, text=tr("report.export"), command=self._export_report_tree,
                   bootstyle="secondary-outline").pack(side=tk.LEFT, padx=4)
+        tb.Button(top, text="Raport wydań (PDF)", command=lambda: self.open_movement_pdf_dialog("WYDANIE"),
+                  bootstyle="danger-outline").pack(side=tk.LEFT, padx=4)
+        tb.Button(top, text="Raport przyjęć (PDF)", command=lambda: self.open_movement_pdf_dialog("PRZYJĘCIE"),
+                  bootstyle="success-outline").pack(side=tk.LEFT, padx=4)
+        tb.Button(top, text="Raport części (PDF)", command=self.open_part_movement_pdf_dialog,
+                  bootstyle="primary-outline").pack(side=tk.LEFT, padx=4)
         self.lbl_report_info = tb.Label(top, text="", bootstyle="info")
         self.lbl_report_info.pack(side=tk.LEFT, padx=12)
 

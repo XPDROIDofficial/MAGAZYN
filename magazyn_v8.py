@@ -376,6 +376,16 @@ def parse_tab_list(raw) -> list:
     return [t.strip() for t in str(raw).split(",") if t.strip() in TAB_KEYS]
 
 
+def _var_int(var, default=0):
+    """Bezpieczny odczyt liczby ze zmiennej Tk (Spinbox/Entry moze byc pusty).
+    Puste pole = default, bez TclError 'expected floating-point/integer number'."""
+    try:
+        raw = str(var.get()).strip().replace(",", ".")
+        return int(float(raw)) if raw else int(default)
+    except Exception:
+        return int(default)
+
+
 # =============================================================================
 # I18N — TŁUMACZENIA PL / EN / ES
 # =============================================================================
@@ -2434,8 +2444,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         def save_cfg():
             s["backup_freq"] = freq_var.get()
-            s["backup_minutes"] = max(5, int(min_var.get() or 60))
-            s["backup_keep"] = max(1, int(keep_var.get() or 1))
+            s["backup_minutes"] = max(5, _var_int(min_var, 60))
+            s["backup_keep"] = max(1, _var_int(keep_var, 1))
             s["backup_dir"] = dir_var.get().strip() or BACKUP_DIR
             save_local_db(self.db)
             self.setup_backup_scheduler()
@@ -3710,7 +3720,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         self._execute_issue(
             raw_code, clean_code, part_info, part_name,
-            self.wyd_mag_var.get(), self.wyd_qty_var.get(),
+            self.wyd_mag_var.get(), _var_int(self.wyd_qty_var, 1),
             self.wyd_pv_ent.get().strip(), self.wyd_fv_ent.get().strip(),
             self.wyd_proforma_var.get(),
         )
@@ -3911,7 +3921,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 pv_val = d
             win.destroy()
             self._execute_issue(raw_code, clean_code, part_info, part_name, mag_name,
-                                qty_var.get(), pv_val, fv_val, is_proforma)
+                                _var_int(qty_var, 1), pv_val, fv_val, is_proforma)
 
         tb.Button(win, text="Potwierdź wydanie", command=_confirm, bootstyle="success",
                   padding=(14, 6)).pack(pady=(2, 12))
@@ -4545,7 +4555,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showwarning("Nieznana część", "Część nie istnieje w bazie. Dodaj ją najpierw przyciskiem '+ Dodaj nową kartotekę'.")
 
         mag_name = self.prz_mag_var.get()
-        qty = max(1, int(self.prz_qty_var.get()))
+        qty = max(1, _var_int(self.prz_qty_var, 1))
         doc_id = self.generate_next_id("PRZ")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
         row_idx = part_info["row_index"]
@@ -6254,7 +6264,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         code = raw_sel.split("|")[0].strip() if raw_sel else "USŁUGA/CZĘŚĆ"
         name = raw_sel.split("|")[1].strip() if "|" in raw_sel else raw_sel or "Pozycja ręczna"
         cost = self.get_safe_float(self.mv_cost_ent.get())
-        qty = max(1, int(self.mv_qty_var.get()))
+        qty = max(1, _var_int(self.mv_qty_var, 1))
         if cost <= 0:
             return messagebox.showwarning("Błąd", "Podaj cenę zakupu netto większą od 0.")
 
@@ -7325,7 +7335,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Button(bar, text="Wyczyść log", command=clear, bootstyle="danger-outline").pack(side=tk.LEFT)
 
     def report_callback_exception(self, exc, val, tb):
+        try:
+            import traceback as _tbmod
+            tb_txt = "".join(_tbmod.format_exception(exc, val, tb))[-1800:]
+        except Exception:
+            tb_txt = ""
         self.log_error(f"UI exception: {exc.__name__}: {val}")
+        if tb_txt:
+            self.log_error(f"UI traceback:\n{tb_txt}")
         self.show_toast("Błąd aplikacji", f"{exc.__name__}: {val} (szczegóły: Narzędzia > Log błędów)", "danger", duration=5000)
 
     # =========================================================================
@@ -8453,7 +8470,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         info = self.products_db.get(clean)
         if self.continuous_scan_var.get():
             wh = self.prz_mag_var.get() if hasattr(self, "prz_mag_var") else list(WAREHOUSES.keys())[0]
-            ok = self._execute_receipt(raw, clean, info, wh, int(self.prz_qty_var.get() or 1))
+            ok = self._execute_receipt(raw, clean, info, wh, _var_int(self.prz_qty_var, 1))
             if ok:
                 self.search_combo_prz.set("")
                 self.after(150, lambda: self.search_combo_prz.focus_set())
@@ -8521,7 +8538,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             tb.Button(
                 box,
                 text=f"{wh_meta['short']} | Stan: {cur}",
-                command=lambda wk=wh_key: self._commit_receipt_popup(win, raw_code, clean_code, info, wk, qty_var.get()),
+                command=lambda wk=wh_key: self._commit_receipt_popup(win, raw_code, clean_code, info, wk, _var_int(qty_var, 1)),
                 bootstyle="success-outline",
             ).pack(fill=tk.X, pady=3)
 
@@ -9448,10 +9465,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         def load_editor(t):
             vars_["name"].set(t.get("name", ""))
-            vars_["length_mm"].set(int(float(t.get("length_mm", 97))))
-            vars_["font_badge"].set(int(float(t.get("font_badge", 52))))
-            vars_["font_part"].set(int(float(t.get("font_part", 42))))
-            vars_["font_info"].set(int(float(t.get("font_info", 38))))
+            try:
+                vars_["length_mm"].set(int(float(t.get("length_mm", 97))))
+                vars_["font_badge"].set(int(float(t.get("font_badge", 52))))
+                vars_["font_part"].set(int(float(t.get("font_part", 42))))
+                vars_["font_info"].set(int(float(t.get("font_info", 38))))
+            except Exception:
+                pass
             vars_["number_mode"].set(t.get("number_mode", "numer"))
             vars_["barcode_mode"].set(t.get("barcode_mode", "numer"))
             vars_["show_name"].set(bool(t.get("show_name", True)))
@@ -9484,10 +9504,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         def current_edited():
             return {
                 "name": vars_["name"].get().strip() or "Szablon",
-                "length_mm": max(30, min(250, vars_["length_mm"].get())),
-                "font_badge": max(12, min(110, vars_["font_badge"].get())),
-                "font_part": max(12, min(110, vars_["font_part"].get())),
-                "font_info": max(10, min(110, vars_["font_info"].get())),
+                "length_mm": max(30, min(250, _var_int(vars_["length_mm"], 97))),
+                "font_badge": max(12, min(110, _var_int(vars_["font_badge"], 52))),
+                "font_part": max(12, min(110, _var_int(vars_["font_part"], 42))),
+                "font_info": max(10, min(110, _var_int(vars_["font_info"], 38))),
                 "number_mode": vars_["number_mode"].get(),
                 "barcode_mode": vars_["barcode_mode"].get(),
                 "show_name": vars_["show_name"].get(),
@@ -9496,12 +9516,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "show_qr": vars_["show_qr"].get(),
                 "badge_text": vars_["badge_text"].get().strip(),
                 "text_align": vars_["text_align"].get(),
-                "barcode_h": max(0, min(400, vars_["barcode_h"].get())),
-                "qr_size": max(0, min(400, vars_["qr_size"].get())),
-                "pos": {k: [max(-250, min(250, vars_[f"pos_{k}_x"].get())),
-                            max(-250, min(250, vars_[f"pos_{k}_y"].get()))]
+                "barcode_h": max(0, min(400, _var_int(vars_["barcode_h"], 0))),
+                "qr_size": max(0, min(400, _var_int(vars_["qr_size"], 0))),
+                "pos": {k: [max(-250, min(250, _var_int(vars_[f"pos_{k}_x"], 0))),
+                            max(-250, min(250, _var_int(vars_[f"pos_{k}_y"], 0)))]
                         for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
-                "scale": {k: max(30, min(300, vars_[f"scale_{k}"].get()))
+                "scale": {k: max(30, min(300, _var_int(vars_[f"scale_{k}"], 100)))
                           for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
             }
 
@@ -9612,13 +9632,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         def on_change(*_a):
             if cur["name"] is None:
                 return
-            edited = current_edited()
-            for i, t in enumerate(templates):
-                if t.get("name") == cur["name"]:
-                    templates[i] = edited
-                    break
-            cur["name"] = edited["name"]
-            render_preview()
+            try:
+                edited = current_edited()
+                for i, t in enumerate(templates):
+                    if t.get("name") == cur["name"]:
+                        templates[i] = edited
+                        break
+                cur["name"] = edited["name"]
+                render_preview()
+            except Exception as e:
+                self.log_error(f"Kreator etykiet (on_change): {e}")
 
         for v in vars_.values():
             try:

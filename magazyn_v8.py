@@ -115,10 +115,11 @@ def _label_font(size, bold=True):
 
 
 def _default_label_layout():
-    """Domyślny układ elementów szablonu (wyrównanie, przesunięcia, rozmiary kodu/QR)."""
+    """Domyślny układ elementów szablonu (wyrównanie, przesunięcia, skala, rozmiary kodu/QR)."""
     return {
         "text_align": "center",
         "pos": {k: [0, 0] for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
+        "scale": {k: 100 for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
         "barcode_h": 0,
         "qr_size": 0,
     }
@@ -380,7 +381,7 @@ def parse_tab_list(raw) -> list:
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.8",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.9",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -1435,7 +1436,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         # Bramka Google Sheets: ponawianie z wydluzanym odstepem + zapisy wsadowe (batch)
         self.gw = SheetsGateway()
-        self.gsheets_lock = threading.Lock()
+        self.gsheets_lock = threading.RLock()
 
         # Nowe arkusze chmury (wyceny, sesje remanentu, ustawienia, historia wycen)
         self.ws_wyceny = None
@@ -2688,12 +2689,19 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         sqlite_insert_history(row)
 
         if self.is_online and self.ws_historia:
-            try:
-                with self.gsheets_lock:
-                    self.gw.queue_row(self.ws_historia, row)
-                return
-            except Exception as e:
-                print(f"Błąd zapisu do HISTORIA_OPERACJI, dodaję do kolejki offline: {e}")
+            def _hist_cloud():
+                try:
+                    with self.gsheets_lock:
+                        self.gw.queue_row(self.ws_historia, row)
+                except Exception as e:
+                    print(f"Błąd zapisu do HISTORIA_OPERACJI, dodaję do kolejki offline: {e}")
+                    self.db.setdefault("offline_queue", []).append({
+                        "type": "HISTORIA",
+                        "historia_row": row
+                    })
+                    save_local_db(self.db)
+            threading.Thread(target=_hist_cloud, daemon=True).start()
+            return
 
         self.db["offline_queue"].append({
             "type": "HISTORIA",
@@ -9093,6 +9101,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             except Exception:
                 return 0, 0
 
+        def _scale(key):
+            sc_map = t.get("scale") or {}
+            try:
+                sc = float(sc_map.get(key, 100) or 100)
+            except Exception:
+                sc = 100.0
+            return max(30.0, min(300.0, sc)) / 100.0
+
         show_qr = bool(t.get("show_qr", True)) and qrcode is not None and width >= 520
         qr_w = min(240, max(150, width // 4)) if show_qr else 0
         try:
@@ -9105,6 +9121,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         def draw_fit(txt, by, fnt_sz, bold=True, max_w=None, key=None):
             dx, dy = _pos(key) if key else (0, 0)
+            if key:
+                fnt_sz = int(fnt_sz * _scale(key))
             if not txt:
                 return by
             max_w = max_w or text_max_w
@@ -9179,26 +9197,35 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 bh_cfg = 0
             n_bc = len(bc_codes)
             if n_bc == 1:
-                each_w = min(width - 100, 640)
+                bc_sc = _scale("barcode")
+                each_w = max(80, min(width - 100, int(min(width - 100, 640) * bc_sc)))
                 each_h = max(60, min(330, zone_bottom - zone_top))
                 if bh_cfg > 0:
                     each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
+                each_h = max(40, min(int(each_h * bc_sc), zone_bottom - zone_top))
                 self._paste_barcode(img, bc_codes[0],
                                     ((width - each_w) // 2 + bdx, zone_top + bdy, each_w, each_h))
             else:
                 half = width // 2
-                each_w = min(half - 60, 520)
+                bc_sc = _scale("barcode")
+                bc2_sc = _scale("barcode2")
+                base_w = min(half - 60, 520)
                 each_h = max(80, min(300, zone_bottom - zone_top))
                 if bh_cfg > 0:
                     each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
                 for i, c in enumerate(bc_codes):
                     ddx, ddy = (bdx, bdy) if i == 0 else (b2dx, b2dy)
-                    x0 = margin + i * half + (half - each_w) // 2
-                    self._paste_barcode(img, c, (x0 + ddx, zone_top + ddy, each_w, each_h))
+                    sc_i = bc_sc if i == 0 else bc2_sc
+                    ew = max(60, min(half - 60, int(base_w * sc_i)))
+                    eh = max(40, min(int(each_h * sc_i), zone_bottom - zone_top))
+                    x0 = margin + i * half + (half - ew) // 2
+                    self._paste_barcode(img, c, (x0 + ddx, zone_top + ddy, ew, eh))
         if show_qr:
             qdx, qdy = _pos("qr")
+            qr_side = int((qr_side_cfg or qr_w) * _scale("qr"))
+            qr_side = max(60, min(width - 80, qr_side))
             self._paste_qr_on_label(img, kod, loc_txt, zamiennik=zamiennik,
-                                    size=(qr_side_cfg or qr_w), ox=qdx, oy=qdy)
+                                    size=qr_side, ox=qdx, oy=qdy)
         return img
 
     def _paste_barcode(self, img, code, box):
@@ -9416,6 +9443,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
             vars_[f"pos_{_k}_x"] = tk.IntVar(value=0)
             vars_[f"pos_{_k}_y"] = tk.IntVar(value=0)
+            vars_[f"scale_{_k}"] = tk.IntVar(value=100)
         cur = {"name": None}
 
         def load_editor(t):
@@ -9439,6 +9467,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 vars_["barcode_h"].set(0)
                 vars_["qr_size"].set(0)
             p = t.get("pos") or {}
+            sc_map = t.get("scale") or {}
             for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
                 v = p.get(_k) or [0, 0]
                 try:
@@ -9447,6 +9476,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 except Exception:
                     vars_[f"pos_{_k}_x"].set(0)
                     vars_[f"pos_{_k}_y"].set(0)
+                try:
+                    vars_[f"scale_{_k}"].set(int(float(sc_map.get(_k, 100) or 100)))
+                except Exception:
+                    vars_[f"scale_{_k}"].set(100)
 
         def current_edited():
             return {
@@ -9468,6 +9501,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "pos": {k: [max(-250, min(250, vars_[f"pos_{k}_x"].get())),
                             max(-250, min(250, vars_[f"pos_{k}_y"].get()))]
                         for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
+                "scale": {k: max(30, min(300, vars_[f"scale_{k}"].get()))
+                          for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
             }
 
         f = tb.Frame(ed_inner)
@@ -9517,12 +9552,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Label(pos_frame, text="Element").grid(row=0, column=0, sticky="w", padx=4)
         tb.Label(pos_frame, text="X").grid(row=0, column=1, padx=4)
         tb.Label(pos_frame, text="Y").grid(row=0, column=2, padx=4)
+        tb.Label(pos_frame, text="Skala [%]").grid(row=0, column=3, padx=4)
         for r_i, (lbl_e, key_e) in enumerate(elems, start=1):
             tb.Label(pos_frame, text=lbl_e).grid(row=r_i, column=0, sticky="w", padx=4, pady=1)
             tb.Spinbox(pos_frame, from_=-250, to=250, increment=5,
                        textvariable=vars_[f"pos_{key_e}_x"], width=7).grid(row=r_i, column=1, padx=4, pady=1)
             tb.Spinbox(pos_frame, from_=-250, to=250, increment=5,
                        textvariable=vars_[f"pos_{key_e}_y"], width=7).grid(row=r_i, column=2, padx=4, pady=1)
+            tb.Spinbox(pos_frame, from_=30, to=300, increment=5,
+                       textvariable=vars_[f"scale_{key_e}"], width=7).grid(row=r_i, column=3, padx=4, pady=1)
 
         def align_one_level():
             for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
@@ -9531,6 +9569,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Button(pos_frame, text="Wyrównaj do jednego poziomu (zeruje przesunięcia)",
                   command=align_one_level, bootstyle="info-outline").grid(row=len(elems) + 1, column=0,
                                                                           columnspan=3, sticky="we", pady=4)
+
+        def reset_scales():
+            for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
+                vars_[f"scale_{_k}"].set(100)
+        tb.Button(pos_frame, text="Skala 100% (reset rozmiarów)",
+                  command=reset_scales, bootstyle="secondary-outline").grid(row=len(elems) + 1, column=3,
+                                                                            sticky="we", pady=4)
 
         prev_frame = tb.Labelframe(right, text=" Podgląd (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
         prev_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, pady=6)
@@ -10256,15 +10301,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         w_cols = [38, 78, 28, 18, 28]
         for h, w in zip((tr("issuepdf.col_code"), tr("issuepdf.col_name"), tr("issuepdf.col_wh"),
                          tr("issuepdf.col_qty"), tr("issuepdf.col_state")), w_cols):
-            doc.cell(w, 7, self._pdf_txt(doc, h), border=1, align="C")
+            self._pdf_cell_fit(doc, w, 7, h, 9, bold=True, align="C")
         doc.ln()
-        doc.set_font(doc._font_name, "", 9)
         for code, name, wh, qty in items:
-            doc.cell(w_cols[0], 7, self._pdf_txt(doc, code[:26]), border=1)
-            doc.cell(w_cols[1], 7, self._pdf_txt(doc, name[:44]), border=1)
-            doc.cell(w_cols[2], 7, self._pdf_txt(doc, wh), border=1, align="C")
-            doc.cell(w_cols[3], 7, str(qty), border=1, align="C")
-            doc.cell(w_cols[4], 7, "", border=1, align="C")
+            self._pdf_cell_fit(doc, w_cols[0], 7, code, 9)
+            self._pdf_cell_fit(doc, w_cols[1], 7, name, 9)
+            self._pdf_cell_fit(doc, w_cols[2], 7, wh, 9, align="C")
+            self._pdf_cell_fit(doc, w_cols[3], 7, str(qty), 9, align="C")
+            self._pdf_cell_fit(doc, w_cols[4], 7, "", 9, align="C")
             doc.ln()
         self._pdf_signatures(doc, [tr("issuepdf.sign_issued_by"), tr("issuepdf.sign_warehouseman"),
                                    tr("issuepdf.sign_boss"), tr("issuepdf.sign_receiver")])
@@ -10523,25 +10567,40 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         win.wait_window()
         return result["sess_id"]
 
+    def _pdf_cell_fit(self, doc, w, h, txt, size, bold=False, align="L", border=1, min_size=4.0):
+        """Rysuje komorkę z fontem dopasowanym do szerokości (bez ucinania tekstu,
+        o ile da się zmieścić zmniejszając font; ostatecznie skraca z '...')."""
+        txt = self._pdf_txt(doc, txt)
+        size = max(min_size, float(size))
+        bold_flag = "B" if bold and doc._font_bold else ""
+        doc.set_font(doc._font_name, bold_flag, size)
+        try:
+            while size > min_size and doc.get_string_width(txt) > (w - 2):
+                size -= 0.25
+                doc.set_font(doc._font_name, bold_flag, size)
+            if doc.get_string_width(txt) > (w - 2):
+                while len(txt) > 1 and doc.get_string_width(txt + "...") > (w - 2):
+                    txt = txt[:-1]
+                txt += "..."
+        except Exception:
+            doc.set_font(doc._font_name, bold_flag, size)
+        doc.cell(w, h, txt, border=border, align=align)
+
     def _pdf_table(self, doc, headers, widths, rows, font_size=7.5, align_map=None):
         if doc.get_y() > 262:
             doc.add_page()
-        doc.set_font(doc._font_name, "B" if doc._font_bold else "", font_size)
         for h, w in zip(headers, widths):
-            doc.cell(w, 5.5, self._pdf_txt(doc, h)[:int(w / 1.6)], border=1, align="C")
+            self._pdf_cell_fit(doc, w, 5.5, h, font_size, bold=True, align="C")
         doc.ln()
-        doc.set_font(doc._font_name, "", font_size)
         for r in rows:
             if doc.get_y() > 270:
                 doc.add_page()
-                doc.set_font(doc._font_name, "B" if doc._font_bold else "", font_size)
                 for h, w in zip(headers, widths):
-                    doc.cell(w, 5.5, self._pdf_txt(doc, h)[:int(w / 1.6)], border=1, align="C")
+                    self._pdf_cell_fit(doc, w, 5.5, h, font_size, bold=True, align="C")
                 doc.ln()
-                doc.set_font(doc._font_name, "", font_size)
             for i, (val, w) in enumerate(zip(r, widths)):
                 al = (align_map or {}).get(i, "L")
-                doc.cell(w, 5.5, self._pdf_txt(doc, str(val))[:int(w / 1.55)], border=1, align=al)
+                self._pdf_cell_fit(doc, w, 5.5, val, font_size, align=al)
             doc.ln()
 
     def _pdf_section(self, doc, title):

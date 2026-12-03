@@ -317,7 +317,7 @@ def parse_tab_list(raw) -> list:
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.4",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v8.5",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.pricer": " 8. Wyceniarka ", "tab.panasonic": " 9. Mail Panasonic & Odbiór ",
@@ -5485,6 +5485,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         policy = messagebox.askyesnocancel(
             "Aktualizacja stanów i raport różnic",
             "Czy zaktualizować stany w Arkusz1 (Google Sheets) na podstawie zeskanowanych ilości?\n\n"
+            "• Remanent PEŁNY: pozycje NIEzeskane dostają stan 0 (nie znaleziono towaru)\n"
+            "• Remanent CYKLICZNY: aktualizowane są tylko pozycje zeskanowane\n\n"
             "• TAK = Podgląd raportu różnic, potem aktualizacja i zapis\n"
             "• NIE = Zakończ sesję tylko lokalnie (bez zmiany stanów)\n"
             "• ANULUJ = Wróć do skanowania",
@@ -5514,6 +5516,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         r_idx = info["row_index"]
                         if wh in self.warehouse_scans and code in self.warehouse_scans[wh]:
                             info["stocks"][wh] = self.warehouse_scans[wh][code]
+                        elif self.inventory_mode != "cycle":
+                            info["stocks"][wh] = 0
+                        scn_q = info["stocks"].get(wh, 0)
+                        delta = scn_q - sys_q
                         st = info["stocks"]
                         batch_data.append({
                             "range": f"C{r_idx}:F{r_idx}",
@@ -5538,6 +5544,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         "type": "REMANENT",
                         "session_id": self.session_id,
                         "warehouses": list(self.selected_warehouses),
+                        "mode": self.inventory_mode,
                         "scans": {wh: dict(sc) for wh, sc in self.warehouse_scans.items()},
                         "stanowisko": self.get_operator_signature(),
                     })
@@ -6776,27 +6783,41 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         with self.gsheets_lock:
             batch_data = []
             scans = op.get("scans", {})
-            for code, wh_scans in scans.items():
+            mode = op.get("mode", "full")
+            warehouses = [w for w in op.get("warehouses", []) if w]
+            changed_codes = set()
+            if mode != "cycle":
+                for wh in warehouses:
+                    wh_scans = scans.get(wh, {})
+                    for code, info in self.products_db.items():
+                        if info.get("stocks", {}).get(wh, 0) != 0 and code not in wh_scans:
+                            info["stocks"][wh] = 0
+                            changed_codes.add(code)
+            for wh, code_scans in scans.items():
+                for code, q in code_scans.items():
+                    info = self.products_db.get(code)
+                    if not info or info.get("row_index", -1) <= 0:
+                        continue
+                    info["stocks"][wh] = q
+                    changed_codes.add(code)
+            for code in changed_codes:
                 info = self.products_db.get(code)
                 if not info or info.get("row_index", -1) <= 0:
                     continue
                 r_idx = info["row_index"]
-                for wh, q in wh_scans.items():
-                    info["stocks"][wh] = q
                 st = info["stocks"]
                 batch_data.append({
                     "range": f"C{r_idx}:F{r_idx}",
                     "values": [[st.get("ILOŚĆ_STOK", 0), st.get("ILOŚĆ_MAGAZYN", 0), st.get("ILOŚĆ_S2I3", 0), st.get("ILOŚĆ_SPR", 0)]]
                 })
-                with self.gsheets_lock:
-                    self.gw.queue_row(self.ws_log_data, [
-                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "KOREKTA_REMANENTOWA",
-                        f"{code} | {info.get('name', '')} | sesja offline {op.get('session_id', '')}",
-                    ])
+                self.gw.queue_row(self.ws_log_data, [
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "KOREKTA_REMANENTOWA",
+                    f"{code} | {info.get('name', '')} | sesja offline {op.get('session_id', '')}",
+                ])
             if batch_data:
                 self.gw.update_ranges(self.ws_arkusz1, batch_data, value_input_option="USER_ENTERED")
-            self.record_historia_operacji("REMANENT", op.get("session_id", "-"), "BATCH", f"Offline: {len(batch_data)} poz.", ", ".join(op.get("warehouses", [])), "-", "OK")
+            self.record_historia_operacji("REMANENT", op.get("session_id", "-"), "BATCH", f"Offline: {len(batch_data)} poz.", ", ".join(warehouses), "-", "OK")
         return True
 
     def _apply_cloud_part_update(self, op: dict) -> bool:

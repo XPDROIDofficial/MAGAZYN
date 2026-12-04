@@ -1425,6 +1425,8 @@ def save_local_db(data, force=False):
 def export_sheets_to_xlsx_dict(sheets_dump: dict) -> str:
     """Zapisuje pełny zrzut arkuszy do tymczasowego XLSX. sheets_dump = {nazwa: [[...], ...]}."""
     tmp_path = os.path.join(BACKUP_DIR, "_sheets_dump.xlsx")
+    if not sheets_dump:
+        sheets_dump = {"(brak zrzutu — brak połączenia przy tworzeniu kopii)": []}
     if HAS_OPENPYXL:
         wb = openpyxl.Workbook()
         wb.remove(wb.active)
@@ -1772,7 +1774,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # =========================================================================
     def toggle_theme(self):
         self.current_theme = "yeti" if self.current_theme == "darkly" else "darkly"
-        self.style.theme_use(self.current_theme)
+        import warnings as _warnings
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore", DeprecationWarning)
+            self.style.theme_use(self.current_theme)
         btn_txt = "Motyw: Ciemny (Darkly)" if self.current_theme == "yeti" else "Motyw: Jasny (Yeti)"
         if hasattr(self, "btn_theme"):
             self.btn_theme.config(text=btn_txt)
@@ -12436,6 +12441,12 @@ class FGazPanel:
         self.db_name = FGAZ_DB_FILE
         self.current_operator = app.current_user or app.get_operator_signature()
         self.sync_enabled = True
+        self._destroyed = False
+        self._case_note_shown = False
+        try:
+            parent.bind("<Destroy>", self._on_parent_destroy, add="+")
+        except Exception:
+            pass
         self.last_sync_status = "Oczekiwanie..."
         self._sync_lock = threading.Lock()
 
@@ -12491,6 +12502,34 @@ class FGazPanel:
                 "INSERT INTO audit_trail (timestamp, user, table_affected, action, details) VALUES (?,?,?,?,?)",
                 (ts, self.app.current_user or "system", table, action, details))
 
+    # ------------------------------------------------------------- cykl zycia panelu
+    def _on_parent_destroy(self, event):
+        if event.widget is self.parent:
+            self._destroyed = True
+            self.sync_enabled = False
+
+    def _alive(self):
+        if self._destroyed or getattr(self.app, "closing", False):
+            return False
+        try:
+            return bool(self.parent.winfo_exists())
+        except Exception:
+            return False
+
+    def _ui_after(self, ms, fn):
+        try:
+            if self._alive():
+                self.parent.after(ms, fn)
+        except Exception:
+            pass
+
+    def _update_sync_label(self):
+        try:
+            if self._alive() and hasattr(self, "lbl_sync"):
+                self.lbl_sync.config(text=f"Status: {self.last_sync_status}")
+        except Exception:
+            pass
+
     # ------------------------------------------------------------- synchronizacja
     def _ensure_sheets(self):
         """Tworzy brakujace arkusze FGaz i uzupelnia naglowki.
@@ -12539,7 +12578,9 @@ class FGazPanel:
                     else:
                         self.app.log_error(f"FGaz: tworzenie arkusza {title}: {e}")
                         continue
-            if ws is not None and str(ws.title).strip() != title:
+            if (ws is not None and str(ws.title).strip() != title
+                    and not getattr(self, "_case_note_shown", False)):
+                self._case_note_shown = True
                 self.app.log_error(
                     f"FGaz: dla '{title}' użyto istniejącego arkusza '{ws.title}' (różnica wielkości liter)")
             resolved[title] = ws
@@ -12637,7 +12678,7 @@ class FGazPanel:
                 self._sync_updates(ws, sheet_title, table, pk, header_now, remote, local)
             self.last_sync_status = f"OK ({datetime.now().strftime('%H:%M:%S')})"
             if changes:
-                self.app.after(0, self.refresh_all)
+                self._ui_after(0, self.refresh_all)
         except Exception as e:
             self.last_sync_status = f"Błąd: {e}"
             self.app.log_error(f"FGaz sync: {e}")
@@ -12698,19 +12739,19 @@ class FGazPanel:
                         self.app.log_error(f"FGaz update {sheet_title} {key}: {e}")
 
     def trigger_background_sync(self):
-        if not self.sync_enabled:
+        if not self.sync_enabled or not self._alive():
             return
         def _worker():
             self.sync_now()
-            self.parent.after(0, lambda: self.lbl_sync.config(text=f"Status: {self.last_sync_status}"))
+            self._ui_after(0, self._update_sync_label)
         threading.Thread(target=_worker, daemon=True).start()
 
     def _schedule_periodic_sync(self):
-        if self.app.closing:
+        if not self._alive():
             return
         if self.sync_enabled:
             self.trigger_background_sync()
-        self.parent.after(self.AUTO_SYNC_MS, self._schedule_periodic_sync)
+        self._ui_after(self.AUTO_SYNC_MS, self._schedule_periodic_sync)
 
     # ------------------------------------------------------------- UI
     def _build_ui(self):
@@ -12998,6 +13039,8 @@ class FGazPanel:
 
     # ------------------------------------------------------------- odświeżanie
     def refresh_all(self):
+        if not self._alive():
+            return
         try:
             for i in self.tree_reg.get_children():
                 self.tree_reg.delete(i)

@@ -3211,7 +3211,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     f"{total} rozbieżności (negatywy/duplikaty: {len(issues)}, bilans historia vs stan: {len(bilans_issues)}). "
                     "Szczegóły: Kontrola & Dane > Sprawdź spójność danych.",
                     "warning", duration=8000)
-                self.log_error(f"Spójność po sync: {total} rozbieżności")
+                self.log_error(f"UWAGA (nie awaria) Spójność po sync: {total} rozbieżności — szczegóły w oknie kontroli spójności")
         except Exception as e:
             self.log_error(f"post_sync_consistency: {e}")
 
@@ -7370,13 +7370,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         """Przy każdym starcie online: tworzy brakujące arkusze (WYCENY, USTAWIENIA,
         HISTORIA_REMANENTÓW, HISTORIA_WYC i pozostałe) oraz uzupełnia brakujące nagłówki."""
         try:
-            existing = {ws.title: ws for ws in self.gw.retry(self.spreadsheet.worksheets)}
+            existing = {}
+            for ws in self.gw.retry(self.spreadsheet.worksheets):
+                existing.setdefault(str(ws.title).strip().casefold(), ws)
+                existing[ws.title] = ws
         except Exception as e:
             self.log_error(f"ensure_schema: nie udało się pobrać listy arkuszy: {e}")
             existing = {}
 
         def get_or_create(title, headers, cols=10):
-            ws = existing.get(title)
+            ws = existing.get(title) or existing.get(title.strip().casefold())
             if ws is not None:
                 try:
                     header_row = self.gw.retry(ws.row_values, 1)
@@ -12490,30 +12493,75 @@ class FGazPanel:
 
     # ------------------------------------------------------------- synchronizacja
     def _ensure_sheets(self):
+        """Tworzy brakujace arkusze FGaz i uzupelnia naglowki.
+        Dopasowanie arkuszy jest case-insensitive (np. istniejacy "BUTLE" zostaje
+        uzyty dla "Butle" zamiast proby tworzenia duplikatu). Naglowki NIE sa
+        nadpisywane pozycyjnie - brakujace sa dokladane za ostatnia kolumna,
+        zeby nie zniszczyc starych danych. Zwraca {tytul_fgaz: Worksheet}."""
         sp = self.app.spreadsheet
         if sp is None:
-            return
-        existing = {ws.title: ws for ws in self.app.gw.retry(sp.worksheets)}
+            return {}
+
+        def refresh_existing():
+            mapping = {}
+            for ws in self.app.gw.retry(sp.worksheets):
+                mapping[str(ws.title).strip().casefold()] = ws
+            return mapping
+
+        try:
+            existing = refresh_existing()
+        except Exception as e:
+            self.app.log_error(f"FGaz lista arkuszy: {e}")
+            return {}
+
+        resolved = {}
         for title, headers in FGAZ_SHEETS.items():
-            ws = existing.get(title)
+            key = title.strip().casefold()
+            ws = existing.get(key)
             if ws is None:
-                ws = self.app.gw.retry(sp.add_worksheet, title=title, rows=200, cols=max(10, len(headers)))
-                self.app.gw.append_row(ws, headers)
-                continue
+                try:
+                    ws = self.app.gw.retry(sp.add_worksheet, title=title,
+                                           rows=200, cols=max(10, len(headers)))
+                    self.app.gw.append_row(ws, headers)
+                    resolved[title] = ws
+                    continue
+                except Exception as e:
+                    err_txt = str(e)
+                    if "już istnieje" in err_txt or "already exist" in err_txt.lower():
+                        try:
+                            existing = refresh_existing()
+                            ws = existing.get(key)
+                        except Exception:
+                            ws = None
+                        if ws is None:
+                            self.app.log_error(f"FGaz: arkusz {title} istnieje, ale nie widoczny: {e}")
+                            continue
+                    else:
+                        self.app.log_error(f"FGaz: tworzenie arkusza {title}: {e}")
+                        continue
+            if ws is not None and str(ws.title).strip() != title:
+                self.app.log_error(
+                    f"FGaz: dla '{title}' użyto istniejącego arkusza '{ws.title}' (różnica wielkości liter)")
+            resolved[title] = ws
             try:
                 header_row = self.app.gw.retry(ws.row_values, 1)
             except Exception as e:
                 self.app.log_error(f"FGaz odczyt naglowkow {title}: {e}")
                 header_row = []
-            missing = []
-            for i, h in enumerate(headers, start=1):
-                if len(header_row) < i or str(header_row[i - 1]).strip() != h:
-                    missing.append({"range": self.app.gspread_a1(i, 1), "values": [[h]]})
+            present = [str(h).strip() for h in header_row]
+            present_cf = {h.casefold() for h in present if h}
+            missing = [h for h in headers if h.casefold() not in present_cf]
             if missing:
+                start = len(present) + 1
+                while start > 1 and present[start - 2] == "":
+                    start -= 1
                 try:
-                    self.app.gw.update_ranges(ws, missing, value_input_option="RAW")
+                    rng = self.app.gspread_a1(start, 1)
+                    self.app.gw.update_ranges(ws, [{"range": rng, "values": [missing]}],
+                                              value_input_option="RAW")
                 except Exception as e:
                     self.app.log_error(f"FGaz nagłówki {title}: {e}")
+        return resolved
 
     def sync_now(self):
         """Synchronizacja dwukierunkowa SQLite <-> Google Sheets (ten sam plik)."""
@@ -12524,11 +12572,12 @@ class FGazPanel:
             self.last_sync_status = "Poprzednia synchronizacja w toku..."
             return
         try:
-            self._ensure_sheets()
-            sp = self.app.spreadsheet
+            resolved = self._ensure_sheets()
             for sheet_title, (table, pk, cols, append_only) in FGAZ_TABLES.items():
                 try:
-                    ws = self.app.gw.retry(sp.worksheet, sheet_title)
+                    ws = resolved.get(sheet_title)
+                    if ws is None:
+                        raise RuntimeError("arkusz niedostepny (blad tworzenia/dopasowania)")
                     rows = self.app.gw.get_all_values(ws)
                 except Exception as e:
                     self.app.log_error(f"FGaz sync {sheet_title}: {e}")

@@ -2582,7 +2582,7 @@ def render_misc_label(ds: Dataset, misc_id: str):
     if not m: raise ValidationError(f"Nie znaleziono części demobilu {misc_id}.")
     cat = ds.t["catalog"].get(m["part_no"])
     W = LABEL_WIDTH_PX; pad = 24; bc_w = 270; bc_h = 150
-    img = Image.new("RGB", (W, 400), "white"); draw = ImageDraw.Draw(img)
+    img = Image.new("RGB", (W, 420), "white"); draw = ImageDraw.Draw(img)
     _paste_code128(img, m["id"], (pad, pad, pad + bc_w, pad + bc_h + 24), show_caption=True, caption_size=16)
     tx0 = pad + bc_w + 18; max_tw = W - tx0 - pad
     f_tag = _load_label_font(19, bold=True); draw.text((tx0, pad), "DEMOBIL", fill="black", font=f_tag)
@@ -2604,9 +2604,11 @@ def render_misc_label(ds: Dataset, misc_id: str):
     note = m.get("note") or ""
     nt_txt, f_nt, nt_h = _fit_text(draw, note, W - 2 * pad, 26, bold=False)
     draw.text((pad, y_bot), nt_txt, fill="black", font=f_nt)
-    f_dt = _load_label_font(22, bold=False)
-    draw.text((pad, y_bot + nt_h + 10), f"DODANO: {fmt_date(m.get('added', '')) or '-'}", fill="black", font=f_dt)
-    return _smart_crop_label(img, pad=pad, min_height_px=230, max_height_px=400, bottom_margin=22)
+    f_dt = _load_label_font(26, bold=True)
+    draw.text((pad, y_bot + nt_h + 12), f"DATA: {fmt_date(m.get('added', '')) or '-'}", fill="black", font=f_dt)
+    f_pr = _load_label_font(18, bold=False)
+    draw.text((W - pad - 190, y_bot + nt_h + 18), f"DRUK: {now_ts()[:10]}", fill="black", font=f_pr)
+    return _smart_crop_label(img, pad=pad, min_height_px=240, max_height_px=420, bottom_margin=22)
 
 
 def render_unit_label(ds: Dataset, unit_id: str, table: str = "repair_units"):

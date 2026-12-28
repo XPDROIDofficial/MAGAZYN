@@ -27,7 +27,7 @@ from pathlib import Path
 # CONFIG – stałe
 # =============================================================================
 APP_NAME = "MAGAZYN"
-DEFAULT_SPREADSHEET_ID = ""
+DEFAULT_SPREADSHEET_ID = "13F1-4S94rqom4ZNKwdFezC2LtG3fVffxM-bHqPCM_J0"
 APP_DIR = Path(os.environ.get("MAGAZYN_HOME") or (Path.home() / ".magazyn"))
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive",
           "https://www.googleapis.com/auth/userinfo.email", "openid"]
@@ -2079,7 +2079,6 @@ def open_warehouse(spreadsheet_id=None, durable=True) -> tuple[Warehouse, str]:
     APP_DIR.mkdir(parents=True, exist_ok=True)
     store = Store(APP_DIR / "magazyn.db", durable); cfg = load_config()
     sid = spreadsheet_id or cfg.get("spreadsheet_id") or DEFAULT_SPREADSHEET_ID; msg = ""
-    if not sid: raise RemoteError("Nie wskazano arkusza Google Sheets. Podaj ID swojego arkusza:\n  python3 DEMOBIL.py --sheet TWOJ_ID_ARKUSZA\nID arkusza jest w adresie URL po /d/ podczas otwierania arkusza w przeglądarce.")
     email = store.meta_get("user", ""); remote = None
     try:
         creds = google_credentials()

@@ -1111,7 +1111,8 @@ class Engine:
         if str(p.get("ship_date") or "").strip():
             ship = self._date_param(p, "ship_date", op)
         tracking = up(p.get("tracking_no")) if p.get("tracking_no") is not None else c["tracking_no"]
-        ds.put("claims", {**c, "status": st, "ship_date": ship, "tracking_no": tracking})
+        note = up(p.get("note")) if p.get("note") is not None else c["note"]
+        ds.put("claims", {**c, "status": st, "ship_date": ship, "tracking_no": tracking, "note": note})
         self._log(ds, op, "AKTUALIZACJA REKLAMACJI", "REKLAMACJA", c["id"], c["status"], st, f"Reklamacja {c['part_no']}: status {st}")
         return {"msg": f"Zaktualizowano reklamację: {st}"}
 
@@ -2558,6 +2559,34 @@ def render_part_label(ds: Dataset, part_id: str):
     return _smart_crop_label(img, pad=pad, min_height_px=210, max_height_px=380, bottom_margin=22)
 
 
+def render_misc_label(ds: Dataset, misc_id: str):
+    """Etykieta części demobilu / innej (CZĘŚCI): kod Code-128 z ID, numer, REP/sérial i notatka."""
+    from PIL import Image, ImageDraw
+    m = ds.t["misc"].get(misc_id)
+    if not m: raise ValidationError(f"Nie znaleziono części demobilu {misc_id}.")
+    cat = ds.t["catalog"].get(m["part_no"])
+    W = LABEL_WIDTH_PX; pad = 24; bc_w = 270; bc_h = 150
+    img = Image.new("RGB", (W, 360), "white"); draw = ImageDraw.Draw(img)
+    _paste_code128(img, m["id"], (pad, pad, pad + bc_w, pad + bc_h + 24), show_caption=True, caption_size=16)
+    tx0 = pad + bc_w + 18; max_tw = W - tx0 - pad
+    f_tag = _load_label_font(19, bold=True); draw.text((tx0, pad), "DEMOBIL / INNA CZĘŚĆ", fill="black", font=f_tag)
+    pn_txt, f_pn, pn_h = _fit_text(draw, m["part_no"], max_tw, 52, bold=True)
+    draw.text((tx0, pad + 30), pn_txt, fill="black", font=f_pn)
+    if cat and cat["name"]:
+        nm_txt, f_nm, _ = _fit_text(draw, cat["name"], max_tw, 26, bold=False)
+        draw.text((tx0, pad + 40 + pn_h), nm_txt, fill="black", font=f_nm)
+    rs_txt, f_rs, _ = _fit_text(draw, f"REP / S/N: {m['rep_serial'] or '-'}", max_tw, 30, bold=True)
+    draw.text((tx0, pad + 76 + pn_h), rs_txt, fill="black", font=f_rs)
+    y_bot = pad + bc_h + 40
+    draw.line([(pad, y_bot - 8), (W - pad, y_bot - 8)], fill="black", width=2)
+    note = m.get("note") or ""
+    nt_txt, f_nt, nt_h = _fit_text(draw, note, W - 2 * pad, 26, bold=False)
+    draw.text((pad, y_bot), nt_txt, fill="black", font=f_nt)
+    f_dt = _load_label_font(22, bold=False)
+    draw.text((pad, y_bot + nt_h + 10), f"DODANO: {fmt_date(m.get('added', '')) or '-'}", fill="black", font=f_dt)
+    return _smart_crop_label(img, pad=pad, min_height_px=210, max_height_px=360, bottom_margin=22)
+
+
 def render_unit_label(ds: Dataset, unit_id: str, table: str = "repair_units"):
     """Etykieta jednostki (UNIT): kod Code-128 z S/N lub ID, MODEL, NUMER SERYJNY, status i data."""
     from PIL import Image, ImageDraw
@@ -3108,6 +3137,9 @@ def selftest(perf=False) -> int:
     T.check("reklamacja: status WYSŁANA", D.ds.t["claims"][k]["status"] == CLAIM_SENT)
     D.submit("CATALOG_SET", {"part_no": "DEMO-1", "name": "Czujnik temperatury", "substitutes": "DEMO-1B"})
     T.check("katalog: nazwa i zamiennik zapisane", D.ds.t["catalog"]["DEMO-1"]["name"] == "CZUJNIK TEMPERATURY")
+    im = render_misc_label(D.ds, mid)
+    T.check("etykieta demobilu wygenerowana", im.width == LABEL_WIDTH_PX and im.height > 0)
+    T.check("wyszukiwanie obejmuje katalog i wydania", any(r["table"] == "catalog" for r in search(D.ds, "DEMO-1")) and any(r["table"] == "issues" for r in search(D.ds, "DEMO-1")))
 
     T.section("23.7 Alerty, ekran Na dziś, widok REP i raporty")
     _TIME_OFFSET[0] = 200 * 86400
@@ -3730,6 +3762,194 @@ class ReportDialog(FormDialog):
         write_report(self.wh.ds, v["no"], v["fmt"], path); info(self, f"Zapisano raport:\n{path}")
 
 
+# ---------- dialogi: wydania, zwroty, serwis, demobil ----------
+class PartPickForm(FormDialog):
+    """Formularz ze wspólnym wyborem źródła (magazyn / demobil) i części."""
+    def __init__(self, parent, wh, title, on_save):
+        super().__init__(parent, title, on_save); self.wh = wh
+        self.src = W.QComboBox(); self.src.addItem("AKTUALNY STAN", "parts"); self.src.addItem("DEMOBIL / INNE", "misc")
+        self.add("ŹRÓDŁO", self.src)
+        self.item = W.QComboBox(); self.add("CZĘŚĆ *", self.item)
+        self.src.currentIndexChanged.connect(self._fill); self._fill()
+
+    def _fill(self):
+        self.item.clear(); tb = self.src.currentData()
+        for r in sorted(self.wh.ds.t[tb].values(), key=lambda r: r.get("part_no", "")):
+            if tb == "parts" and r["status"] != ST_OK: continue
+            self.item.addItem(f"{r['part_no']}  (REP {r.get('rep') or r.get('rep_serial', '')})", r["id"])
+
+    def part_values(self): return {"table": self.src.currentData(), "id": self.item.currentData()}
+
+
+class IssuePartDialog(PartPickForm):
+    """Wydanie części: komu, do której naprawy, kiedy i na jaki dokument. Część znika ze stanu, zostaje w historii."""
+    def __init__(self, parent, wh, done, table=None, row=None):
+        super().__init__(parent, wh, "Wydaj część", self._save); self.on_done = done
+        self.recipient = self.add("ODBIORCA *", UpperEdit())
+        self.rep = self.add("NAPRAWA (REP)", UpperEdit())
+        self.document = self.add("NUMER DOKUMENTU (WZ)", UpperEdit())
+        self.date = self.add("DATA WYDANIA", W.QDateEdit(QtCore.QDate.currentDate()))
+        self.date.setDisplayFormat("dd-MM-yyyy"); self.date.setCalendarPopup(True)
+        self.note = self.add("NOTATKA", UpperEdit())
+        if table and row:
+            self.src.setCurrentIndex(0 if table == "parts" else 1); self._fill()
+            idx = self.item.findData(row["id"])
+            if idx >= 0: self.item.setCurrentIndex(idx)
+            if table == "parts": self.rep.setText(row.get("rep", ""))
+
+    def values(self):
+        return {**self.part_values(), "recipient": self.recipient.text(), "rep": self.rep.text(),
+                "document": self.document.text(), "date": self.date.date().toString("yyyy-MM-dd"), "note": self.note.text()}
+
+    def _save(self, v):
+        if not v["id"]: raise ValidationError("Wybierz część.")
+        self.wh.submit("ISSUE_PART", v); self.on_done()
+
+
+class ReturnPartDialog(FormDialog):
+    """Zwrot od serwisanta: niewykorzystana wraca do magazynu lub demobilu, uszkodzona idzie do utylizacji."""
+    def __init__(self, parent, wh, issue, done):
+        super().__init__(parent, f"Zwrot: {issue['part_no']} od {issue['recipient']}", self._save)
+        self.wh, self.issue, self.on_done = wh, issue, done
+        self.cond = [W.QRadioButton("OK – niewykorzystana"), W.QRadioButton("USZKODZONA – do utylizacji")]; self.cond[0].setChecked(True)
+        row = W.QWidget(); h = W.QHBoxLayout(row); h.setContentsMargins(0, 0, 0, 0)
+        for r in self.cond: h.addWidget(r)
+        self.add("STAN PRZY ZWROCIE", row)
+        self.to = W.QComboBox(); self.to.addItem("DO MAGAZYNU (STOCK)", "STOCK"); self.to.addItem("DO DEMOBILU (CZĘŚCI)", "DEMOBIL")
+        if issue["src_table"] == "misc": self.to.setCurrentIndex(1)
+        self.add("MIEJSCE ZWROTU", self.to)
+        self.box = self.add("PUDŁO (wymagane dla STOCK / uszkodzonej)", BoxPicker(wh))
+        self.note = self.add("NOTATKA", UpperEdit())
+
+    def values(self):
+        damaged = self.cond[1].isChecked(); v = {"issue_id": self.issue["id"], "condition": "DAMAGED" if damaged else "OK",
+             "to": self.to.currentData(), "note": self.note.text()}
+        if self.to.currentData() == "STOCK" or damaged: v.update(self.box.result())
+        return v
+
+    def _save(self, v): self.wh.submit("RETURN_PART", v); self.on_done()
+
+
+class IssueRepairUnitDialog(FormDialog):
+    """Wydanie jednostki z naprawy z datą, odbiorcą i numerem dokumentu (zakończenie inne niż utylizacja)."""
+    def __init__(self, parent, wh, unit, done):
+        super().__init__(parent, f"Wydaj jednostkę {unit['serial']}", self._save); self.wh, self.unit, self.on_done = wh, unit, done
+        self.recipient = self.add("ODBIORCA *", UpperEdit())
+        self.document = self.add("NUMER DOKUMENTU *", UpperEdit())
+        self.rep = self.add("NAPRAWA (REP)", UpperEdit(unit.get("rep", "")))
+        self.date = self.add("DATA WYDANIA", W.QDateEdit(QtCore.QDate.currentDate()))
+        self.date.setDisplayFormat("dd-MM-yyyy"); self.date.setCalendarPopup(True)
+        self.note = self.add("NOTATKA", UpperEdit())
+
+    def values(self):
+        return {"id": self.unit["id"], "recipient": self.recipient.text(), "document": self.document.text(),
+                "rep": self.rep.text(), "date": self.date.date().toString("yyyy-MM-dd"), "note": self.note.text()}
+
+    def _save(self, v): self.wh.submit("ISSUE_REPAIR_UNIT", v); self.on_done()
+
+
+class RequestDialog(FormDialog):
+    def __init__(self, parent, wh, done):
+        super().__init__(parent, "Zapotrzebowanie serwisanta („potrzebuję do REP…”)", self._save); self.wh, self.on_done = wh, done
+        self.rep = self.add("NAPRAWA (REP) *", UpperEdit())
+        self.requester = self.add("SERWISANT *", UpperEdit(wh.user))
+        self.items = self.add("POZYCJE (numery części, rozdzielone przecinkami)", UpperEdit())
+        self.note = self.add("NOTATKA", UpperEdit())
+
+    def values(self):
+        items = [{"part_no": up(x)} for x in re.split(r"[,;\n]", self.items.text()) if up(x)]
+        return {"rep": self.rep.text(), "requester": self.requester.text(), "items": items, "note": self.note.text()}
+
+    def _save(self, v): self.wh.submit("REQUEST_ADD", v); self.on_done()
+
+
+class ReserveDialog(PartPickForm):
+    """Rezerwacja części pod naprawę – blokuje wydanie jej komuś innemu."""
+    def __init__(self, parent, wh, done):
+        super().__init__(parent, wh, "Rezerwuj część pod naprawę", self._save); self.on_done = done
+        self.rep = self.add("NAPRAWA (REP) *", UpperEdit())
+
+    def values(self): return {**self.part_values(), "rep": self.rep.text()}
+
+    def _save(self, v):
+        if not v["id"]: raise ValidationError("Wybierz część.")
+        self.wh.submit("RESERVE_ADD", v); self.on_done()
+
+
+class OrderDialog(FormDialog):
+    def __init__(self, parent, wh, done):
+        super().__init__(parent, "Zamów część (oczekiwana dostawa)", self._save); self.wh, self.on_done = wh, done
+        ds = wh.ds
+        self.rep = self.add("NAPRAWA (REP) *", UpperEdit())
+        self.part_no = self.add("NUMER CZĘŚCI *", UpperCombo(sorted({p["part_no"] for p in ds.t["parts"].values()} | set(ds.t["catalog"].keys()))))
+        self.qty = self.add("ILOŚĆ", W.QSpinBox()); self.qty.setRange(1, 9999); self.qty.setValue(1)
+        self.expected = self.add("OCZEKIWANA DATA *", W.QDateEdit(QtCore.QDate.currentDate()))
+        self.expected.setDisplayFormat("dd-MM-yyyy"); self.expected.setCalendarPopup(True)
+        self.note = self.add("NOTATKA", UpperEdit())
+
+    def values(self):
+        return {"rep": self.rep.text(), "part_no": self.part_no.text(), "qty": self.qty.value(),
+                "expected": self.expected.date().toString("yyyy-MM-dd"), "note": self.note.text()}
+
+    def _save(self, v): self.wh.submit("ORDER_ADD", v); self.on_done()
+
+
+class OrderReceiveDialog(FormDialog):
+    """Przyjęcie zamówionej części – od razu pokazuje, dla której naprawy jest część."""
+    def __init__(self, parent, wh, order, done):
+        super().__init__(parent, f"Przyjęcie: {order['part_no']}", self._save); self.wh, self.order, self.on_done = wh, order, done
+        self.add("", W.QLabel(f"Dla naprawy: {order['rep']}   |   Ilość: {order['qty']} szt.   |   Oczekiwana: {fmt_date(order['expected'])}"))
+        self.box = self.add("PUDŁO *", BoxPicker(wh))
+
+    def values(self): return {"id": self.order["id"], **self.box.result()}
+
+    def _save(self, v): self.wh.submit("ORDER_RECEIVE", v); self.on_done()
+
+
+class ClaimDialog(FormDialog):
+    def __init__(self, parent, wh, claim, done):
+        super().__init__(parent, "Reklamacja / odesłanie do dostawcy", self._save); self.wh, self.claim, self.on_done = wh, claim, done
+        c = claim or {}
+        self.supplier = self.add("DOSTAWCA *", UpperEdit(c.get("supplier", "")))
+        self.part_no = self.add("NUMER CZĘŚCI *", UpperEdit(c.get("part_no", "")))
+        self.status = W.QComboBox(); self.status.addItems([CLAIM_NEW, CLAIM_SENT, CLAIM_DONE]); self.status.setCurrentText(c.get("status", CLAIM_NEW))
+        self.add("STATUS", self.status)
+        self.ship = self.add("DATA WYSYŁKI", W.QDateEdit(QtCore.QDate.currentDate()))
+        self.ship.setDisplayFormat("dd-MM-yyyy"); self.ship.setCalendarPopup(True)
+        if c.get("ship_date"): self.ship.setDate(QtCore.QDate.fromString(c["ship_date"], "yyyy-MM-dd"))
+        self.tracking = self.add("NR PRZESYŁKI", UpperEdit(c.get("tracking_no", "")))
+        self.note = self.add("NOTATKA", UpperEdit(c.get("note", "")))
+
+    def values(self):
+        return {"supplier": self.supplier.text(), "part_no": self.part_no.text(), "status": self.status.currentText(),
+                "ship_date": self.ship.date().toString("yyyy-MM-dd"), "tracking_no": self.tracking.text(), "note": self.note.text()}
+
+    def _save(self, v):
+        if self.claim: self.wh.submit("CLAIM_UPDATE", {"id": self.claim["id"], **v})
+        else: self.wh.submit("CLAIM_ADD", v)
+        self.on_done()
+
+
+class CatalogDialog(FormDialog):
+    def __init__(self, parent, wh, row, done):
+        super().__init__(parent, "Katalog części", self._save); self.wh, self.row, self.on_done = wh, row, done
+        c = row or {}
+        self.part_no = self.add("NUMER CZĘŚCI *", UpperEdit(c.get("id", "")))
+        if row: self.part_no.setReadOnly(True)
+        self.name = self.add("NAZWA", UpperEdit(c.get("name", "")))
+        self.subs = self.add("ZAMIENNIKI", UpperEdit(c.get("substitutes", "")))
+        self.photo = self.add("ZDJĘCIE (ścieżka lokalna / URL)", UpperEdit(c.get("photo", "")))
+        self.note = self.add("NOTATKA", UpperEdit(c.get("note", "")))
+
+    def values(self):
+        return {"part_no": self.part_no.text(), "name": self.name.text(), "substitutes": self.subs.text(),
+                "photo": self.photo.text(), "note": self.note.text()}
+
+    def _save(self, v):
+        if not v["part_no"]: raise ValidationError("Podaj numer części.")
+        self.wh.submit("CATALOG_SET", v); self.on_done()
+
+
 # =============================================================================
 # UI – strony, tabele, okno główne (sidebar)
 # =============================================================================
@@ -4043,6 +4263,7 @@ class MainWindow(W.QMainWindow):
         ru.add_button("EDYTUJ", lambda rows: rows and self.edit("repair_units", rows[0])); ru.add_button("ZMIEŃ N/U ZAZNACZONYM", self.bulk_nu)
         ru.add_button("🖨 DRUKUJ ETYKIETY", lambda rows: self._print_units(rows), sel=True)
         ru.add_button("UTYLIZUJ ZAZNACZONE", lambda rows: self.prepare([{"kind": "UNIT", "id": r["id"]} for r in rows]), danger=True)
+        ru.add_button("WYDAJ Z NAPRAWY", lambda rows: rows and IssueRepairUnitDialog(self, self.wh, rows[0], self.refresh_all).exec())
         self.add_page("naprawy", ru)
         nu = TablePage("Jednostki nowe", [
             col("MODEL", lambda r: r["model"]), col("NUMER SERYJNY", lambda r: r["serial"]),
@@ -4059,6 +4280,10 @@ class MainWindow(W.QMainWindow):
         self.add_page("czesci", ms)
         self.add_page("historia", self._history_page()); self.add_page("utylizacja", self._prepared_page())
         self.add_page("szukaj", self._search_page()); self.add_page("konflikty", self._conflicts_page()); self.add_page("admin", self._admin_page())
+        self.add_page("wydania", self._issues_page()); self.add_page("zapotrzebowania", self._requests_page())
+        self.add_page("rezerwacje", self._reservations_page()); self.add_page("zamowienia", self._orders_page())
+        self.add_page("reklamacje", self._claims_page()); self.add_page("katalog", self._catalog_page())
+        self.add_page("nadto", self._today_page()); self.add_page("rep", self._rep_page())
         # ----- sidebar -----
         def section(t): l = W.QLabel(t); sl.addWidget(l)
 
@@ -4070,9 +4295,13 @@ class MainWindow(W.QMainWindow):
         self.acts = []; title = W.QLabel("MAGAZYN"); title.setStyleSheet("color:white;font-size:20px;font-weight:bold;padding:10px 14px"); sl.addWidget(title)
         section("MAGAZYN"); act("＋ Dodaj część", self.add_part); act("＋ Dodaj jednostkę z naprawy", lambda: self.add_unit(True)); act("＋ Dodaj jednostkę nową", lambda: self.add_unit(False))
         act("＋ Dodaj część (demobil / inne)", self.add_misc); act("🗑 Utylizuj zaznaczone", self.dispose_selected); act("⇄ Przenieś pudło", self.move_box)
+        act("＋ Wydaj część", self.issue_part); act("＋ Rezerwuj część pod REP", self.reserve_part)
         act("🔎 Wyszukaj", lambda: self.go("szukaj")); act("🖨 Generuj raport utylizacji", self.report, "KIEROWNIK"); act("↶ Cofnij ostatnią operację", self.undo, "KIEROWNIK")
         section("PRZEGLĄDAJ"); nav("Panel główny", "panel"); nav("Aktualny stan", "stan"); nav("Archiwum", "archiwum"); nav("Jednostki z napraw", "naprawy"); nav("Jednostki nowe", "nowe")
         nav("Części (demobil / inne)", "czesci"); nav("Historie utylizacji", "historia"); nav("Do zatwierdzenia", "utylizacja"); self.conf_btn = nav("Konflikty synchronizacji", "konflikty")
+        section("SERWIS / DEMOBIL"); nav("Na dziś", "nadto"); nav("Wydania", "wydania"); nav("Zapotrzebowania", "zapotrzebowania")
+        nav("Rezerwacje", "rezerwacje"); nav("Zamówienia", "zamowienia"); nav("Reklamacje", "reklamacje")
+        nav("Katalog części", "katalog"); nav("Widok REP", "rep")
         sl.addStretch(1); self.admin_btn = nav("⚙ Ustawienia / Administracja", "admin")
         for b in self.acts:
             if b.role and not wh.has(b.role): b.setVisible(False)
@@ -4285,11 +4514,48 @@ class MainWindow(W.QMainWindow):
         def run(*_): self.results = [{**r, "id": f"{r['table']}:{r['id']}", "rid": r["id"]} for r in search(self.wh.ds, self.q.text())]; self.res.refresh()
         b.clicked.connect(run); self.q.returnPressed.connect(run)
         sc.clicked.connect(lambda *_: (self.q.setText(scan_camera(self) or self.q.text()), run()))
-        for text, fn in (("OTWÓRZ", self._open_result), ("EDYTUJ", self._edit_result), ("UTYLIZUJ", self._dispose_result), ("WYDAJ", self._issue_result), ("PRZYWRÓĆ", self._restore_result)):
+        for text, fn in (("OTWÓRZ", self._open_result), ("GDZIE TO JEST", self._where_is), ("EDYTUJ", self._edit_result),
+                         ("UTYLIZUJ", self._dispose_result), ("WYDAJ", self._issue_result), ("WYDAJ CZĘŚĆ", self._issue_part_result),
+                         ("PRZEŚLIJ", self._move_result), ("DRUKUJ ETYKIETĘ", self._print_label_result), ("PRZYWRÓĆ", self._restore_result)):
             self.res.add_button(text, lambda rows, fn=fn: rows and fn(rows[0]))
         w.refresh = lambda: self.res.refresh(); return w
 
-    PAGE_OF = {"parts": "stan", "archive": "archiwum", "repair_units": "naprawy", "new_units": "nowe", "misc": "czesci", "disp_headers": "historia", "disp_details": "historia"}
+    PAGE_OF = {"parts": "stan", "archive": "archiwum", "repair_units": "naprawy", "new_units": "nowe", "misc": "czesci",
+               "disp_headers": "historia", "disp_details": "historia", "issues": "wydania", "catalog": "katalog",
+               "reservations": "rezerwacje", "orders": "zamowienia", "requests": "zapotrzebowania", "claims": "reklamacje"}
+
+    def _where_is(self, r):
+        """Karta „gdzie to jest”: lokalizacja, historia wydań/zwrotów i dane z katalogu."""
+        ds = self.wh.ds; tb, id_ = r["table"], r["rid"]
+        row = ds.t[tb].get(id_) if tb in ds.t else None
+        L = [f"{r['kind']}: {r['element']}", f"Status: {r['status']}", f"Lokalizacja: {r['location']}", ""]
+        hist = sorted((i for i in ds.t["issues"].values() if i["ref_id"] == id_), key=lambda i: i["ts"])
+        if hist:
+            L.append("HISTORIA WYDAŃ / ZWROTÓW:")
+            L += [f"  {i['ts'][:10]} {i['kind']}: {i['recipient']} (REP {i['rep'] or '-'}, dok. {i['document'] or '-'})" + (" [ZWROCONA]" if i["returned"] else "") for i in hist]
+        cat = ds.t["catalog"].get((row or {}).get("part_no") or r["element"])
+        if cat and (cat["name"] or cat["substitutes"]): L += ["", f"KATALOG: {cat['name'] or '-'}", f"Zamienniki: {cat['substitutes'] or '-'}"]
+        if not hist and not (cat and cat["name"]): L.append("Brak dodatkowej historii.")
+        info(self, "\n".join(L))
+
+    def _issue_part_result(self, r):
+        if r["table"] in ("parts", "misc"):
+            IssuePartDialog(self, self.wh, self.refresh_all, r["table"], self.wh.ds.t[r["table"]][r["rid"]]).exec()
+        else: info(self, "Wydawać można części z magazynu lub demobilu.")
+
+    def _move_result(self, r):
+        if r["table"] == "parts": MoveToBoxDialog(self, self.wh, [r["rid"]], self.refresh_all).exec()
+        else: info(self, "Przenosić można części z aktualnego stanu.")
+
+    def _print_label_result(self, r):
+        ds = self.wh.ds; tb, id_ = r["table"], r["rid"]
+        try:
+            if tb == "parts": im = render_part_label(ds, id_)
+            elif tb == "misc": im = render_misc_label(ds, id_)
+            elif tb in ("repair_units", "new_units"): im = render_unit_label(ds, id_, tb)
+            else: raise ValidationError("Dla tego typu rekordu nie ma etykiety.")
+            guarded(self, lambda: print_label_images([im], parent=self))
+        except ValidationError as e: warn(self, str(e))
 
     def _open_result(self, r):
         key = self.PAGE_OF[r["table"]]; self.go(key); pg = self.pages[key]
@@ -4339,6 +4605,128 @@ class MainWindow(W.QMainWindow):
                 guarded(self, self.wh.retry, r["op_id"], patch)
             except EngineError as e: warn(self, str(e))
         self.refresh_all()
+
+    # ---------- strony: wydania, serwis, demobil ----------
+    def issue_part(self): IssuePartDialog(self, self.wh, self.refresh_all).exec()
+    def reserve_part(self): ReserveDialog(self, self.wh, self.refresh_all).exec()
+
+    def return_issue(self, row):
+        if row["src_table"] == "repair_units":
+            guarded(self, self.wh.submit, "RETURN_REPAIR_UNIT", {"issue_id": row["id"]}); self.refresh_all()
+        else: ReturnPartDialog(self, self.wh, row, self.refresh_all).exec()
+
+    def _issue_protocol(self, ids):
+        path, _ = W.QFileDialog.getSaveFileName(self, "Zapisz protokół wydania", "PROTOKOL_WYDANIA.pdf", "*.pdf")
+        if path: guarded(self, issue_protocol_pdf, self.wh.ds, ids, path)
+
+    def _export_period(self):
+        def save(v):
+            path, _ = W.QFileDialog.getSaveFileName(self, "Zapisz zestawienie", "ZESTAWIENIE.xlsx", "*.xlsx")
+            if path: guarded(self, export_period_xlsx, self.wh.ds, v["from"], v["to"], path)
+        d = FormDialog(self, "Eksport zestawienia do Excela", save)
+        f0 = d.add("OD DATY", W.QDateEdit(QtCore.QDate.currentDate().addMonths(-1))); f0.setDisplayFormat("dd-MM-yyyy"); f0.setCalendarPopup(True)
+        f1 = d.add("DO DATY", W.QDateEdit(QtCore.QDate.currentDate())); f1.setDisplayFormat("dd-MM-yyyy"); f1.setCalendarPopup(True)
+        d.values = lambda: {"from": f0.date().toString("yyyy-MM-dd"), "to": f1.date().toString("yyyy-MM-dd")}
+        d.exec()
+
+    def _issues_page(self):
+        ds = lambda: self.wh.ds
+        pg = TablePage("WYDANIA – historia wydań i zwrotów", [
+            col("DATA", lambda r: r["ts"]), col("RODZAJ", lambda r: r["kind"]), col("CZĘŚĆ / S/N", lambda r: r["part_no"]),
+            col("REP", lambda r: r["rep"]), col("ODBIORCA", lambda r: r["recipient"]), col("DOKUMENT", lambda r: r["document"]),
+            col("ZWRÓCONA", lambda r: "TAK" if r["returned"] else "")], lambda: ds().t["issues"].values())
+        pg.add_button("WYDAJ CZĘŚĆ", lambda _: self.issue_part(), primary=True, sel=False)
+        pg.add_button("PRZYJMIJ ZWROT", lambda rows: rows and self.return_issue(rows[0]))
+        pg.add_button("PROTOKÓŁ PDF", lambda rows: rows and self._issue_protocol([r["id"] for r in rows]))
+        pg.add_button("EKSPORT XLSX", lambda _: self._export_period(), sel=False)
+        return pg
+
+    def _requests_page(self):
+        ds = lambda: self.wh.ds
+        pg = TablePage("ZAPOTRZEBOWANIA SERWISANTÓW", [
+            col("DATA", lambda r: r["created"]), col("SERWISANT", lambda r: r["requester"]), col("REP", lambda r: r["rep"]),
+            col("POZYCJE", lambda r: r["items"]), col("STATUS", lambda r: r["status"]), col("NOTATKA", lambda r: r["note"])],
+            lambda: ds().t["requests"].values())
+        pg.add_button("DODAJ ZAPOTRZEBOWANIE", lambda _: RequestDialog(self, self.wh, self.refresh_all).exec(), primary=True, sel=False)
+        pg.add_button("PRZYGOTOWANE", lambda rows: rows and guarded(self, self.wh.submit, "REQUEST_UPDATE", {"id": rows[0]["id"], "status": REQ_PREP}))
+        pg.add_button("WYDANE", lambda rows: rows and guarded(self, self.wh.submit, "REQUEST_UPDATE", {"id": rows[0]["id"], "status": REQ_ISSUED}))
+        return pg
+
+    def _reservations_page(self):
+        ds = lambda: self.wh.ds
+        pg = TablePage("REZERWACJE POD NAPRAWY", [
+            col("REP", lambda r: r["rep"]), col("CZĘŚĆ", lambda r: r["part_no"]), col("ŹRÓDŁO", lambda r: r["src_table"]),
+            col("ZAREZERWOWAŁ", lambda r: r["reserved_by"]), col("KDY", lambda r: r["created"])],
+            lambda: ds().t["reservations"].values())
+        pg.add_button("REZERWUJ CZĘŚĆ", lambda _: self.reserve_part(), primary=True, sel=False)
+        pg.add_button("ZDJĘCIE REZERWACJI", lambda rows: rows and guarded(self, self.wh.submit, "RESERVE_REMOVE", {"id": rows[0]["id"]}))
+        return pg
+
+    def _orders_page(self):
+        ds = lambda: self.wh.ds
+        pg = TablePage("ZAMÓWIENIA I OCZEKIWANE DOSTAWY", [
+            col("REP", lambda r: r["rep"]), col("CZĘŚĆ", lambda r: r["part_no"]), col("ILOŚĆ", lambda r: r["qty"]),
+            col("OCZEKIWANA", lambda r: fmt_date(r["expected"]), lambda r: r["expected"]), col("STATUS", lambda r: r["status"]),
+            col("PRZYJĘTO", lambda r: fmt_date(r.get("received", "")), lambda r: r.get("received", ""))],
+            lambda: ds().t["orders"].values())
+        pg.add_button("ZAMÓW CZĘŚĆ", lambda _: OrderDialog(self, self.wh, self.refresh_all).exec(), primary=True, sel=False)
+        pg.add_button("PRZYJMIJ DOSTAWĘ", lambda rows: rows and OrderReceiveDialog(self, self.wh, rows[0], self.refresh_all).exec())
+        return pg
+
+    def _claims_page(self):
+        ds = lambda: self.wh.ds
+        pg = TablePage("REKLAMACJE I ODESŁANIA DO DOSTAWCY", [
+            col("DOSTAWCA", lambda r: r["supplier"]), col("CZĘŚĆ", lambda r: r["part_no"]), col("STATUS", lambda r: r["status"]),
+            col("WYSYŁKA", lambda r: fmt_date(r["ship_date"]), lambda r: r["ship_date"]), col("PRZESYŁKA", lambda r: r["tracking_no"]),
+            col("NOTATKA", lambda r: r["note"])], lambda: ds().t["claims"].values(),
+            on_open=lambda r: ClaimDialog(self, self.wh, r, self.refresh_all).exec())
+        pg.add_button("DODAJ REKLAMACJĘ", lambda _: ClaimDialog(self, self.wh, None, self.refresh_all).exec(), primary=True, sel=False)
+        pg.add_button("EDYTUJ", lambda rows: rows and ClaimDialog(self, self.wh, rows[0], self.refresh_all).exec())
+        return pg
+
+    def _catalog_page(self):
+        ds = lambda: self.wh.ds
+        pg = TablePage("KATALOG CZĘŚCI", [
+            col("NUMER", lambda r: r["id"]), col("NAZWA", lambda r: r["name"]), col("ZAMIENNIKI", lambda r: r["substitutes"]),
+            col("ZDJĘCIE", lambda r: r["photo"]), col("NOTATKA", lambda r: r["note"])], lambda: ds().t["catalog"].values(),
+            on_open=lambda r: CatalogDialog(self, self.wh, r, self.refresh_all).exec())
+        pg.add_button("DODAJ / EDYTUJ", lambda _: CatalogDialog(self, self.wh, None, self.refresh_all).exec(), primary=True, sel=False)
+        return pg
+
+    def _today_page(self):
+        w = W.QWidget(); lay = W.QVBoxLayout(w); t = W.QLabel("Na dziś"); t.setObjectName("title"); lay.addWidget(t)
+        self.today_out = W.QPlainTextEdit(); self.today_out.setReadOnly(True); lay.addWidget(self.today_out)
+        def refresh():
+            s = today_screen(self.wh.ds); L = [f"NA DZIŚ – {now_ts()}", ""]
+            L += ["CZĘŚCI DO PRZYGOTOWANIA (utylizacja):"]
+            L += [f"  {r['kind']}: {r['ref_id']}" for r in s["to_prepare"]] or ["  (brak)"]
+            L += ["", "OCZEKIWANE DOSTAWY:"]
+            L += [f"  {o['part_no']} ×{o['qty']} dla REP {o['rep']} – {fmt_date(o['expected'])} ({o['status']})" for o in s["expected"]] or ["  (brak)"]
+            L += ["", "PRZECROCZONE TERMINY:"]
+            L += [f"  {o['part_no']} dla REP {o['rep']} – oczekiwana {fmt_date(o['expected'])}" for o in s["overdue"]] or ["  (brak)"]
+            L += ["", "NIEZWRÓCONE WYDANIA:"]
+            L += [f"  {i['part_no']} dla {i['recipient']} (REP {i['rep']}, {i['ts'][:10]})" for i in s["unreturned"]] or ["  (brak)"]
+            L += ["", "ZALEGAJĄCE POZYCJE (90+ dni):"]
+            L += [f"  {x['label']} – {x['days']} dni" for x in s["stale"]] or ["  (brak)"]
+            self.today_out.setPlainText("\n".join(L))
+        w.refresh = refresh; return w
+
+    def _rep_page(self):
+        w = W.QWidget(); lay = W.QVBoxLayout(w); t = W.QLabel("Widok naprawy (REP)"); t.setObjectName("title"); lay.addWidget(t)
+        row = W.QHBoxLayout(); self.rep_q = UpperEdit(); self.rep_q.setPlaceholderText("numer REP…")
+        b = W.QPushButton("POKAŻ"); b.setObjectName("primary"); row.addWidget(self.rep_q, 1); row.addWidget(b); lay.addLayout(row)
+        self.rep_out = W.QPlainTextEdit(); self.rep_out.setReadOnly(True); lay.addWidget(self.rep_out)
+        def run(*_):
+            rv = rep_view(self.wh.ds, self.rep_q.text()); ds = self.wh.ds; L = [f"NAPRAWA {rv['rep']}", ""]
+            L += ["NA STANIE (części):"] + [f"  {p['part_no']} – {ENGINE.loc(ds, p)}" for p in rv["parts"]] or ["  (brak)"]
+            L += ["", "DEMOBIL / INNE:"] + [f"  {m['part_no']} ({m['rep_serial']})" for m in rv["misc"]] or ["  (brak)"]
+            L += ["", "JEDNOSTKI:"] + [f"  {u['model']} / {u['serial']} [{u['status']}]" for u in rv["units"]] or ["  (brak)"]
+            L += ["", "WYDANIA I ZWROTY:"]
+            L += [f"  {i['ts'][:10]} {i['part_no']} → {i['recipient']}" + (" [ZWRÓCONA]" if i["returned"] else "") for i in rv["issues"]] or ["  (brak)"]
+            L += ["", "ARCHIWUM (utylizacje):"] + [f"  {a['part_no']} – {a['disposal_no']}" for a in rv["archive"]] or ["  (brak)"]
+            self.rep_out.setPlainText("\n".join(L))
+        b.clicked.connect(run); self.rep_q.returnPressed.connect(run)
+        w.refresh = lambda: None; return w
 
     def _admin_page(self):
         tabs = W.QTabWidget(); tabs.setObjectName("page"); wh = self.wh

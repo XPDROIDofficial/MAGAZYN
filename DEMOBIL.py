@@ -38,6 +38,9 @@ PAGE_SIZE = 200         # paginacja list w interfejsie
 UNDO_DEFAULT_MIN = 10
 
 ST_OK, ST_PREP, ST_ARCH, ST_ISSUED = "NA STANIE", "DO UTYLIZACJI", "ARCHIWUM", "WYDANA"
+REQ_NEW, REQ_PREP, REQ_ISSUED = "NOWE", "PRZYGOTOWANE", "WYDANE"
+ORD_PENDING, ORD_RECEIVED = "OCZEKUJE", "PRZYJĘTE"
+CLAIM_NEW, CLAIM_SENT, CLAIM_DONE = "NOWA", "WYSŁANA", "ZAMKNIĘTA"
 OPS_PENDING, OPS_RUN, OPS_DONE, OPS_ERR, OPS_UNDONE, OPS_SYNC, OPS_CONFLICT = (
     "OCZEKUJE", "W TRAKCIE", "ZAKOŃCZONA", "BŁĄD", "COFNIĘTA", "OCZEKUJE NA SYNCHRONIZACJĘ", "KONFLIKT")
 ROLE_RANK = {"MAGAZYNIER": 1, "KIEROWNIK": 2, "ADMIN": 3}
@@ -47,10 +50,13 @@ SETTING_KEYS = {"undo_minutes", "backup_folder_id"}
 PERM = {"ADD_PART": 1, "ADD_REPAIR_UNIT": 1, "ADD_NEW_UNIT": 1, "ADD_MISC": 1, "EDIT": 1, "ISSUE_UNIT": 1,
         "CREATE_BOX": 1, "CREATE_PALLET": 1, "MOVE_BOX": 1, "MOVE_PARTS": 1, "DELETE_BOX": 1, "DELETE_PALLET": 1,
         "PREP_ADD": 1, "PREP_REMOVE": 1, "LOG_EVENT": 1, "BACKUP_DONE": 1,
-        "APPROVE_DISPOSAL": 2, "RESTORE": 2, "UNDO": 2, "SET_USER": 3, "SET_SETTING": 3}
+        "APPROVE_DISPOSAL": 2, "RESTORE": 2, "UNDO": 2, "SET_USER": 3, "SET_SETTING": 3,
+        "ISSUE_PART": 1, "RETURN_PART": 1, "ISSUE_REPAIR_UNIT": 1, "RETURN_REPAIR_UNIT": 1,
+        "REQUEST_ADD": 1, "REQUEST_UPDATE": 1, "RESERVE_ADD": 1, "RESERVE_REMOVE": 1,
+        "ORDER_ADD": 1, "ORDER_RECEIVE": 1, "CLAIM_ADD": 1, "CLAIM_UPDATE": 1, "CATALOG_SET": 1}
 ONLINE_ONLY = {"APPROVE_DISPOSAL", "RESTORE", "UNDO", "SET_USER", "SET_SETTING", "BACKUP_DONE"}
 UNDOABLE_GENERIC = {"ADD_PART", "ADD_REPAIR_UNIT", "ADD_NEW_UNIT", "ADD_MISC", "EDIT", "ISSUE_UNIT", "CREATE_BOX",
-                    "CREATE_PALLET", "MOVE_BOX", "MOVE_PARTS", "DELETE_BOX", "DELETE_PALLET"}
+                    "CREATE_PALLET", "MOVE_BOX", "MOVE_PARTS", "DELETE_BOX", "DELETE_PALLET", "ISSUE_PART", "RETURN_PART"}
 
 
 class EngineError(Exception): pass
@@ -155,12 +161,12 @@ SCHEMA = {
         C("PRZYJĘCIE", "received", "date"), C("N/U", "nu"),
         C("NUMER UTYLIZACJI", "@disp"), C("ID", "id", t=True), C("STATUS", "status", t=True),
         C("NR UTYLIZACJI (DANE)", "disposal_no", t=True), C("REZERWACJA", "prep_by", t=True),
-        C("WER", "ver", "i", True)]),
+        C("WER", "ver", "i", True), C("REP", "rep")]),
     "new_units": dict(sheet="JEDNOSTKI NOWE", c0=0, idcol=5, cols=[
         C("MODEL", "model"), C("NUMER SERYJNY", "serial"), C("FIRMA", "company"),
         C("DATA", "issue_date", "date"), C("APPROVAL", "approval"),
         C("ID", "id", t=True), C("STATUS", "status", t=True), C("DATA PRZYJĘCIA", "added", "date", True),
-        C("WER", "ver", "i", True)]),
+        C("WER", "ver", "i", True), C("REP", "rep")]),
     "misc": dict(sheet="CZĘŚCI", c0=0, idcol=4, cols=[
         C("NUMER REP / NUMER SERYJNY", "rep_serial"), C("DATA DODANIA", "added", "date"), C("CZĘŚĆ", "part_no"),
         C("NOTATKA", "note"), C("ID", "id", t=True), C("WER", "ver", "i", True)]),
@@ -195,13 +201,37 @@ SCHEMA = {
         C("ID OPERACJI", "id"), C("SEQ", "seq", "i"), C("DATA I GODZINA", "ts"), C("UŻYTKOWNIK", "user"),
         C("TYP", "type"), C("STATUS", "status"), C("OPIS", "desc"), C("COFNIĘCIE", "undo"),
         C("NUMER UTYLIZACJI", "disposal_no"), C("WER", "ver", "i")]),
+    "issues": dict(sheet="WYDANIA", c0=0, idcol=0, cols=[
+        C("ID", "id"), C("DATA I GODZINA", "ts"), C("RODZAJ", "kind"), C("ŹRÓDŁO", "src_table"),
+        C("ID ELEMENTU", "ref_id", t=True), C("REP", "rep"), C("ODBIORCA", "recipient"),
+        C("DOKUMENT", "document"), C("DATA DOKUMENTU", "doc_date", "date"), C("CZĘŚĆ / S/N", "part_no"),
+        C("NOTATKA", "note"), C("ZWRÓCONA", "returned", "i", True), C("DATA ZWROTU", "return_ts", t=True),
+        C("STAN I MIEJSCE ZWROTU", "return_condition", t=True), C("WER", "ver", "i", True)]),
+    "requests": dict(sheet="ZAPOTRZEBOWANIA", c0=0, idcol=0, cols=[
+        C("ID", "id"), C("DATA", "created"), C("SERWISANT", "requester"), C("REP", "rep"),
+        C("POZYCJE", "items"), C("STATUS", "status"), C("NOTATKA", "note"), C("WER", "ver", "i", True)]),
+    "reservations": dict(sheet="REZERWACJE", c0=0, idcol=0, cols=[
+        C("ID", "id"), C("REP", "rep"), C("ŹRÓDŁO", "src_table"), C("ID ELEMENTU", "ref_id", t=True),
+        C("CZĘŚĆ / NR", "part_no"), C("ZAREZERWOWAŁ", "reserved_by"), C("KDY", "created"), C("WER", "ver", "i", True)]),
+    "orders": dict(sheet="ZAMOWIENIA", c0=0, idcol=0, cols=[
+        C("ID", "id"), C("REP", "rep"), C("CZĘŚĆ", "part_no"), C("ILOŚĆ", "qty", "i"),
+        C("OCZEKIWANA DATA", "expected", "date"), C("STATUS", "status"), C("UTWORZONO", "created"),
+        C("NOTATKA", "note"), C("WER", "ver", "i", True)]),
+    "claims": dict(sheet="REKLAMACJE", c0=0, idcol=0, cols=[
+        C("ID", "id"), C("DOSTAWCA", "supplier"), C("CZĘŚĆ", "part_no"), C("STATUS", "status"),
+        C("DATA WYSYŁKI", "ship_date", "date"), C("NR PRZESYŁKI", "tracking_no"), C("NOTATKA", "note"),
+        C("WER", "ver", "i", True)]),
+    "catalog": dict(sheet="KATALOG", c0=0, idcol=0, cols=[
+        C("NUMER CZĘŚCI", "id"), C("NAZWA", "name"), C("ZAMIENNIKI", "substitutes"),
+        C("ZDJĘCIE", "photo"), C("NOTATKA", "note"), C("WER", "ver", "i", True)]),
     "log": dict(sheet="LOG", c0=0, idcol=0, append=True, cols=[
         C("ID OPERACJI", "id"), C("DATA I GODZINA", "ts"), C("UŻYTKOWNIK", "user"), C("TYP OPERACJI", "op_type"),
         C("TYP OBIEKTU", "obj_type"), C("ID OBIEKTU", "obj_id"), C("POPRZEDNIA WARTOŚĆ", "old"),
         C("NOWA WARTOŚĆ", "new"), C("OPIS", "desc"), C("WYNIK", "result"), C("NUMER UTYLIZACJI", "disposal_no")]),
 }
 TABLES = list(SCHEMA)
-VISIBLE_SHEETS = ["AKTUALNY STAN", "ARCHIWUM", "JEDNOSTKI Z NAPRAW", "JEDNOSTKI NOWE", "CZĘŚCI", "HISTORIE UTYLIZACJI"]
+VISIBLE_SHEETS = ["AKTUALNY STAN", "ARCHIWUM", "JEDNOSTKI Z NAPRAW", "JEDNOSTKI NOWE", "CZĘŚCI", "HISTORIE UTYLIZACJI",
+                  "WYDANIA", "ZAPOTRZEBOWANIA", "REZERWACJE", "ZAMOWIENIA", "REKLAMACJE", "KATALOG"]
 LOCK_SHEET = "SYS_LOCK"
 TECH_SHEETS = ["CONFIG", "UZYTKOWNICY", "LOG", "NUMERY_UTYLIZACJI", "SYS_PUDLA", "SYS_PALETY", "SYS_PRZYGOTOWANE",
                "SYS_OPERACJE", LOCK_SHEET]
@@ -903,6 +933,194 @@ class Engine:
             b = ds.t["boxes"].get(bid)
             if b and not b["active"] and b["closed"] == "UTYLIZACJA" and self._box_available(ds, bid): self._reopen_box(ds, bid)
         self._recompute_header(ds, no)
+
+    # ---------- WYDANIA I ZWROTY (magazyn, demobil, serwis) ----------
+    def _date_param(self, p, key, op, required=False):
+        raw = str(p.get(key) or "").strip(); d = parse_date_any(p.get(key))
+        if raw and not d: raise ValidationError(f"Nieprawidłowa data ({key}).")
+        if required and not d: raise ValidationError(f"Podaj poprawną datę ({key}).")
+        return d or (op["ts"][:10] if not required else "")
+
+    def h_ISSUE_PART(self, ds, op, p):
+        tb = p.get("table")
+        if tb not in ("parts", "misc"): raise ValidationError("Nieznana tabela źródła (parts lub misc).")
+        r = ds.get(tb, p["id"])
+        if not r: raise ConflictError("Część nie istnieje (zmiana innego użytkownika).")
+        if tb == "parts" and r["status"] != ST_OK: raise ValidationError("Część przygotowana do utylizacji – nie można jej wydać.")
+        recipient = self._req(p.get("recipient"), "Odbiorca")
+        rep = up(p.get("rep")); date = self._date_param(p, "date", op); document = up(p.get("document"))
+        for rv in ds.t["reservations"].values():
+            if rv["src_table"] == tb and rv["ref_id"] == r["id"] and rv["rep"] != rep:
+                raise ValidationError(f"Część zarezerwowana dla naprawy {rv['rep']} – najpierw usuń rezerwację.")
+        part_no = r.get("part_no", "")
+        ds.delete(tb, r["id"])
+        for rv in list(ds.t["reservations"].values()):
+            if rv["src_table"] == tb and rv["ref_id"] == r["id"]: ds.delete("reservations", rv["id"])
+        iid = f"I:{op['op_id']}"
+        ds.put("issues", {"id": iid, "ts": op["ts"], "kind": "DEMOBIL" if tb == "misc" else "CZĘŚĆ",
+                          "src_table": tb, "ref_id": r["id"], "rep": rep, "recipient": recipient,
+                          "document": document, "doc_date": date, "part_no": part_no, "note": up(p.get("note")),
+                          "returned": 0, "return_ts": "", "return_condition": ""})
+        self._log(ds, op, "WYDANIE CZĘŚCI", "CZĘŚĆ", r["id"], tb, f"{recipient}|{rep}|{document}",
+                  f"Wydano {part_no} ({'demobil' if tb == 'misc' else 'magazyn'}) dla {recipient}, REP {rep or '-'}, dok. {document or '-'}")
+        return {"msg": f"Wydano część {part_no} dla {recipient}", "id": iid}
+
+    def h_RETURN_PART(self, ds, op, p):
+        issue = ds.get("issues", p["issue_id"])
+        if not issue: raise ConflictError("Pozycja wydania nie istnieje.")
+        if issue["returned"]: raise ValidationError("Ta pozycja została już zwrócona.")
+        cond = up(p.get("condition")) or "OK"
+        if cond not in ("OK", "DAMAGED"): raise ValidationError("Stan zwrotu: OK lub DAMAGED.")
+        to = up(p.get("to")) or ("DEMOBIL" if issue["src_table"] == "misc" else "STOCK")
+        if to not in ("STOCK", "DEMOBIL"): raise ValidationError("Miejsce zwrotu: STOCK lub DEMOBIL.")
+        box = self._target_box(ds, p, op["ts"]) if (to == "STOCK" or cond == "DAMAGED") else None
+        part_no = issue["part_no"]; note = up(p.get("note"))
+        if cond == "OK":
+            if to == "DEMOBIL":
+                if ds.peek("misc", issue["ref_id"]): raise ConflictError("Część demobilu już istnieje w CZĘŚCI.")
+                ds.put("misc", {"id": issue["ref_id"], "rep_serial": issue["rep"], "added": op["ts"][:10],
+                                "part_no": part_no, "note": note})
+            else:
+                if ds.peek("parts", issue["ref_id"]): raise ConflictError("Część już jest na stanie.")
+                ds.put("parts", {"id": issue["ref_id"], "rep": issue["rep"], "part_no": part_no, "box_id": box["id"],
+                                 "added": op["ts"][:10], "note": note, "status": ST_OK, "prep_by": ""})
+            ret_to = to
+        else:
+            new_pid = issue["ref_id"] if issue["src_table"] == "parts" else f"P:{op['op_id']}"
+            if ds.peek("parts", new_pid): raise ConflictError("Część już jest na stanie.")
+            ds.put("parts", {"id": new_pid, "rep": issue["rep"], "part_no": part_no, "box_id": box["id"],
+                             "added": op["ts"][:10], "note": (note + " " if note else "") + "USZKODZONA PRZY ZWROCIE",
+                             "status": ST_PREP, "prep_by": op["user"]})
+            ds.put("prepared", {"id": f"PART:{new_pid}", "kind": "PART", "ref_id": new_pid, "added_by": op["user"],
+                                "added_ts": op["ts"], "loc": self.loc(ds, {"box_id": box["id"]})})
+            ret_to = "UTYLIZACJA"
+        ds.put("issues", {**issue, "returned": 1, "return_ts": op["ts"], "return_condition": f"{cond}|{ret_to}"})
+        self._log(ds, op, "ZWROT CZĘŚCI", "CZĘŚĆ", issue["ref_id"], issue["recipient"], f"{cond}|{ret_to}",
+                  f"Zwrot {part_no} od {issue['recipient']}: {cond}, do {ret_to}")
+        return {"msg": f"Przyjęto zwrot {part_no} ({cond}, do {ret_to})"}
+
+    def h_ISSUE_REPAIR_UNIT(self, ds, op, p):
+        u = ds.get("repair_units", p["id"])
+        if not u: raise ConflictError("Jednostka nie istnieje.")
+        if u["status"] != ST_OK: raise ValidationError(f"Jednostka ma status {u['status']} – nie można jej wydać.")
+        recipient = self._req(p.get("recipient"), "Odbiorca")
+        document = self._req(p.get("document"), "Numer dokumentu")
+        rep = up(p.get("rep")); date = self._date_param(p, "date", op)
+        ds.put("repair_units", {**u, "status": ST_ISSUED, "rep": rep})
+        iid = f"I:{op['op_id']}"
+        ds.put("issues", {"id": iid, "ts": op["ts"], "kind": "JEDNOSTKA NAPRAWY", "src_table": "repair_units",
+                          "ref_id": u["id"], "rep": rep, "recipient": recipient, "document": document, "doc_date": date,
+                          "part_no": f"{u['model']} / {u['serial']}", "note": up(p.get("note")),
+                          "returned": 0, "return_ts": "", "return_condition": ""})
+        self._log(ds, op, "WYDANIE JEDNOSTKI Z NAPRAWY", "JEDNOSTKA", u["id"], ST_OK,
+                  f"{ST_ISSUED}|{recipient}|{document}", f"Wydano jednostkę {u['model']} {u['serial']} dla {recipient}, dok. {document}")
+        return {"msg": f"Wydano jednostkę {u['serial']} dla {recipient}", "id": iid}
+
+    def h_RETURN_REPAIR_UNIT(self, ds, op, p):
+        issue = ds.get("issues", p["issue_id"])
+        if not issue or issue["src_table"] != "repair_units": raise ConflictError("Pozycja wydania jednostki nie istnieje.")
+        if issue["returned"]: raise ValidationError("Jednostka została już zwrócona.")
+        u = ds.get("repair_units", issue["ref_id"])
+        if not u: raise ConflictError("Jednostka nie istnieje.")
+        ds.put("repair_units", {**u, "status": ST_OK})
+        ds.put("issues", {**issue, "returned": 1, "return_ts": op["ts"], "return_condition": "OK|NAPRAWA"})
+        self._log(ds, op, "ZWROT JEDNOSTKI Z NAPRAWY", "JEDNOSTKA", u["id"], ST_ISSUED, ST_OK,
+                  f"Przyjęto zwrot jednostki {u['model']} {u['serial']} od {issue['recipient']}")
+        return {"msg": f"Przyjęto zwrot jednostki {u['serial']}"}
+
+    # ---------- ZAPOTRZEBOWANIA, REZERWACJE, ZAMÓWIENIA, REKLAMACJE, KATALOG ----------
+    def h_REQUEST_ADD(self, ds, op, p):
+        rep = self._req(p.get("rep"), "Numer REP"); requester = self._req(p.get("requester"), "Serwisant")
+        items = p.get("items") or []
+        if not items: raise ValidationError("Dodaj przynajmniej jedną pozycję zapotrzebowania.")
+        rid = f"Q:{op['op_id']}"
+        ds.put("requests", {"id": rid, "created": op["ts"], "requester": requester, "rep": rep,
+                            "items": json.dumps(items, ensure_ascii=False), "status": REQ_NEW, "note": up(p.get("note"))})
+        self._log(ds, op, "ZAPOTRZEBOWANIE", "ZAPOTRZEBOWANIE", rid, "", rep, f"Zapotrzebowanie {requester} do REP {rep} ({len(items)} poz.)")
+        return {"msg": f"Dodano zapotrzebowanie do REP {rep}", "id": rid}
+
+    def h_REQUEST_UPDATE(self, ds, op, p):
+        r = ds.get("requests", p["id"])
+        if not r: raise ConflictError("Zapotrzebowanie nie istnieje.")
+        st = up(p.get("status"))
+        if st not in (REQ_NEW, REQ_PREP, REQ_ISSUED): raise ValidationError("Status: NOWE, PRZYGOTOWANE lub WYDANE.")
+        ds.put("requests", {**r, "status": st})
+        self._log(ds, op, "ZMIANA ZAPOTRZEBOWANIA", "ZAPOTRZEBOWANIE", r["id"], r["status"], st, f"Zapotrzebowanie {r['id']}: {r['status']} → {st}")
+        return {"msg": f"Status zapotrzebowania: {st}"}
+
+    def h_RESERVE_ADD(self, ds, op, p):
+        tb = p.get("table")
+        if tb not in ("parts", "misc"): raise ValidationError("Nieznana tabela (parts lub misc).")
+        r = ds.get(tb, p["id"])
+        if not r: raise ConflictError("Część nie istnieje.")
+        rep = self._req(p.get("rep"), "Numer REP")
+        for rv in ds.t["reservations"].values():
+            if rv["src_table"] == tb and rv["ref_id"] == r["id"]:
+                raise ValidationError(f"Część już zarezerwowana dla naprawy {rv['rep']}.")
+        ds.put("reservations", {"id": f"R:{op['op_id']}", "rep": rep, "src_table": tb, "ref_id": r["id"],
+                                "part_no": r.get("part_no", ""), "reserved_by": op["user"], "created": op["ts"]})
+        self._log(ds, op, "REZERWACJA CZĘŚCI", "CZĘŚĆ", r["id"], "", rep, f"Zarezerwowano {r.get('part_no', '')} dla REP {rep}")
+        return {"msg": f"Zarezerwowano część dla REP {rep}"}
+
+    def h_RESERVE_REMOVE(self, ds, op, p):
+        rv = ds.get("reservations", p["id"])
+        if not rv: raise ConflictError("Rezerwacja nie istnieje.")
+        ds.delete("reservations", rv["id"])
+        self._log(ds, op, "ZDJĘCIE REZERWACJI", "CZĘŚĆ", rv["ref_id"], rv["rep"], "", f"Zdjęto rezerwację {rv['part_no']} z REP {rv['rep']}")
+        return {"msg": "Zdjęto rezerwację"}
+
+    def h_ORDER_ADD(self, ds, op, p):
+        rep = self._req(p.get("rep"), "Numer REP"); part_no = self._req(p.get("part_no"), "Numer części")
+        expected = self._date_param(p, "expected", op, required=True)
+        oid = f"Z:{op['op_id']}"
+        ds.put("orders", {"id": oid, "rep": rep, "part_no": part_no, "qty": max(1, to_int(p.get("qty"))),
+                          "expected": expected, "status": ORD_PENDING, "created": op["ts"][:10], "note": up(p.get("note"))})
+        self._log(ds, op, "ZAMÓWIENIE CZĘŚCI", "ZAMÓWIENIE", oid, "", part_no, f"Zamówiono {part_no} ({p.get('qty', 1)} szt.) do REP {rep}, oczekiwana {expected}")
+        return {"msg": f"Dodano zamówienie: {part_no} do REP {rep}", "id": oid}
+
+    def h_ORDER_RECEIVE(self, ds, op, p):
+        o = ds.get("orders", p["id"])
+        if not o: raise ConflictError("Zamówienie nie istnieje.")
+        if o["status"] == ORD_RECEIVED: raise ValidationError("Zamówienie już przyjęte.")
+        box = self._target_box(ds, p, op["ts"])
+        n = max(1, to_int(o["qty"]))
+        for i in range(n):
+            ds.put("parts", {"id": f"P:{op['op_id']}:{i}", "rep": o["rep"], "part_no": o["part_no"], "box_id": box["id"],
+                             "added": op["ts"][:10], "note": up(p.get("note")) or f"Przyjęcie zamówienia {o['id']}",
+                             "status": ST_OK, "prep_by": ""})
+        ds.put("orders", {**o, "status": ORD_RECEIVED})
+        self._log(ds, op, "PRZYJĘCIE ZAMÓWIENIA", "ZAMÓWIENIE", o["id"], ORD_PENDING, ORD_RECEIVED,
+                  f"Przyjęto {n} szt. {o['part_no']} do REP {o['rep']} do pudła {box['number']}")
+        return {"msg": f"Przyjęto {n} szt. {o['part_no']} dla REP {o['rep']}"}
+
+    def h_CLAIM_ADD(self, ds, op, p):
+        supplier = self._req(p.get("supplier"), "Dostawca"); part_no = self._req(p.get("part_no"), "Numer części")
+        ship = self._date_param(p, "ship_date", op)
+        cid = f"K:{op['op_id']}"
+        ds.put("claims", {"id": cid, "supplier": supplier, "part_no": part_no, "status": CLAIM_NEW,
+                          "ship_date": ship, "tracking_no": up(p.get("tracking_no")), "note": up(p.get("note"))})
+        self._log(ds, op, "REKLAMACJA", "REKLAMACJA", cid, "", part_no, f"Reklamacja {part_no} do dostawcy {supplier}")
+        return {"msg": f"Dodano reklamację: {part_no} ({supplier})", "id": cid}
+
+    def h_CLAIM_UPDATE(self, ds, op, p):
+        c = ds.get("claims", p["id"])
+        if not c: raise ConflictError("Reklamacja nie istnieje.")
+        st = up(p.get("status")) or c["status"]
+        if st not in (CLAIM_NEW, CLAIM_SENT, CLAIM_DONE): raise ValidationError("Status: NOWA, WYSŁANA lub ZAMKNIĘTA.")
+        ship = c["ship_date"]
+        if str(p.get("ship_date") or "").strip():
+            ship = self._date_param(p, "ship_date", op)
+        tracking = up(p.get("tracking_no")) if p.get("tracking_no") is not None else c["tracking_no"]
+        ds.put("claims", {**c, "status": st, "ship_date": ship, "tracking_no": tracking})
+        self._log(ds, op, "AKTUALIZACJA REKLAMACJI", "REKLAMACJA", c["id"], c["status"], st, f"Reklamacja {c['part_no']}: status {st}")
+        return {"msg": f"Zaktualizowano reklamację: {st}"}
+
+    def h_CATALOG_SET(self, ds, op, p):
+        part_no = self._req(p.get("part_no"), "Numer części")
+        ds.put("catalog", {"id": part_no, "name": up(p.get("name")), "substitutes": up(p.get("substitutes")),
+                           "photo": up(p.get("photo")), "note": up(p.get("note"))})
+        self._log(ds, op, "KATALOG CZĘŚCI", "KATALOG", part_no, "", up(p.get("name")), f"Zapisano katalog części {part_no}")
+        return {"msg": f"Zapisano katalog części {part_no}"}
 
     # ---------- administracja ----------
     def h_SET_USER(self, ds, op, p):
@@ -2539,7 +2757,7 @@ def selftest(perf=False) -> int:
     bad = FakeAPI(FakeDrive()); bad.book["JEDNOSTKI NOWE"]["grid"][0] = ["FOO"]
     Remote(bad, "a@x.pl").init_structure()
     T.check("niezgodny nagłówek JEDNOSTKI NOWE jest naprawiany przez init_structure",
-            _sheet(bad, "JEDNOSTKI NOWE", "A1:I1")[0] == [c[0] for c in SCHEMA["new_units"]["cols"]])
+            _sheet(bad, "JEDNOSTKI NOWE", f"A1:{colname(SCHEMA['new_units']['ncols'] - 1)}1")[0] == [c[0] for c in SCHEMA["new_units"]["cols"]])
 
     T.section("23.1 Testy magazynowe")
     p1 = _addp(A, "rep001", "123456", "pudlo01", "pal01")
@@ -2728,6 +2946,47 @@ def selftest(perf=False) -> int:
         if row and row[0] == "INNY": row[3] = 1
     with rl.lock(timeout=2): pass
     T.check("wygasła blokada nie blokuje zapisu", True)
+
+    T.section("23.6 Wydania, zwroty i nowe rejestry")
+    D, dapi = _env(tmp, None, None, "admin@x.pl", tag="demobil")
+    D.init_remote(); D.bootstrap_admin()
+    pid = _addp(D, "REP1", "DEMO-1", "BUDEM", "PALDEM")
+    mid = D.submit("ADD_MISC", {"id": new_id("M"), "rep_serial": "REP1", "part_no": "DEMO-M1", "note": ""})["id"]
+    iss = D.submit("ISSUE_PART", {"table": "parts", "id": pid, "recipient": "Jan Serwisant", "rep": "REP9", "document": "WZ/1/2026", "date": "2026-12-20"})
+    T.check("wydanie części: znika ze stanu i trafia do historii WYDANIA", pid not in D.ds.t["parts"] and D.ds.t["issues"][iss["id"]]["recipient"] == "JAN SERWISANT")
+    T.check("wydanie części: dokument i data zapisane", D.ds.t["issues"][iss["id"]]["document"] == "WZ/1/2026" and D.ds.t["issues"][iss["id"]]["doc_date"] == "2026-12-20")
+    iss2 = D.submit("ISSUE_PART", {"table": "misc", "id": mid, "recipient": "Anna Serwisant", "rep": "REP9"})
+    T.check("wydanie demobilu: znika z CZĘŚCI, rodzaj DEMOBIL", mid not in D.ds.t["misc"] and D.ds.t["issues"][iss2["id"]]["kind"] == "DEMOBIL")
+    D.submit("RETURN_PART", {"issue_id": iss2["id"], "condition": "OK", "to": "DEMOBIL"})
+    T.check("zwrot OK do demobilu: wraca do CZĘŚCI", mid in D.ds.t["misc"] and D.ds.t["issues"][iss2["id"]]["returned"] == 1)
+    T.raises("podwójny zwrot tej samej pozycji", ValidationError, lambda: D.submit("RETURN_PART", {"issue_id": iss2["id"], "condition": "OK"}))
+    D.submit("RETURN_PART", {"issue_id": iss["id"], "condition": "OK", "to": "STOCK", "box_id": D.ds.box_num["BUDEM"]})
+    T.check("zwrot OK do magazynu: wraca do AKTUALNY STAN", pid in D.ds.t["parts"] and D.ds.t["parts"][pid]["box_id"] == D.ds.box_num["BUDEM"])
+    iss3 = D.submit("ISSUE_PART", {"table": "parts", "id": pid, "recipient": "Jan Serwisant", "rep": "REP9"})
+    D.submit("RETURN_PART", {"issue_id": iss3["id"], "condition": "DAMAGED", "box_id": D.ds.box_num["BUDEM"]})
+    T.check("zwrot uszkodzonej: częścią jest DO UTYLIZACJI i czeka w prepared", D.ds.t["parts"][pid]["status"] == ST_PREP and f"PART:{pid}" in D.ds.t["prepared"])
+    D.submit("PREP_REMOVE", {"items": [{"kind": "PART", "id": pid}]})
+    D.submit("RESERVE_ADD", {"table": "parts", "id": pid, "rep": "REP-A"})
+    T.raises("rezerwacja blokuje wydanie dla innej naprawy", ValidationError, lambda: D.submit("ISSUE_PART", {"table": "parts", "id": pid, "recipient": "X", "rep": "REP-B"}))
+    D.submit("ISSUE_PART", {"table": "parts", "id": pid, "recipient": "X", "rep": "REP-A"})
+    T.check("wydanie dla zarezerwowanej naprawy usuwa rezerwację", not D.ds.t["reservations"])
+    T.raises("nieprawidłowa data wydania odrzucana", ValidationError, lambda: D.submit("ISSUE_PART", {"table": "misc", "id": mid, "recipient": "X", "date": "31-02-2026"}))
+    uid = D.submit("ADD_REPAIR_UNIT", {"id": new_id("U"), "model": "mx-9", "serial": "sn-9", "nu": "N"})["id"]
+    ui = D.submit("ISSUE_REPAIR_UNIT", {"id": uid, "recipient": "Serwisant Zewn", "document": "WZ/9/2026", "rep": "REP9"})["id"]
+    T.check("wydanie jednostki z naprawy: status WYDANA + dokument", D.ds.t["repair_units"][uid]["status"] == ST_ISSUED and D.ds.t["issues"][ui]["document"] == "WZ/9/2026")
+    D.submit("RETURN_REPAIR_UNIT", {"issue_id": ui})
+    T.check("zwrot jednostki z naprawy: wraca NA STANIE", D.ds.t["repair_units"][uid]["status"] == ST_OK and D.ds.t["issues"][ui]["returned"] == 1)
+    q = D.submit("REQUEST_ADD", {"rep": "REP9", "requester": "Jan Serwisant", "items": [{"part_no": "DEMO-1"}]})["id"]
+    D.submit("REQUEST_UPDATE", {"id": q, "status": "przygotowane"})
+    T.check("zapotrzebowanie: status PRZYGOTOWANE", D.ds.t["requests"][q]["status"] == REQ_PREP)
+    z = D.submit("ORDER_ADD", {"rep": "REP9", "part_no": "NOWA-1", "qty": 2, "expected": "2026-12-01"})["id"]
+    D.submit("ORDER_RECEIVE", {"id": z, "box_id": D.ds.box_num["BUDEM"]})
+    T.check("przyjęcie zamówienia: 2 części z REP trafiają do magazynu", D.ds.t["orders"][z]["status"] == ORD_RECEIVED and sum(1 for r in D.ds.t["parts"].values() if r["part_no"] == "NOWA-1" and r["rep"] == "REP9") == 2)
+    k = D.submit("CLAIM_ADD", {"supplier": "Dostawca X", "part_no": "DEMO-1", "ship_date": "2026-12-15", "tracking_no": "PRZ-1"})["id"]
+    D.submit("CLAIM_UPDATE", {"id": k, "status": "wysłana"})
+    T.check("reklamacja: status WYSŁANA", D.ds.t["claims"][k]["status"] == CLAIM_SENT)
+    D.submit("CATALOG_SET", {"part_no": "DEMO-1", "name": "Czujnik temperatury", "substitutes": "DEMO-1B"})
+    T.check("katalog: nazwa i zamiennik zapisane", D.ds.t["catalog"]["DEMO-1"]["name"] == "CZUJNIK TEMPERATURY")
 
     T.section("Kopie zapasowe, migracja, wyszukiwanie")
     A.refresh(); nb1 = A.backup_now("TEST")

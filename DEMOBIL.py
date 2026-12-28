@@ -3399,6 +3399,33 @@ QLabel#cardtxt {
     color: #475569; 
     font-size: 11px; 
 }
+
+/* Przewijany sidebar: zawartość musi mieć ciemne tło (inaczej biały viewport przykrywa sidebar i psuje kontrast) */
+QScrollArea { 
+    border: none; 
+}
+QWidget#sidebar_content { 
+    background-color: #1e293b; 
+}
+QScrollBar:vertical { 
+    background: #1e293b; 
+    width: 10px; 
+    margin: 0; 
+}
+QScrollBar::handle:vertical { 
+    background: #475569; 
+    border-radius: 4px; 
+    min-height: 24px; 
+}
+QScrollBar::handle:vertical:hover { 
+    background: #64748b; 
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { 
+    height: 0px; 
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { 
+    background: none; 
+}
 """
 STATUS_COLORS = {ST_OK: "#dcfce7", ST_PREP: "#fee2e2", ST_ARCH: "#e5e7eb", ST_ISSUED: "#dbeafe"}
 
@@ -4290,7 +4317,7 @@ class MainWindow(W.QMainWindow):
         side_lay = W.QVBoxLayout(self.side); side_lay.setContentsMargins(0, 0, 0, 0); side_lay.setSpacing(0)
         scroll = W.QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(W.QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        side_content = W.QWidget(); sl = W.QVBoxLayout(side_content); sl.setContentsMargins(0, 8, 0, 8); sl.setSpacing(0)
+        side_content = W.QWidget(); side_content.setObjectName("sidebar_content"); sl = W.QVBoxLayout(side_content); sl.setContentsMargins(0, 8, 0, 8); sl.setSpacing(0)
         scroll.setWidget(side_content); side_lay.addWidget(scroll)
         self.stack = W.QStackedWidget(); root.addWidget(self.side); root.addWidget(self.stack, 1)
         self.pages = {}; self.navs = {}; self.group = W.QButtonGroup(self); self.group.setExclusive(True)
@@ -4330,6 +4357,7 @@ class MainWindow(W.QMainWindow):
             col("NOTATKA", lambda r: r["note"])], lambda: ds().t["misc"].values(), on_open=lambda r: self.edit("misc", r))
         ms.add_button("DODAJ CZĘŚĆ", lambda _: self.add_misc(), primary=True, sel=False); ms.add_button("EDYTUJ", lambda rows: rows and self.edit("misc", rows[0]))
         ms.add_button("USUŃ ZAZNACZONĄ", lambda rows: rows and self.delete_part("misc", rows[0]), danger=True)
+        ms.add_button("DRUKUJ ETYKIETĘ", lambda rows: rows and self._print_misc_label(rows[0]))
         self.add_page("czesci", ms)
         self.add_page("historia", self._history_page()); self.add_page("utylizacja", self._prepared_page())
         self.add_page("szukaj", self._search_page()); self.add_page("konflikty", self._conflicts_page()); self.add_page("admin", self._admin_page())
@@ -4667,6 +4695,10 @@ class MainWindow(W.QMainWindow):
     # ---------- strony: wydania, serwis, demobil ----------
     def issue_part(self): IssuePartDialog(self, self.wh, self.refresh_all).exec()
     def reserve_part(self): ReserveDialog(self, self.wh, self.refresh_all).exec()
+
+    def _print_misc_label(self, row):
+        try: guarded(self, lambda: print_label_images([render_misc_label(self.wh.ds, row["id"])], parent=self))
+        except ValidationError as e: warn(self, str(e))
 
     def delete_part(self, table, row):
         reason, ok = W.QInputDialog.getText(self, "Usuń część", f"Powód usunięcia {row['part_no']} (trafi do LOG):")

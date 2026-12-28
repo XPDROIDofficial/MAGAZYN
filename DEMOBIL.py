@@ -216,7 +216,7 @@ SCHEMA = {
     "orders": dict(sheet="ZAMOWIENIA", c0=0, idcol=0, cols=[
         C("ID", "id"), C("REP", "rep"), C("CZĘŚĆ", "part_no"), C("ILOŚĆ", "qty", "i"),
         C("OCZEKIWANA DATA", "expected", "date"), C("STATUS", "status"), C("UTWORZONO", "created"),
-        C("NOTATKA", "note"), C("WER", "ver", "i", True)]),
+        C("NOTATKA", "note"), C("PRZYJĘTO", "received", "date", True), C("WER", "ver", "i", True)]),
     "claims": dict(sheet="REKLAMACJE", c0=0, idcol=0, cols=[
         C("ID", "id"), C("DOSTAWCA", "supplier"), C("CZĘŚĆ", "part_no"), C("STATUS", "status"),
         C("DATA WYSYŁKI", "ship_date", "date"), C("NR PRZESYŁKI", "tracking_no"), C("NOTATKA", "note"),
@@ -1088,7 +1088,7 @@ class Engine:
             ds.put("parts", {"id": f"P:{op['op_id']}:{i}", "rep": o["rep"], "part_no": o["part_no"], "box_id": box["id"],
                              "added": op["ts"][:10], "note": up(p.get("note")) or f"Przyjęcie zamówienia {o['id']}",
                              "status": ST_OK, "prep_by": ""})
-        ds.put("orders", {**o, "status": ORD_RECEIVED})
+        ds.put("orders", {**o, "status": ORD_RECEIVED, "received": op["ts"][:10]})
         self._log(ds, op, "PRZYJĘCIE ZAMÓWIENIA", "ZAMÓWIENIE", o["id"], ORD_PENDING, ORD_RECEIVED,
                   f"Przyjęto {n} szt. {o['part_no']} do REP {o['rep']} do pudła {box['number']}")
         return {"msg": f"Przyjęto {n} szt. {o['part_no']} dla REP {o['rep']}"}
@@ -2104,6 +2104,15 @@ def search(ds: Dataset, text: str, limit: int = 2000) -> list:
             f"{u['model']} {u['serial']} {u.get('company', '')} {u['approval']}")
     for m in ds.t["misc"].values():
         add("CZĘŚĆ (DEMOBIL/INNE)", m["part_no"], "NA STANIE", m["rep_serial"], "misc", m["id"], f"{m['rep_serial']} {m['part_no']} {m['note']}")
+    for i in ds.t["issues"].values():
+        add(i["kind"], i["part_no"], "ZWRÓCONA" if i["returned"] else "WYDANA", f"{i['recipient']} / {i['rep']}", "issues", i["id"],
+            f"{i['part_no']} {i['rep']} {i['recipient']} {i['document']} {i['note']}")
+    for c in ds.t["catalog"].values():
+        add("KATALOG", c["id"], c["name"] or "(bez nazwy)", c["substitutes"], "catalog", c["id"], f"{c['id']} {c['name']} {c['substitutes']} {c['note']}")
+    for r in ds.t["reservations"].values():
+        add("REZERWACJA", r["part_no"], f"DLA REP {r['rep']}", r["reserved_by"], "reservations", r["id"], f"{r['part_no']} {r['rep']}")
+    for o in ds.t["orders"].values():
+        add("ZAMÓWIENIE", o["part_no"], o["status"], f"REP {o['rep']} / oczekiwana {o['expected']}", "orders", o["id"], f"{o['part_no']} {o['rep']} {o['note']}")
     for h in ds.t["disp_headers"].values():
         add("UTYLIZACJA", h["number"], h["status"], fmt_date(h["date"]), "disp_headers", h["id"], f"{h['number']} {h['user']}")
     for d in ds.t["disp_details"].values():
@@ -2257,6 +2266,118 @@ def write_report(ds: Dataset, no: str, fmt: str, path: str):
     elif fmt == "xlsx": report_xlsx(data, path)
     elif fmt == "pdf": report_pdf(data, path)
     else: raise ValidationError("Nieznany format raportu.")
+
+
+# =============================================================================
+# KONTROLA I ZESTAWIENIA – alerty, ekran „Na dziś”, widok REP, eksport, protokół
+# =============================================================================
+def stale_items(ds: Dataset, days: int = 90) -> list:
+    """Części i jednostki leżące na stanie dłużej niż days dni (alerty zalegających pozycji)."""
+    limit = now_dt().date() - dt.timedelta(days=days); out = []
+    def age(d0):
+        d0 = parse_date_any(d0)
+        return (limit - dt.date.fromisoformat(d0)).days if d0 else 0
+    for p in ds.t["parts"].values():
+        if age(p.get("added")) > days:
+            out.append({"table": "parts", "id": p["id"], "label": f"{p['part_no']} (REP {p['rep']})",
+                        "since": p["added"], "days": age(p["added"])})
+    for tb in ("repair_units", "new_units"):
+        for u in ds.t[tb].values():
+            if u["status"] == ST_ARCH: continue
+            d0 = u.get("received") or u.get("added") or u.get("issue_date")
+            if age(d0) > days:
+                out.append({"table": tb, "id": u["id"], "label": f"{u['model']} / {u['serial']}", "since": d0, "days": age(d0)})
+    return sorted(out, key=lambda x: -x["days"])
+
+
+def overdue_orders(ds: Dataset) -> list:
+    """Zamówienia oczekiwane, których termin minął."""
+    today = now_dt().date(); out = []
+    for o in ds.t["orders"].values():
+        exp = parse_date_any(o.get("expected"))
+        if o["status"] == ORD_PENDING and exp and dt.date.fromisoformat(exp) < today: out.append(o)
+    return sorted(out, key=lambda o: o["expected"])
+
+
+def unreturned_issues(ds: Dataset) -> list:
+    """Wydane pozycje, które nie zostały jeszcze zwrócone."""
+    return sorted((i for i in ds.t["issues"].values() if not i["returned"]), key=lambda i: i["ts"])
+
+
+def today_screen(ds: Dataset) -> dict:
+    """Dane dla ekranu „Na dziś”."""
+    return {"to_prepare": sorted(ds.t["prepared"].values(), key=lambda r: r["added_ts"]),
+            "expected": sorted((o for o in ds.t["orders"].values() if o["status"] == ORD_PENDING), key=lambda o: o["expected"]),
+            "overdue": overdue_orders(ds), "unreturned": unreturned_issues(ds), "stale": stale_items(ds)}
+
+
+def rep_view(ds: Dataset, rep: str) -> dict:
+    """Widok jednej naprawy REP: przyjęte, wydane i zwrócone części oraz powiązane jednostki."""
+    rep = up(rep)
+    parts = [p for p in ds.t["parts"].values() if up(p.get("rep")) == rep]
+    misc = [m for m in ds.t["misc"].values() if up(m.get("rep_serial")) == rep]
+    units = [u for tb in ("repair_units", "new_units") for u in ds.t[tb].values() if up(u.get("rep")) == rep]
+    issues = [i for i in ds.t["issues"].values() if up(i.get("rep")) == rep]
+    archive = [a for a in ds.t["archive"].values() if up(a.get("rep")) == rep]
+    return {"rep": rep, "parts": parts, "misc": misc, "units": units, "issues": issues, "archive": archive}
+
+
+def export_period_xlsx(ds: Dataset, date_from: str, date_to: str, path: str):
+    """Zestawienie do Excela: obecny stan, wydania i przyjęcia (w tym zwroty) z wybranego okresu."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    d0, d1 = parse_date_any(date_from), parse_date_any(date_to)
+    if not d0 or not d1: raise ValidationError("Podaj poprawny zakres dat.")
+    if d0 > d1: raise ValidationError("Data początkowa jest późniejsza niż końcowa.")
+    def in_period(ts): return d0 <= (parse_date_any(ts) or "") <= d1
+    wb = Workbook(); bold = Font(bold=True)
+    def sheet(title, headers, rows):
+        ws = wb.create_sheet(title); ws.append(headers)
+        for c in ws[1]: c.font = bold
+        for r in rows: ws.append(r)
+        for col in ws.columns:
+            ws.column_dimensions[col[0].column_letter].width = max(12, min(40, max(len(str(c.value or "")) for c in col) + 2))
+    sheet("STAN", ["NAPRAWA", "NUMER CZĘŚCI", "PUDŁO", "DATA DODANIA", "STATUS"],
+          [[p["rep"], p["part_no"], (ds.t["boxes"].get(p["box_id"]) or {}).get("number", ""), p["added"], p["status"]]
+           for p in sorted(ds.t["parts"].values(), key=lambda p: (p["rep"], p["part_no"]))])
+    sheet("WYDANIA", ["DATA", "RODZAJ", "CZĘŚĆ / S/N", "REP", "ODBIORCA", "DOKUMENT", "ZWRÓCONA"],
+          [[i["ts"], i["kind"], i["part_no"], i["rep"], i["recipient"], i["document"], "TAK" if i["returned"] else ""]
+           for i in sorted(ds.t["issues"].values(), key=lambda i: i["ts"]) if in_period(i["ts"])])
+    sheet("PRZYJĘCIA", ["DATA", "RODZAJ", "CZĘŚĆ / S/N", "REP", "OD / ŹRÓDŁO", "DOKUMENT"],
+          [[i["return_ts"], "ZWROT", i["part_no"], i["rep"], i["recipient"], i["document"]]
+           for i in sorted(ds.t["issues"].values(), key=lambda i: i["return_ts"]) if i["returned"] and in_period(i["return_ts"])]
+          + [[o["received"], "ZAMÓWIENIE", o["part_no"], o["rep"], f"zamówienie {o['id']}", ""] for o in ds.t["orders"].values()
+             if o["status"] == ORD_RECEIVED and in_period(o.get("received"))])
+    del wb["Sheet"]; wb.save(path)
+
+
+def issue_protocol_pdf(ds: Dataset, issue_ids: list, path: str):
+    """Protokół wydania PDF: lista wydanych pozycji, data i miejsca na podpisy."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    f = _pdf_fonts()
+    items = [ds.t["issues"][i] for i in issue_ids if i in ds.t["issues"]]
+    if not items: raise ValidationError("Brak pozycji do protokołu.")
+    def T(s): return "" if s is None else str(s).replace("&", "&amp;").replace("<", "&lt;")
+    st = lambda n, **k: ParagraphStyle(n, fontName=k.pop("fn", f["reg"]), **k)
+    P, PB = st("p", fontSize=9, leading=11), st("pb", fn=f["bold"], fontSize=9, leading=11)
+    H1 = st("h1", fn=f["bold"], fontSize=15, leading=19)
+    rows = [["LP", "CZĘŚĆ / S/N", "REP", "ODBIORCA", "DOKUMENT", "DATA"]]
+    for n, i in enumerate(items, 1):
+        rows.append([n, i["part_no"], i["rep"], i["recipient"], i["document"], (i["doc_date"] or i["ts"][:10])])
+    W = A4[0] - 30 * mm
+    tbl = Table([[Paragraph(T(c), PB if r == 0 else P) for c in row] for r, row in enumerate(rows)],
+                colWidths=[10 * mm, 52 * mm, 22 * mm, 42 * mm, 30 * mm, W - 156 * mm], repeatRows=1)
+    tbl.setStyle(TableStyle([("GRID", (0, 0), (-1, -1), 0.4, colors.grey), ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#DDDDE8"))]))
+    doc = SimpleDocTemplate(path, pagesize=A4, leftMargin=15 * mm, rightMargin=15 * mm, topMargin=15 * mm, bottomMargin=15 * mm,
+                            title="Protokół wydania")
+    doc.build([Paragraph("PROTOKÓŁ WYDANIA", H1), Spacer(1, 6 * mm), tbl, Spacer(1, 10 * mm),
+               Paragraph(T(f"Data: {now_ts()[:10]}    Liczba pozycji: {len(items)}"), P), Spacer(1, 14 * mm),
+               Paragraph("Wydał (magazyn): ______________________    Podpis: ______________________", P), Spacer(1, 10 * mm),
+               Paragraph("Odebrał (serwisant): ______________________    Podpis: ______________________", P)])
 
 
 # =============================================================================
@@ -2987,6 +3108,28 @@ def selftest(perf=False) -> int:
     T.check("reklamacja: status WYSŁANA", D.ds.t["claims"][k]["status"] == CLAIM_SENT)
     D.submit("CATALOG_SET", {"part_no": "DEMO-1", "name": "Czujnik temperatury", "substitutes": "DEMO-1B"})
     T.check("katalog: nazwa i zamiennik zapisane", D.ds.t["catalog"]["DEMO-1"]["name"] == "CZUJNIK TEMPERATURY")
+
+    T.section("23.7 Alerty, ekran Na dziś, widok REP i raporty")
+    _TIME_OFFSET[0] = 200 * 86400
+    T.check("alerty 90 dni: stare pozycje wykryte", len(stale_items(D.ds)) > 0)
+    _TIME_OFFSET[0] = 0
+    T.check("alerty 90 dni: świeże pozycje pomijane", len(stale_items(D.ds)) == 0)
+    zo = D.submit("ORDER_ADD", {"rep": "REP9", "part_no": "SPÓŹNIONA", "expected": "2020-01-01"})["id"]
+    T.check("oczekiwane: spóźnione zamówienie wykryte", any(o["id"] == zo for o in overdue_orders(D.ds)))
+    T.check("niezwrócone: lista wydanych bez zwrotu", len(unreturned_issues(D.ds)) > 0)
+    scr = today_screen(D.ds)
+    T.check("ekran Na dziś: oczekiwane, spóźnione i niezwrócone", any(o["id"] == zo for o in scr["overdue"]) and len(scr["unreturned"]) > 0)
+    T.check("widok REP: zawiera powiązane wydania", len(rep_view(D.ds, "REP9")["issues"]) > 0)
+    pth = str(Path(tmp) / "zestawienie.xlsx")
+    export_period_xlsx(D.ds, "2020-01-01", "2099-01-01", pth)
+    from openpyxl import load_workbook
+    T.check("eksport Excela: arkusze STAN/WYDANIA/PRZYJĘCIA", set(load_workbook(pth).sheetnames) == {"STAN", "WYDANIA", "PRZYJĘCIA"})
+    T.raises("eksport: zły zakres dat odrzucany", ValidationError, lambda: export_period_xlsx(D.ds, "2026-12-31", "2026-01-01", pth))
+    iids = [i["id"] for i in D.ds.t["issues"].values()][:3]
+    ppdf = str(Path(tmp) / "protokol.pdf")
+    issue_protocol_pdf(D.ds, iids, ppdf)
+    T.check("protokół wydania PDF wygenerowany", Path(ppdf).exists() and open(ppdf, "rb").read(4) == b"%PDF")
+    T.raises("protokół: puste pozycje odrzucane", ValidationError, lambda: issue_protocol_pdf(D.ds, [], ppdf))
 
     T.section("Kopie zapasowe, migracja, wyszukiwanie")
     A.refresh(); nb1 = A.backup_now("TEST")

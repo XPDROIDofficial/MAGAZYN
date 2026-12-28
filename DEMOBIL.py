@@ -1742,20 +1742,22 @@ def migrate_orphans(snap, user, ts):
         r = ds.put("parts", {"id": new_id("P"), "rep": up(v[0]), "part_no": pn, "box_id": bid, "added": parse_date_any(v[4]) or ts[:10],
                              "note": "", "status": ST_OK, "prep_by": ""}); reg("parts", r, rn)
     for rn, v in snap.orphans.get("repair_units", []):
-        model, serial = up(v[0]), up(v[1]); e = up(v[4])
+        model, serial = up(v[0]), up(v[1]); e = up(v[7])
         if not serial or serial in ds.serials:
             rep.append(f"JEDNOSTKI Z NAPRAW, wiersz {rn}: pusty lub zdublowany numer seryjny „{serial}” – pominięto"); continue
         arch = e not in ("", ST_OK)
-        r = ds.put("repair_units", {"id": new_id("U"), "model": model, "serial": serial, "received": parse_date_any(v[2]) or ts[:10],
-                                    "nu": "U" if up(v[3]) in ("U", "UTYLIZACJA") else "N", "status": ST_ARCH if arch else ST_OK,
-                                    "disposal_no": e if arch else "", "prep_by": ""}); reg("repair_units", r, rn)
+        r = ds.put("repair_units", {"id": new_id("U"), "model": model, "serial": serial, "company": up(v[2]), "fault": up(v[3]),
+                                    "location": up(v[4]), "received": parse_date_any(v[5]) or ts[:10],
+                                    "nu": "U" if up(v[6]) in ("U", "UTYLIZACJA") else "N", "status": ST_ARCH if arch else ST_OK,
+                                    "disposal_no": e if arch else "", "prep_by": "", "rep": ""}); reg("repair_units", r, rn)
     for rn, v in snap.orphans.get("new_units", []):
         serial = up(v[1])
         if not serial or serial in ds.serials:
             rep.append(f"JEDNOSTKI NOWE, wiersz {rn}: pusty lub zdublowany numer seryjny „{serial}” – pominięto"); continue
-        issued = bool(v[2] or v[3])
-        r = ds.put("new_units", {"id": new_id("N"), "model": up(v[0]), "serial": serial, "issue_date": parse_date_any(v[2]),
-                                 "approval": up(v[3]), "status": ST_ISSUED if issued else ST_OK, "added": ts[:10]}); reg("new_units", r, rn)
+        issued = bool(parse_date_any(v[3]) or up(v[4]))
+        r = ds.put("new_units", {"id": new_id("N"), "model": up(v[0]), "serial": serial, "company": up(v[2]),
+                                 "issue_date": parse_date_any(v[3]), "approval": up(v[4]),
+                                 "status": ST_ISSUED if issued else ST_OK, "added": ts[:10], "rep": ""}); reg("new_units", r, rn)
     for rn, v in snap.orphans.get("misc", []):
         r = ds.put("misc", {"id": new_id("M"), "rep_serial": up(v[0]), "added": parse_date_any(v[1]) or ts[:10], "part_no": up(v[2]),
                             "note": up(v[3])}); reg("misc", r, rn)
@@ -3223,9 +3225,17 @@ def selftest(perf=False) -> int:
     mapi = FakeAPI(FakeDrive()); MW = Warehouse(Store(Path(tmp) / "mig.db", durable=False), Remote(mapi, "admin@x.pl"), "admin@x.pl"); MW.init_remote(); MW.bootstrap_admin()
     mapi.book["AKTUALNY STAN"]["grid"][1] = ["rep9", "999", "pudx", "paly", 46000]; mapi.book["AKTUALNY STAN"]["grid"][2] = ["rep8", "888", "pudx", "paly", 46001]
     mapi.book["JEDNOSTKI NOWE"]["grid"][1] = ["mod", "snm1", "", ""]
+    mapi.book["JEDNOSTKI NOWE"]["grid"][2] = ["mod2", "snm2", "NASZE", "2026-03-15", "AP-9"]
+    mapi.book["JEDNOSTKI Z NAPRAW"]["grid"][1] = ["mx", "snr9", "FIRMA X", "usterka", "MAG", "2026-02-01", "U", "NA STANIE"]
     rep = MW.migrate()
     r = _sheet(mapi, "AKTUALNY STAN")
     T.check("migracja: ID nadane w istniejących wierszach, bez przenoszenia i utraty danych", len(r) == 3 and r[1][5].startswith("P-") and r[1][:2] == ["REP9", "999"] and len(MW.ds.t["parts"]) == 2 and len(MW.ds.t["boxes"]) == 1)
+    nu2 = next((u for u in MW.ds.t["new_units"].values() if u["serial"] == "SNM2"), None)
+    T.check("migracja jednostek nowych: FIRMA/DATA/APPROVAL/status zachowane", nu2 and nu2["company"] == "NASZE" and nu2["issue_date"] == "2026-03-15" and nu2["approval"] == "AP-9" and nu2["status"] == ST_ISSUED)
+    nu1 = next((u for u in MW.ds.t["new_units"].values() if u["serial"] == "SNM1"), None)
+    T.check("migracja jednostki bez wydania: NA STANIE, puste data/approval", nu1 and nu1["status"] == ST_OK and nu1["issue_date"] == "" and nu1["approval"] == "")
+    ru9 = next((u for u in MW.ds.t["repair_units"].values() if u["serial"] == "SNR9"), None)
+    T.check("migracja jednostki z naprawy: FIRMA/USTERKA/LOKALIZACJA/data/N-U zachowane", ru9 and ru9["company"] == "FIRMA X" and ru9["fault"] == "USTERKA" and ru9["location"] == "MAG" and ru9["received"] == "2026-02-01" and ru9["nu"] == "U" and ru9["status"] == ST_OK)
     T.check("migracja: ponowne uruchomienie nic nie zmienia", "niepotrzebna" in MW.migrate()[0])
 
     T.section("Wydajność" + (" (100/1000/5000/10000)" if perf else " (100/1000; --perf dodaje 5000/10000)"))

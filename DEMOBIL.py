@@ -2546,33 +2546,33 @@ def render_part_label(ds: Dataset, part_id: str):
 
     W = LABEL_WIDTH_PX
     pad = 24
-    bc_w = 270
-    bc_h = 150
-    img = Image.new("RGB", (W, 380), "white")
+    bc_w = 250
+    bc_h = 170
+    img = Image.new("RGB", (W, 440), "white")
     draw = ImageDraw.Draw(img)
 
-    _paste_code128(img, pt["id"], (pad, pad, pad + bc_w, pad + bc_h + 24), show_caption=True, caption_size=16)
+    _paste_code128(img, pt["id"], (pad, pad, pad + bc_w, pad + bc_h + 24), show_caption=True, caption_size=18)
 
     tx0 = pad + bc_w + 18
     max_tw = W - tx0 - pad
-    f_tag = _load_label_font(19, bold=True)
+    f_tag = _load_label_font(22, bold=True)
     draw.text((tx0, pad), "CZĘŚĆ", fill="black", font=f_tag)
 
-    pn_txt, f_pn, pn_h = _fit_text(draw, pt["part_no"], max_tw, 52, bold=True)
-    draw.text((tx0, pad + 30), pn_txt, fill="black", font=f_pn)
+    pn_txt, f_pn, pn_h = _fit_text(draw, pt["part_no"], max_tw, 64, bold=True)
+    draw.text((tx0, pad + 32), pn_txt, fill="black", font=f_pn)
 
-    rep_txt, f_rep, _ = _fit_text(draw, f"REP: {pt['rep']}", max_tw, 32, bold=True)
-    draw.text((tx0, pad + 40 + pn_h), rep_txt, fill="black", font=f_rep)
+    rep_txt, f_rep, _ = _fit_text(draw, f"REP: {pt['rep']}", max_tw, 38, bold=True)
+    draw.text((tx0, pad + 44 + pn_h), rep_txt, fill="black", font=f_rep)
 
     y_bot = pad + bc_h + 40
     draw.line([(pad, y_bot - 8), (W - pad, y_bot - 8)], fill="black", width=2)
-    loc_fit, f_loc, loc_h = _fit_text(draw, loc_str, W - 2 * pad, 28, bold=True)
+    loc_fit, f_loc, loc_h = _fit_text(draw, loc_str, W - 2 * pad, 34, bold=True)
     draw.text((pad, y_bot), loc_fit, fill="black", font=f_loc)
 
-    f_dt = _load_label_font(22, bold=False)
-    draw.text((pad, y_bot + loc_h + 10), added_str, fill="black", font=f_dt)
+    f_dt = _load_label_font(28, bold=False)
+    draw.text((pad, y_bot + loc_h + 14), added_str, fill="black", font=f_dt)
 
-    return _smart_crop_label(img, pad=pad, min_height_px=210, max_height_px=380, bottom_margin=22)
+    return _smart_crop_label(img, pad=pad, min_height_px=240, max_height_px=440, bottom_margin=18)
 
 
 def render_misc_label(ds: Dataset, misc_id: str):
@@ -2581,34 +2581,34 @@ def render_misc_label(ds: Dataset, misc_id: str):
     m = ds.t["misc"].get(misc_id)
     if not m: raise ValidationError(f"Nie znaleziono części demobilu {misc_id}.")
     cat = ds.t["catalog"].get(m["part_no"])
-    W = LABEL_WIDTH_PX; pad = 24; bc_w = 270; bc_h = 150
-    img = Image.new("RGB", (W, 420), "white"); draw = ImageDraw.Draw(img)
-    _paste_code128(img, m["id"], (pad, pad, pad + bc_w, pad + bc_h + 24), show_caption=True, caption_size=16)
+    W = LABEL_WIDTH_PX; pad = 24; bc_w = 250; bc_h = 170
+    img = Image.new("RGB", (W, 480), "white"); draw = ImageDraw.Draw(img)
+    _paste_code128(img, m["id"], (pad, pad, pad + bc_w, pad + bc_h + 24), show_caption=True, caption_size=18)
     tx0 = pad + bc_w + 18; max_tw = W - tx0 - pad
-    f_tag = _load_label_font(19, bold=True); draw.text((tx0, pad), "DEMOBIL", fill="black", font=f_tag)
-    pn_txt, f_pn, pn_h = _fit_text(draw, m["part_no"], max_tw, 52, bold=True)
-    draw.text((tx0, pad + 28), pn_txt, fill="black", font=f_pn)
-    y = pad + 34 + pn_h
-    f_st = _load_label_font(30, bold=True); st_txt = "NIEUŻYTA"
+    f_tag = _load_label_font(22, bold=True); draw.text((tx0, pad), "DEMOBIL", fill="black", font=f_tag)
+    pn_txt, f_pn, pn_h = _fit_text(draw, m["part_no"], max_tw, 64, bold=True)
+    draw.text((tx0, pad + 32), pn_txt, fill="black", font=f_pn)
+    y = pad + 40 + pn_h
+    f_st = _load_label_font(40, bold=True); st_txt = "NIEUŻYTA"
     sb = draw.textbbox((0, 0), st_txt, font=f_st); stw = sb[2] - sb[0]; sth = sb[3] - sb[1]
-    draw.rectangle([tx0, y, tx0 + stw + 16, y + sth + 10], outline="black", width=2)
-    draw.text((tx0 + 8, y + 4), st_txt, fill="black", font=f_st)
-    y += sth + 22
+    draw.rectangle([tx0, y, tx0 + stw + 18, y + sth + 12], outline="black", width=3)
+    draw.text((tx0 + 9, y + 5), st_txt, fill="black", font=f_st)
+    y += sth + 26
     if cat and cat["name"]:
-        nm_txt, f_nm, nm_h = _fit_text(draw, cat["name"], max_tw, 26, bold=False)
-        draw.text((tx0, y), nm_txt, fill="black", font=f_nm); y += nm_h + 6
-    rs_txt, f_rs, rs_h = _fit_text(draw, f"REP: {m['rep_serial'] or '-'}", max_tw, 30, bold=True)
+        nm_txt, f_nm, nm_h = _fit_text(draw, cat["name"], max_tw, 30, bold=False)
+        draw.text((tx0, y), nm_txt, fill="black", font=f_nm); y += nm_h + 8
+    rs_txt, f_rs, rs_h = _fit_text(draw, f"REP: {m['rep_serial'] or '-'}", max_tw, 38, bold=True)
     draw.text((tx0, y), rs_txt, fill="black", font=f_rs)
-    y_bot = max(pad + bc_h + 40, y + rs_h + 16)
+    y_bot = max(pad + bc_h + 40, y + rs_h + 20)
     draw.line([(pad, y_bot - 8), (W - pad, y_bot - 8)], fill="black", width=2)
     note = m.get("note") or ""
-    nt_txt, f_nt, nt_h = _fit_text(draw, note, W - 2 * pad, 26, bold=False)
+    nt_txt, f_nt, nt_h = _fit_text(draw, note, W - 2 * pad, 32, bold=False)
     draw.text((pad, y_bot), nt_txt, fill="black", font=f_nt)
-    f_dt = _load_label_font(26, bold=True)
-    draw.text((pad, y_bot + nt_h + 12), f"DATA: {fmt_date(m.get('added', '')) or '-'}", fill="black", font=f_dt)
-    f_pr = _load_label_font(18, bold=False)
-    draw.text((W - pad - 190, y_bot + nt_h + 18), f"DRUK: {now_ts()[:10]}", fill="black", font=f_pr)
-    return _smart_crop_label(img, pad=pad, min_height_px=240, max_height_px=420, bottom_margin=22)
+    f_dt = _load_label_font(32, bold=True)
+    draw.text((pad, y_bot + nt_h + 14), f"DATA: {fmt_date(m.get('added', '')) or '-'}", fill="black", font=f_dt)
+    f_pr = _load_label_font(20, bold=False)
+    draw.text((W - pad - 210, y_bot + nt_h + 22), f"DRUK: {now_ts()[:10]}", fill="black", font=f_pr)
+    return _smart_crop_label(img, pad=pad, min_height_px=260, max_height_px=480, bottom_margin=18)
 
 
 def render_unit_label(ds: Dataset, unit_id: str, table: str = "repair_units"):
@@ -2630,34 +2630,34 @@ def render_unit_label(ds: Dataset, unit_id: str, table: str = "repair_units"):
 
     W = LABEL_WIDTH_PX
     pad = 24
-    bc_w = 270
-    bc_h = 150
-    img = Image.new("RGB", (W, 390), "white")
+    bc_w = 250
+    bc_h = 170
+    img = Image.new("RGB", (W, 450), "white")
     draw = ImageDraw.Draw(img)
 
     code_val = u.get("serial") or u["id"]
-    _paste_code128(img, code_val, (pad, pad, pad + bc_w, pad + bc_h + 24), show_caption=True, caption_size=16)
+    _paste_code128(img, code_val, (pad, pad, pad + bc_w, pad + bc_h + 24), show_caption=True, caption_size=18)
 
     tx0 = pad + bc_w + 18
     max_tw = W - tx0 - pad
-    f_id = _load_label_font(18, bold=True)
+    f_id = _load_label_font(22, bold=True)
     draw.text((tx0, pad), f"JEDNOSTKA  •  {u['id']}", fill="black", font=f_id)
 
-    md_txt, f_md, md_h = _fit_text(draw, u.get("model", ""), max_tw, 40, bold=True)
-    draw.text((tx0, pad + 28), md_txt, fill="black", font=f_md)
+    md_txt, f_md, md_h = _fit_text(draw, u.get("model", ""), max_tw, 52, bold=True)
+    draw.text((tx0, pad + 32), md_txt, fill="black", font=f_md)
 
-    sn_txt, f_sn, _ = _fit_text(draw, f"S/N: {u.get('serial', '')}", max_tw, 32, bold=True)
-    draw.text((tx0, pad + 36 + md_h), sn_txt, fill="black", font=f_sn)
+    sn_txt, f_sn, _ = _fit_text(draw, f"S/N: {u.get('serial', '')}", max_tw, 38, bold=True)
+    draw.text((tx0, pad + 44 + md_h), sn_txt, fill="black", font=f_sn)
 
     y_bot = pad + bc_h + 40
     draw.line([(pad, y_bot - 8), (W - pad, y_bot - 8)], fill="black", width=2)
-    st_txt, f_st, st_h = _fit_text(draw, f"STATUS: {mode_lbl}", W - 2 * pad, 28, bold=True)
+    st_txt, f_st, st_h = _fit_text(draw, f"STATUS: {mode_lbl}", W - 2 * pad, 34, bold=True)
     draw.text((pad, y_bot), st_txt, fill="black", font=f_st)
 
-    f_dt = _load_label_font(22, bold=False)
-    draw.text((pad, y_bot + st_h + 10), dt_lbl, fill="black", font=f_dt)
+    f_dt = _load_label_font(28, bold=False)
+    draw.text((pad, y_bot + st_h + 14), dt_lbl, fill="black", font=f_dt)
 
-    return _smart_crop_label(img, pad=pad, min_height_px=210, max_height_px=390, bottom_margin=22)
+    return _smart_crop_label(img, pad=pad, min_height_px=240, max_height_px=450, bottom_margin=18)
 
 
 def render_box_or_pallet_label(ds: Dataset, kind: str, obj_id: str, include_parts: bool = True):
@@ -2692,21 +2692,21 @@ def render_box_or_pallet_label(ds: Dataset, kind: str, obj_id: str, include_part
         counts[p["part_no"]] = counts.get(p["part_no"], 0) + 1
 
     n_items = len(counts) if (include_parts and counts) else 0
-    # Szacowana wysokość: nagłówek + kod kreskowy + podsumowanie + po ~30 px na każdy numer części
-    max_allowed_h = max(LABEL_100MM_PX, 620 + n_items * 32 + 80)
+    # Szacowana wysokość: nagłówek + kod kreskowy + podsumowanie + po ~40 px na każdy numer części
+    max_allowed_h = max(LABEL_100MM_PX, 700 + n_items * 40 + 90)
     # Bezpieczny sufit, aby nie generować przesadnie długich etykiet przy dziesiątkach pozycji
-    hard_cap_h = 2200
-    alloc_h = min(hard_cap_h, max(480, 560 + n_items * 32))
+    hard_cap_h = 2600
+    alloc_h = min(hard_cap_h, max(560, 640 + n_items * 40))
 
     W = LABEL_WIDTH_PX
     pad = 28
     img = Image.new("RGB", (W, alloc_h), "white")
     draw = ImageDraw.Draw(img)
 
-    t_txt, f_t, t_h = _fit_text(draw, title_line, W - 2 * pad, 64, bold=True)
+    t_txt, f_t, t_h = _fit_text(draw, title_line, W - 2 * pad, 76, bold=True)
     draw.text((pad, pad), t_txt, fill="black", font=f_t)
 
-    s_txt, f_s, s_h = _fit_text(draw, sub_line, W - 2 * pad, 46, bold=True)
+    s_txt, f_s, s_h = _fit_text(draw, sub_line, W - 2 * pad, 56, bold=True)
     y = pad + t_h + 14
     draw.text((pad, y), s_txt, fill="black", font=f_s)
 
@@ -2714,20 +2714,20 @@ def render_box_or_pallet_label(ds: Dataset, kind: str, obj_id: str, include_part
     draw.line([(pad, y), (W - pad, y)], fill="black", width=3)
     y += 18
 
-    bc_h = 140
-    _paste_code128(img, obj_id, (pad, y, W - pad, y + bc_h + 28), show_caption=True, caption_size=20)
+    bc_h = 160
+    _paste_code128(img, obj_id, (pad, y, W - pad, y + bc_h + 28), show_caption=True, caption_size=22)
     y += bc_h + 38
 
     draw.line([(pad, y), (W - pad, y)], fill="black", width=2)
     y += 14
-    sum_txt, f_sum, sum_h = _fit_text(draw, f"CZĘŚCI W ŚRODKU: {len(parts)} szt. ({len(counts)} numerów)", W - 2 * pad, 28, bold=True)
+    sum_txt, f_sum, sum_h = _fit_text(draw, f"CZĘŚCI W ŚRODKU: {len(parts)} szt. ({len(counts)} numerów)", W - 2 * pad, 34, bold=True)
     draw.text((pad, y), sum_txt, fill="black", font=f_sum)
     y += sum_h + 12
 
     if include_parts and counts:
         for pn, cnt in sorted(counts.items()):
             line = f"• {pn}  ×{cnt}"
-            fit, fn_l, lh = _fit_text(draw, line, W - 2 * pad, 22, bold=False)
+            fit, fn_l, lh = _fit_text(draw, line, W - 2 * pad, 28, bold=False)
             if y + lh + 28 > alloc_h:
                 draw.text((pad, y), "… (więcej pozycji)", fill="black", font=fn_l)
                 y += lh + 8
@@ -2735,7 +2735,7 @@ def render_box_or_pallet_label(ds: Dataset, kind: str, obj_id: str, include_part
             draw.text((pad, y), fit, fill="black", font=fn_l)
             y += lh + 6
 
-    return _smart_crop_label(img, pad=pad, min_height_px=420, max_height_px=max_allowed_h, bottom_margin=24)
+    return _smart_crop_label(img, pad=pad, min_height_px=480, max_height_px=max_allowed_h, bottom_margin=20)
 
 
 def available_printers() -> list[str]:
@@ -2787,7 +2787,7 @@ def print_label_images(images: list, parent=None, cfg: dict | None = None) -> in
     """Wysyła listę obrazów PIL.Image na skonfigurowaną drukarkę (domyślnie Brother QL-600). Etykiety są obracane o 90° (druk poziomy)."""
     if not images:
         return 0
-    images = [im.rotate(90, expand=True) for im in images]
+    images = [im.rotate(-90, expand=True) for im in images]
     try:
         from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
     except ImportError as e:

@@ -2576,31 +2576,37 @@ def render_part_label(ds: Dataset, part_id: str):
 
 
 def render_misc_label(ds: Dataset, misc_id: str):
-    """Etykieta części demobilu / innej (CZĘŚCI): kod Code-128 z ID, numer, REP/sérial i notatka."""
+    """Etykieta części demobilu: numer części, status NIEUŻYTA, numer REP i notatka + kod Code-128 z ID."""
     from PIL import Image, ImageDraw
     m = ds.t["misc"].get(misc_id)
     if not m: raise ValidationError(f"Nie znaleziono części demobilu {misc_id}.")
     cat = ds.t["catalog"].get(m["part_no"])
     W = LABEL_WIDTH_PX; pad = 24; bc_w = 270; bc_h = 150
-    img = Image.new("RGB", (W, 360), "white"); draw = ImageDraw.Draw(img)
+    img = Image.new("RGB", (W, 400), "white"); draw = ImageDraw.Draw(img)
     _paste_code128(img, m["id"], (pad, pad, pad + bc_w, pad + bc_h + 24), show_caption=True, caption_size=16)
     tx0 = pad + bc_w + 18; max_tw = W - tx0 - pad
-    f_tag = _load_label_font(19, bold=True); draw.text((tx0, pad), "DEMOBIL / INNA CZĘŚĆ", fill="black", font=f_tag)
+    f_tag = _load_label_font(19, bold=True); draw.text((tx0, pad), "DEMOBIL", fill="black", font=f_tag)
     pn_txt, f_pn, pn_h = _fit_text(draw, m["part_no"], max_tw, 52, bold=True)
-    draw.text((tx0, pad + 30), pn_txt, fill="black", font=f_pn)
+    draw.text((tx0, pad + 28), pn_txt, fill="black", font=f_pn)
+    y = pad + 34 + pn_h
+    f_st = _load_label_font(30, bold=True); st_txt = "NIEUŻYTA"
+    sb = draw.textbbox((0, 0), st_txt, font=f_st); stw = sb[2] - sb[0]; sth = sb[3] - sb[1]
+    draw.rectangle([tx0, y, tx0 + stw + 16, y + sth + 10], outline="black", width=2)
+    draw.text((tx0 + 8, y + 4), st_txt, fill="black", font=f_st)
+    y += sth + 22
     if cat and cat["name"]:
-        nm_txt, f_nm, _ = _fit_text(draw, cat["name"], max_tw, 26, bold=False)
-        draw.text((tx0, pad + 40 + pn_h), nm_txt, fill="black", font=f_nm)
-    rs_txt, f_rs, _ = _fit_text(draw, f"REP / S/N: {m['rep_serial'] or '-'}", max_tw, 30, bold=True)
-    draw.text((tx0, pad + 76 + pn_h), rs_txt, fill="black", font=f_rs)
-    y_bot = pad + bc_h + 40
+        nm_txt, f_nm, nm_h = _fit_text(draw, cat["name"], max_tw, 26, bold=False)
+        draw.text((tx0, y), nm_txt, fill="black", font=f_nm); y += nm_h + 6
+    rs_txt, f_rs, rs_h = _fit_text(draw, f"REP: {m['rep_serial'] or '-'}", max_tw, 30, bold=True)
+    draw.text((tx0, y), rs_txt, fill="black", font=f_rs)
+    y_bot = max(pad + bc_h + 40, y + rs_h + 16)
     draw.line([(pad, y_bot - 8), (W - pad, y_bot - 8)], fill="black", width=2)
     note = m.get("note") or ""
     nt_txt, f_nt, nt_h = _fit_text(draw, note, W - 2 * pad, 26, bold=False)
     draw.text((pad, y_bot), nt_txt, fill="black", font=f_nt)
     f_dt = _load_label_font(22, bold=False)
     draw.text((pad, y_bot + nt_h + 10), f"DODANO: {fmt_date(m.get('added', '')) or '-'}", fill="black", font=f_dt)
-    return _smart_crop_label(img, pad=pad, min_height_px=210, max_height_px=360, bottom_margin=22)
+    return _smart_crop_label(img, pad=pad, min_height_px=230, max_height_px=400, bottom_margin=22)
 
 
 def render_unit_label(ds: Dataset, unit_id: str, table: str = "repair_units"):

@@ -2784,9 +2784,10 @@ def _pick_brother_page_size(info_obj, roll_mode: str, target_h_mm: float):
 
 
 def print_label_images(images: list, parent=None, cfg: dict | None = None) -> int:
-    """Wysyła listę obrazów PIL.Image na skonfigurowaną drukarkę (domyślnie Brother QL-600)."""
+    """Wysyła listę obrazów PIL.Image na skonfigurowaną drukarkę (domyślnie Brother QL-600). Etykiety są obracane o 90° (druk poziomy)."""
     if not images:
         return 0
+    images = [im.rotate(90, expand=True) for im in images]
     try:
         from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
     except ImportError as e:

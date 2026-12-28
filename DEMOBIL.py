@@ -51,12 +51,12 @@ PERM = {"ADD_PART": 1, "ADD_REPAIR_UNIT": 1, "ADD_NEW_UNIT": 1, "ADD_MISC": 1, "
         "CREATE_BOX": 1, "CREATE_PALLET": 1, "MOVE_BOX": 1, "MOVE_PARTS": 1, "DELETE_BOX": 1, "DELETE_PALLET": 1,
         "PREP_ADD": 1, "PREP_REMOVE": 1, "LOG_EVENT": 1, "BACKUP_DONE": 1,
         "APPROVE_DISPOSAL": 2, "RESTORE": 2, "UNDO": 2, "SET_USER": 3, "SET_SETTING": 3,
-        "ISSUE_PART": 1, "RETURN_PART": 1, "ISSUE_REPAIR_UNIT": 1, "RETURN_REPAIR_UNIT": 1,
+        "ISSUE_PART": 1, "RETURN_PART": 1, "DELETE_PART": 1, "ISSUE_REPAIR_UNIT": 1, "RETURN_REPAIR_UNIT": 1,
         "REQUEST_ADD": 1, "REQUEST_UPDATE": 1, "RESERVE_ADD": 1, "RESERVE_REMOVE": 1,
         "ORDER_ADD": 1, "ORDER_RECEIVE": 1, "CLAIM_ADD": 1, "CLAIM_UPDATE": 1, "CATALOG_SET": 1}
 ONLINE_ONLY = {"APPROVE_DISPOSAL", "RESTORE", "UNDO", "SET_USER", "SET_SETTING", "BACKUP_DONE"}
 UNDOABLE_GENERIC = {"ADD_PART", "ADD_REPAIR_UNIT", "ADD_NEW_UNIT", "ADD_MISC", "EDIT", "ISSUE_UNIT", "CREATE_BOX",
-                    "CREATE_PALLET", "MOVE_BOX", "MOVE_PARTS", "DELETE_BOX", "DELETE_PALLET", "ISSUE_PART", "RETURN_PART"}
+                    "CREATE_PALLET", "MOVE_BOX", "MOVE_PARTS", "DELETE_BOX", "DELETE_PALLET", "ISSUE_PART", "RETURN_PART", "DELETE_PART"}
 
 
 class EngineError(Exception): pass
@@ -964,6 +964,22 @@ class Engine:
         self._log(ds, op, "WYDANIE CZĘŚCI", "CZĘŚĆ", r["id"], tb, f"{recipient}|{rep}|{document}",
                   f"Wydano {part_no} ({'demobil' if tb == 'misc' else 'magazyn'}) dla {recipient}, REP {rep or '-'}, dok. {document or '-'}")
         return {"msg": f"Wydano część {part_no} dla {recipient}", "id": iid}
+
+    def h_DELETE_PART(self, ds, op, p):
+        tb = p.get("table")
+        if tb not in ("parts", "misc"): raise ValidationError("Nieznana tabela (parts lub misc).")
+        r = ds.get(tb, p["id"])
+        if not r: raise ConflictError("Część nie istnieje (zmiana innego użytkownika).")
+        if tb == "parts":
+            if r["status"] != ST_OK: raise ValidationError("Część przygotowana do utylizacji – najpierw zdejmij ją z listy utylizacji.")
+            if any(rv["src_table"] == tb and rv["ref_id"] == r["id"] for rv in ds.t["reservations"].values()):
+                raise ValidationError("Część jest zarezerwowana pod naprawę – najpierw zdejmij rezerwację.")
+        ds.delete(tb, r["id"])
+        for rv in list(ds.t["reservations"].values()):
+            if rv["src_table"] == tb and rv["ref_id"] == r["id"]: ds.delete("reservations", rv["id"])
+        self._log(ds, op, "USUNIĘCIE CZĘŚCI", "CZĘŚĆ", r["id"], tb, r.get("part_no", ""),
+                  f"Usunięto {r.get('part_no', '')} z {'magazynu' if tb == 'parts' else 'demobilu'} (powód: {up(p.get('reason')) or '-'})")
+        return {"msg": f"Usunięto część {r.get('part_no', '')}"}
 
     def h_RETURN_PART(self, ds, op, p):
         issue = ds.get("issues", p["issue_id"])
@@ -3140,6 +3156,23 @@ def selftest(perf=False) -> int:
     im = render_misc_label(D.ds, mid)
     T.check("etykieta demobilu wygenerowana", im.width == LABEL_WIDTH_PX and im.height > 0)
     T.check("wyszukiwanie obejmuje katalog i wydania", any(r["table"] == "catalog" for r in search(D.ds, "DEMO-1")) and any(r["table"] == "issues" for r in search(D.ds, "DEMO-1")))
+    dp = _addp(D, "REP1", "DO-USUNIECIA", "BUDEM")
+    dm = D.submit("ADD_MISC", {"id": new_id("M"), "part_no": "DM-USUN"})["id"]
+    D.submit("DELETE_PART", {"table": "parts", "id": dp, "reason": "bledny wpis"})
+    T.check("usunięcie części z magazynu: znika ze stanu", dp not in D.ds.t["parts"])
+    D.submit("DELETE_PART", {"table": "misc", "id": dm})
+    T.check("usunięcie części demobilu: znika z CZĘŚCI", dm not in D.ds.t["misc"])
+    dp2 = _addp(D, "REP1", "REZ-USUN", "BUDEM")
+    D.submit("RESERVE_ADD", {"table": "parts", "id": dp2, "rep": "REP-X"})
+    T.raises("usunięcie zarezerwowanej części zablokowane", ValidationError, lambda: D.submit("DELETE_PART", {"table": "parts", "id": dp2}))
+    rv_id = [r["id"] for r in D.ds.t["reservations"].values() if r["ref_id"] == dp2][0]
+    D.submit("RESERVE_REMOVE", {"id": rv_id})
+    dp3 = _addp(D, "REP1", "PREP-USUN", "BUDEM")
+    D.submit("PREP_ADD", {"items": [{"kind": "PART", "id": dp3}]})
+    T.raises("usunięcie części do utylizacji zablokowane", ValidationError, lambda: D.submit("DELETE_PART", {"table": "parts", "id": dp3}))
+    D.submit("PREP_REMOVE", {"items": [{"kind": "PART", "id": dp3}]})
+    D.submit("DELETE_PART", {"table": "parts", "id": dp3})
+    T.check("usunięcie po zdjęciu utylizacji działa", dp3 not in D.ds.t["parts"])
 
     T.section("23.7 Alerty, ekran Na dziś, widok REP i raporty")
     _TIME_OFFSET[0] = 200 * 86400
@@ -4088,6 +4121,7 @@ class StockPage(W.QWidget):
         btn("ROZWIŃ", lambda: self.tree.expandAll()); btn("ZWIŃ", lambda: self.tree.collapseAll()); bar.addStretch(1)
         btn("UTYLIZUJ ZAZNACZONE", lambda: win.prepare(self.selection()), "danger"); btn("PRZENIEŚ DO PUDŁA", self._move_parts)
         btn("PRZENIEŚ PUDŁO", self._move_box); btn("🖨 DRUKUJ ETYKIETY", self._print_selected); btn("NOWE PUDŁO", win.new_box); btn("NOWA PALETA", win.new_pallet); btn("USUŃ PUSTE", self._delete_empty)
+        btn("USUŃ CZĘŚĆ", self._delete_part_selected)
         self.tree = W.QTreeWidget(); self.tree.setHeaderLabels(["ELEMENT", "NAPRAWA", "NUMER CZĘŚCI", "DATA DODANIA", "STATUS"]); self.tree.setColumnWidth(0, 300)
         self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.tree.customContextMenuRequested.connect(self._ctx_menu)
@@ -4161,6 +4195,11 @@ class StockPage(W.QWidget):
         bx = [s for s in self.selection() if s["kind"] == "BOX"]
         if len(bx) > 1: warn(self, "Zaznacz jedno pudło."); return
         MoveBoxDialog(self, self.wh, bx[0]["id"] if bx else None, self.win.refresh_all).exec()
+
+    def _delete_part_selected(self):
+        sel = [s for s in self.selection() if s["kind"] == "PART"]
+        if len(sel) != 1: warn(self, "Zaznacz jedną część do usunięcia."); return
+        self.win.delete_part("parts", self.wh.ds.t["parts"][sel[0]["id"]])
 
     def _delete_empty(self):
         sel = self.selection()
@@ -4239,7 +4278,12 @@ class MainWindow(W.QMainWindow):
         self.bus = Bus(); self.bus.changed.connect(self.refresh_all); wh.on_change(lambda: self.bus.changed.emit())
         ds = lambda: self.wh.ds
         central = W.QWidget(); self.setCentralWidget(central); root = W.QHBoxLayout(central); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0)
-        self.side = W.QFrame(); self.side.setObjectName("sidebar"); self.side.setFixedWidth(250); sl = W.QVBoxLayout(self.side); sl.setContentsMargins(0, 8, 0, 8); sl.setSpacing(0)
+        self.side = W.QFrame(); self.side.setObjectName("sidebar"); self.side.setFixedWidth(250)
+        side_lay = W.QVBoxLayout(self.side); side_lay.setContentsMargins(0, 0, 0, 0); side_lay.setSpacing(0)
+        scroll = W.QScrollArea(); scroll.setWidgetResizable(True); scroll.setFrameShape(W.QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        side_content = W.QWidget(); sl = W.QVBoxLayout(side_content); sl.setContentsMargins(0, 8, 0, 8); sl.setSpacing(0)
+        scroll.setWidget(side_content); side_lay.addWidget(scroll)
         self.stack = W.QStackedWidget(); root.addWidget(self.side); root.addWidget(self.stack, 1)
         self.pages = {}; self.navs = {}; self.group = W.QButtonGroup(self); self.group.setExclusive(True)
         # ----- strony -----
@@ -4277,6 +4321,7 @@ class MainWindow(W.QMainWindow):
             col("NUMER REP / NR SERYJNY", lambda r: r["rep_serial"]), col("DATA DODANIA", lambda r: d(r["added"]), lambda r: r["added"]), col("CZĘŚĆ", lambda r: r["part_no"]),
             col("NOTATKA", lambda r: r["note"])], lambda: ds().t["misc"].values(), on_open=lambda r: self.edit("misc", r))
         ms.add_button("DODAJ CZĘŚĆ", lambda _: self.add_misc(), primary=True, sel=False); ms.add_button("EDYTUJ", lambda rows: rows and self.edit("misc", rows[0]))
+        ms.add_button("USUŃ ZAZNACZONĄ", lambda rows: rows and self.delete_part("misc", rows[0]), danger=True)
         self.add_page("czesci", ms)
         self.add_page("historia", self._history_page()); self.add_page("utylizacja", self._prepared_page())
         self.add_page("szukaj", self._search_page()); self.add_page("konflikty", self._conflicts_page()); self.add_page("admin", self._admin_page())
@@ -4516,7 +4561,8 @@ class MainWindow(W.QMainWindow):
         sc.clicked.connect(lambda *_: (self.q.setText(scan_camera(self) or self.q.text()), run()))
         for text, fn in (("OTWÓRZ", self._open_result), ("GDZIE TO JEST", self._where_is), ("EDYTUJ", self._edit_result),
                          ("UTYLIZUJ", self._dispose_result), ("WYDAJ", self._issue_result), ("WYDAJ CZĘŚĆ", self._issue_part_result),
-                         ("PRZEŚLIJ", self._move_result), ("DRUKUJ ETYKIETĘ", self._print_label_result), ("PRZYWRÓĆ", self._restore_result)):
+                         ("PRZEŚLIJ", self._move_result), ("DRUKUJ ETYKIETĘ", self._print_label_result), ("USUŃ", self._delete_result),
+                         ("PRZYWRÓĆ", self._restore_result)):
             self.res.add_button(text, lambda rows, fn=fn: rows and fn(rows[0]))
         w.refresh = lambda: self.res.refresh(); return w
 
@@ -4546,6 +4592,10 @@ class MainWindow(W.QMainWindow):
     def _move_result(self, r):
         if r["table"] == "parts": MoveToBoxDialog(self, self.wh, [r["rid"]], self.refresh_all).exec()
         else: info(self, "Przenosić można części z aktualnego stanu.")
+
+    def _delete_result(self, r):
+        if r["table"] in ("parts", "misc"): self.delete_part(r["table"], self.wh.ds.t[r["table"]][r["rid"]])
+        else: info(self, "Usuwać można części z magazynu lub demobilu.")
 
     def _print_label_result(self, r):
         ds = self.wh.ds; tb, id_ = r["table"], r["rid"]
@@ -4609,6 +4659,12 @@ class MainWindow(W.QMainWindow):
     # ---------- strony: wydania, serwis, demobil ----------
     def issue_part(self): IssuePartDialog(self, self.wh, self.refresh_all).exec()
     def reserve_part(self): ReserveDialog(self, self.wh, self.refresh_all).exec()
+
+    def delete_part(self, table, row):
+        reason, ok = W.QInputDialog.getText(self, "Usuń część", f"Powód usunięcia {row['part_no']} (trafi do LOG):")
+        if not ok: return
+        guarded(self, self.wh.submit, "DELETE_PART", {"table": table, "id": row["id"], "reason": reason})
+        self.refresh_all()
 
     def return_issue(self, row):
         if row["src_table"] == "repair_units":

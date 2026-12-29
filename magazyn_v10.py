@@ -13314,12 +13314,36 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
     def _paste_barcode(self, img, code, box):
         x0, y0, tw, th = box
+        nearest = getattr(Image, "Resampling", Image).NEAREST
         try:
             clean_c = re.sub(r'[^\x20-\x7E]', '', str(code)).strip() or "000000"
-            bc_obj = barcode.get_barcode_class('code128')(clean_c, writer=ImageWriter())
-            bc_img = bc_obj.render({"write_text": False, "module_height": 18.0,
-                                    "quiet_zone": 2.0, "dpi": 300})
-            img.paste(bc_img.resize((int(tw), int(th))), (int(x0), int(y0)))
+            bc_class = barcode.get_barcode_class('code128')
+            bc_img = None
+            fallback = None
+            for module_px in (3, 2):
+                dpi = module_px * 127
+                try:
+                    candidate = bc_class(clean_c, writer=ImageWriter(dpi=dpi)).render({
+                        "write_text": False, "module_width": 0.2,
+                        "module_height": th * 25.4 / dpi, "quiet_zone": 2.0, "dpi": dpi,
+                    }).convert("RGB")
+                except Exception:
+                    continue
+                if candidate.height != th:
+                    candidate = candidate.resize((candidate.width, th), nearest)
+                if fallback is None or candidate.width < fallback.width:
+                    fallback = candidate
+                if candidate.width <= tw:
+                    bc_img = candidate
+                    break
+            if bc_img is None and fallback is not None:
+                bc_img = fallback.resize((tw, th), nearest)
+            if bc_img is None:
+                self.log_error(f"Kod kreskowy etykiety ({code}): nie udalo sie wyrenderowac")
+                return
+            px = x0 + max(0, (tw - bc_img.width) // 2)
+            py = y0 + max(0, (th - bc_img.height) // 2)
+            img.paste(bc_img, (int(px), int(py)))
         except Exception as e:
             self.log_error(f"Kod kreskowy etykiety ({code}): {e}")
 

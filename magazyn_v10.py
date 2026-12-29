@@ -12524,8 +12524,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 info, QtCore, QtGui, image_width_mm, image_height_mm)
             layout = QtGui.QPageLayout(
                 page_size,
-                QtGui.QPageLayout.Orientation.Landscape if landscape
-                else QtGui.QPageLayout.Orientation.Portrait,
+                QtGui.QPageLayout.Orientation.Portrait,
                 QtCore.QMarginsF(0.0, 0.0, 0.0, 0.0),
                 QtGui.QPageLayout.Unit.Millimeter)
             printer.setPageLayout(layout)
@@ -12541,10 +12540,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 if rect.width() <= 0 or rect.height() <= 0:
                     raise RuntimeError("Sterownik drukarki zwrócił pusty obszar druku.")
                 qimage = self._pil_to_label_qimage(QtGui, image)
-                if landscape:
-                    expected_width, expected_height = qimage.height(), qimage.width()
-                else:
-                    expected_width, expected_height = qimage.width(), qimage.height()
+                expected_width, expected_height = qimage.width(), qimage.height()
                 if (abs(rect.width() - expected_width) > 2
                         or abs(rect.height() - expected_height) > 2):
                     raise RuntimeError(
@@ -12553,17 +12549,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         "Nie drukuję pomniejszonej lub obciętej etykiety. "
                         "Wybierz w sterowniku Brother taśmę ciągłą 62 mm i format niestandardowy."
                     )
+                x = int(rect.x() + (rect.width() - qimage.width()) / 2)
+                y = int(rect.y() + (rect.height() - qimage.height()) / 2)
                 painter.fillRect(rect, QtGui.QColor("white"))
-                if landscape:
-                    painter.save()
-                    painter.translate(rect.x() + rect.width(), rect.y())
-                    painter.rotate(90)
-                    painter.drawImage(0, 0, qimage)
-                    painter.restore()
-                else:
-                    x = int(rect.x() + (rect.width() - qimage.width()) / 2)
-                    y = int(rect.y() + (rect.height() - qimage.height()) / 2)
-                    painter.drawImage(x, y, qimage)
+                painter.drawImage(x, y, qimage)
             finally:
                 painter.end()
             printed += 1

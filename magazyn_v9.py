@@ -292,6 +292,8 @@ SHEET_SCHEMAS = {
     'DZIENNIK_UPRAWNIEŃ': ["Data", "Kto", "Akcja", "Cel", "Przed", "Po"],
     'ZAMOWIENIA': ["ID Zamówienia", "Data", "Kod części", "Nazwa", "Ilość zamówiona", "Ilość przyjęta", "Status", "PV/REP", "Notatka", "Utworzył"],
     'ZWROTY': ["ID Zwrotu", "Data", "Kod części", "Nazwa", "Ilość", "Magazyn", "Wydanie (ID)", "PV/REP", "Stan części", "Lokalizacja zwrotu", "Utworzył", "Notatka"],
+    # Karta naprawy = jeden wiersz na REP; pozycje (wydane części) w JSON-ie.
+    'NAPRAWY': ["REP", "Data", "Pracownik", "Pozycje (JSON)", "Rozliczono", "Rozliczył", "Data rozliczenia", "Notatka"],
 }
 
 
@@ -301,12 +303,13 @@ SHEET_SCHEMAS = {
 DEFAULT_ADMIN_PASSWORD = "admin123"
 
 TAB_KEYS = [
-    "magazynier", "dashboard", "wydania", "przyjecia", "stan", "scanning", "stock",
+    "magazynier", "zwroty", "dashboard", "wydania", "przyjecia", "stan", "scanning", "stock",
     "history", "logi", "pricer", "panasonic", "proformy", "reports", "control", "fgazy",
 ]
 
 TAB_LABELS = {
     "magazynier": "Magazynier",
+    "zwroty": "Zwroty / Rozliczenia",
     "dashboard": "Dashboard",
     "wydania": "Wydania",
     "przyjecia": "Przyjęcia",
@@ -339,18 +342,18 @@ ROLES = {
     },
     "office_worker": {
         "label": "Pracownik biura (office worker)",
-        "tabs": ["dashboard", "wydania", "przyjecia", "stan", "pricer", "panasonic", "proformy", "reports", "control"],
+        "tabs": ["zwroty", "dashboard", "wydania", "przyjecia", "stan", "pricer", "panasonic", "proformy", "reports", "control"],
         "read_only": False,
         "hidden_by_default": ["scanning", "stock", "history"],
         "perms": {"undo", "self_hide_tabs", "issue", "receive", "settle_proforma"},
     },
     "magazynier": {
         "label": "Magazynier",
-        "tabs": ["magazynier", "dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "reports", "control"],
+        "tabs": ["magazynier", "zwroty", "dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "reports", "control"],
         "read_only": False,
-        # Ekran Magazynier na wierzchu; reszta zakładek schowana głębiej
-        # (Moje zakładki → pokaż/ukryj).
-        "hidden_by_default": [k for k in TAB_KEYS if k != "magazynier"],
+        # Ekran Magazynier + Zwroty/Rozliczenia na wierzchu; reszta zakładek
+        # schowana głębiej (Moje zakładki → pokaż/ukryj).
+        "hidden_by_default": [k for k in TAB_KEYS if k not in ("magazynier", "zwroty")],
         "perms": {"edit_part", "undo", "issue", "receive", "inventory", "edit_required", "blind_scan", "self_hide_tabs"},
     },
     "serwisant": {
@@ -368,7 +371,7 @@ ROLES = {
     },
     "kierownik_magazynu": {
         "label": "Kierownik magazynu (zatwierdzający)",
-        "tabs": ["magazynier", "dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "proformy", "reports", "control"],
+        "tabs": ["magazynier", "zwroty", "dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "proformy", "reports", "control"],
         "read_only": False,
         "perms": {"edit_part", "delete_part", "undo", "approve_undo_requests", "resolve_conflicts",
                   "issue", "receive", "inventory", "edit_required", "prices_edit", "settle_proforma", "blind_scan"},
@@ -1333,6 +1336,7 @@ def get_default_db_structure():
         "error_log": [],
         "label_queue": [],
         "orders": [],
+        "repairs": {},
         "users": {},
         "auth": {"user": "", "role": ""},
         "user_hidden_tabs": {},
@@ -1759,7 +1763,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.demobil_stock = {}  # {KOD: szt. w DEMOBIL (CZĘŚCI)} — tylko odczyt
         self.ws_zamowienia = None
         self.ws_zwroty = None
+        self.ws_naprawy = None
+        self.ws_demobil_stan = None
+        self.ws_demobil_hist = None
         self.orders = []  # lista zamówień w drodze (cache lokalny; chmura = ZAMOWIENIA)
+        self.repairs = {}  # karty napraw REP (chmura = NAPRAWY)
+        self.demobil_returns = []  # odczyt DEMOBIL: [{rep, part}] — tylko do podglądu statusów
+        self.demobil_read_at = ""  # data ostatniego odczytu DEMOBIL
         self.ws_arkusz1 = None
         self.ws_wydania = None
         self.ws_przyjecia = None
@@ -1789,6 +1799,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         # Limity stoku (synchronizowane z STOK_WYMAGANE oraz lokalną bazą)
         self.stock_limits = self.db.get("stock_limits", {})
         self.orders = self.db.get("orders", [])
+        self.repairs = self.db.get("repairs", {})
         self.limits_history_log = self.db.get("limits_history_log", [])
 
         # Zmienne modułu wyceniarki
@@ -2465,6 +2476,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def _capture_tab_meta(self):
         self._tab_meta = {
             "magazynier": (self.tab_magazynier, " Magazynier "),
+            "zwroty": (self.tab_zwroty, " Zwroty / Rozliczenia "),
             "dashboard": (self.tab_dashboard, " 1. Dashboard "),
             "wydania": (self.tab_wydania, " 2. Wydania "),
             "przyjecia": (self.tab_przyjecia, " 3. Przyjęcia "),
@@ -2809,6 +2821,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
 
         self.tab_magazynier = tb.Frame(self.notebook, padding=8)
+        self.tab_zwroty = tb.Frame(self.notebook, padding=8)
         self.tab_dashboard = tb.Frame(self.notebook, padding=8)
         self.tab_wydania = tb.Frame(self.notebook, padding=8)
         self.tab_przyjecia = tb.Frame(self.notebook, padding=8)
@@ -2825,6 +2838,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.tab_fgazy = tb.Frame(self.notebook, padding=8)
 
         self.notebook.add(self.tab_magazynier, text=" Magazynier ")
+        self.notebook.add(self.tab_zwroty, text=" Zwroty / Rozliczenia ")
         self.notebook.add(self.tab_dashboard, text=" 1. Dashboard ")
         self.notebook.add(self.tab_wydania, text=" 2. Wydania ")
         self.notebook.add(self.tab_przyjecia, text=" 3. Przyjęcia ")
@@ -2841,6 +2855,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.notebook.add(self.tab_fgazy, text=" 14. F-Gazy ")
 
         self._build_magazynier_tab()
+        self._build_zwroty_tab()
         self.build_tab_dashboard()
         self.build_tab_wydania()
         self.build_tab_przyjecia()
@@ -3523,10 +3538,19 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
             try:
                 demobil_ss = self.gw.retry(self.client.open_by_key, DEMOBIL_SHEET_ID)
-                self.ws_demobil_czesci = self.gw.retry(demobil_ss.worksheet, DEMOBIL_CZESCI_SHEET)
             except Exception as e:
-                self.ws_demobil_czesci = None
-                self.log_error(f"Arkusz DEMOBIL/{DEMOBIL_CZESCI_SHEET} niedostępny — podgląd wyłączony: {e}")
+                demobil_ss = None
+                self.log_error(f"Arkusz DEMOBIL niedostępny — podgląd wyłączony: {e}")
+            for attr, title in (("ws_demobil_czesci", DEMOBIL_CZESCI_SHEET),
+                                ("ws_demobil_stan", "AKTUALNY STAN"),
+                                ("ws_demobil_hist", "HISTORIE UTYLIZACJI")):
+                if demobil_ss is None:
+                    continue
+                try:
+                    setattr(self, attr, self.gw.retry(demobil_ss.worksheet, title))
+                except Exception as e:
+                    setattr(self, attr, None)
+                    self.log_error(f"Arkusz DEMOBIL/{title} niedostępny: {e}")
 
             self.is_online = True
             self._ui_after(0, self.post_connect_setup)
@@ -3546,10 +3570,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             threading.Thread(target=self._cloud_load_valuations_and_settings, daemon=True).start()
             threading.Thread(target=self.load_users_from_cloud, daemon=True).start()
             threading.Thread(target=self.load_orders_from_cloud, daemon=True).start()
+            threading.Thread(target=self.load_repairs_from_cloud, daemon=True).start()
             if self.db.get("users_dirty"):
                 threading.Thread(target=lambda: self.save_users_to_cloud(reason="synchronizacja zaległych zmian użytkowników"), daemon=True).start()
             if self.db.get("orders_dirty"):
                 threading.Thread(target=lambda: self.save_orders_to_cloud(reason="synchronizacja zaległych zamówień"), daemon=True).start()
+            if self.db.get("repairs_dirty"):
+                threading.Thread(target=lambda: self.save_repairs_to_cloud(reason="synchronizacja zaległych kart napraw"), daemon=True).start()
         else:
             self._set_connection_status("offline")
             if not os.path.exists(TOKEN_FILE):
@@ -3606,6 +3633,193 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return {}
         return counts
 
+    # =============================================================================
+    # NAPRAWY REP — karty napraw, odczyt zwrotów z DEMOBIL, statusy rozliczeń
+    # REP = numer zaczynający się od "REP" (inne PV/REP to zwykła sprzedaż).
+    # DEMOBIL jest czytany TYLKO do odczytu; rozliczenie zapisuje się w NAPRAWY,
+    # więc późniejsza utylizacja w DEMOBIL nie może cofnąć statusu ✅.
+    # =============================================================================
+    def save_repairs_local(self):
+        with _DB_LOCK:
+            self.db["repairs"] = self.repairs
+            save_local_db(self.db)
+
+    def load_repairs_from_cloud(self):
+        if not (self.is_online and self.ws_naprawy):
+            return
+        try:
+            rows = self.gw.get_all_values(self.ws_naprawy)
+            repairs = {}
+            for r in rows[1:]:
+                if not r or not str(r[0]).strip():
+                    continue
+                g = lambda i: str(r[i]).strip() if len(r) > i else ""
+                rep = g(0).upper()
+                try:
+                    positions = json.loads(g(3)) if g(3) else []
+                except Exception:
+                    positions = []
+                repairs[rep] = {"rep": rep, "date": g(1), "employee": g(2), "positions": positions,
+                                "settled": g(4).upper() in ("TAK", "TRUE", "1", "YES"),
+                                "settled_by": g(5), "settled_at": g(6), "note": g(7)}
+            self.repairs = repairs
+            self.save_repairs_local()
+            self._ui_after(0, self.refresh_zwroty_tab)
+        except Exception as e:
+            self.log_error(f"Odczyt NAPRAWY: {e}")
+
+    def save_repairs_to_cloud(self, reason=""):
+        self.save_repairs_local()
+        if not (self.is_online and self.ws_naprawy):
+            self.db["repairs_dirty"] = True
+            save_local_db(self.db)
+            return False
+        rows = [SHEET_SCHEMAS["NAPRAWY"]]
+        for c in self.repairs.values():
+            rows.append([c.get("rep", ""), c.get("date", ""), c.get("employee", ""),
+                         json.dumps(c.get("positions", []), ensure_ascii=False),
+                         "TAK" if c.get("settled") else "NIE", c.get("settled_by", ""),
+                         c.get("settled_at", ""), c.get("note", "")])
+        ws = self.ws_naprawy
+        try:
+            old = len(self.gw.get_all_values(ws))
+            self.gw.retry(ws.update, range_name="A1", values=rows)
+            if old > len(rows):
+                self.gw.retry(ws.delete_rows, len(rows) + 1, old)
+            self.db["repairs_dirty"] = False
+            self.save_repairs_local()
+            return True
+        except Exception as e:
+            self.db["repairs_dirty"] = True
+            save_local_db(self.db)
+            self.log_error(f"Zapis NAPRAWY: {e}")
+            return False
+
+    def _upsert_repair_position(self, rep: str, code: str, name: str, qty: int,
+                                req_return: bool, cost: float, date: str):
+        """Dopisuje/łączy pozycję wydanej części w karcie naprawy REP."""
+        card = self.repairs.get(rep)
+        if card is None:
+            card = {"rep": rep, "date": date, "employee": self.current_user or "",
+                    "positions": [], "settled": False, "settled_by": "", "settled_at": "", "note": ""}
+            self.repairs[rep] = card
+        elif card.get("settled") and req_return:
+            # Nowe wydanie do tej samej REP po rozliczeniu = nowy cykl naprawy;
+            # rozliczenie DEMOBIL-owe nadal nie jest cofane samo z siebie.
+            card["settled"] = False
+            card["settled_by"] = ""
+            card["settled_at"] = ""
+            self.log_operation("NAPRAWA_REOTWARCIE", f"{rep} — nowa pozycja po rozliczeniu")
+        for p in card["positions"]:
+            if str(p.get("code", "")).upper() == code:
+                p["qty"] = self.get_safe_int(p.get("qty", 0)) + qty
+                p["return"] = bool(p.get("return")) or req_return
+                p["cost"] = cost
+                break
+        else:
+            card["positions"].append({"code": code, "name": name, "qty": qty,
+                                      "return": bool(req_return), "cost": cost})
+        self.save_repairs_local()
+        if self.is_online and self.ws_naprawy:
+            threading.Thread(target=self.save_repairs_to_cloud, daemon=True).start()
+        else:
+            self.db["repairs_dirty"] = True
+            save_local_db(self.db)
+
+    def _load_demobil_returns(self) -> list:
+        """TYLKO ODCZYT DEMOBIL: zwroty części po REP z AKTUALNY STAN + CZĘŚCI +
+        HISTORIE UTYLIZACJI (przywrócone pozycje pomijane). Każdy wiersz = 1 sztuka.
+        Zwraca [{rep, part}]."""
+        entries = []
+
+        def rows_of(ws):
+            if ws is None:
+                return []
+            with self.gsheets_lock:
+                return self.gw.get_all_values(ws)
+
+        try:  # AKTUALNY STAN: A=NAPRAWA(REP), B=NUMER CZĘŚCI
+            for r in rows_of(self.ws_demobil_stan)[1:]:
+                if len(r) > 1:
+                    rep, part = str(r[0]).strip().upper(), str(r[1]).strip().upper()
+                    if rep.startswith("REP") and part:
+                        entries.append({"rep": rep, "part": part})
+        except Exception as e:
+            self.log_error(f"DEMOBIL AKTUALNY STAN: {e}")
+        try:  # CZĘŚCI: A=NUMER REP/SERyjny, C=CZĘŚĆ (nieużywane, nowe zwroty)
+            for r in rows_of(self.ws_demobil_czesci)[1:]:
+                if len(r) > DEMOBIL_PART_COL:
+                    rep = str(r[0]).strip().upper()
+                    part = str(r[DEMOBIL_PART_COL]).strip().upper()
+                    if rep.startswith("REP") and part:
+                        entries.append({"rep": rep, "part": part})
+        except Exception as e:
+            self.log_error(f"DEMOBIL CZĘŚCI: {e}")
+        try:  # HISTORIE UTYLIZACJI — sekcja szczegółów od kolumny "ID SZCZEGÓŁU"
+            rows = rows_of(self.ws_demobil_hist)
+            if rows:
+                header = rows[0]
+                base = next((i for i, h in enumerate(header)
+                             if str(h).strip().upper() == "ID SZCZEGÓŁU"), 11)
+                rep_i, part_i, rest_i = base + 4, base + 5, base + 13
+                for r in rows[1:]:
+                    if len(r) <= max(rep_i, part_i):
+                        continue
+                    if len(r) > rest_i and self.get_safe_int(r[rest_i]):
+                        continue  # przywrócona pozycja — pomijamy
+                    rep, part = str(r[rep_i]).strip().upper(), str(r[part_i]).strip().upper()
+                    if rep.startswith("REP") and part:
+                        entries.append({"rep": rep, "part": part})
+        except Exception as e:
+            self.log_error(f"DEMOBIL HISTORIE UTYLIZACJI: {e}")
+        return entries
+
+    def refresh_demobil_returns(self):
+        self.demobil_returns = self._load_demobil_returns() if self.is_online else []
+        self.demobil_read_at = datetime.now().strftime("%Y-%m-%d %H:%M") if self.is_online else ""
+
+    def _rep_substitutes(self, code: str) -> set:
+        info = self.products_db.get(code, {})
+        subs = {str(a).replace(" ", "").upper() for a in info.get("alts", []) if str(a).strip()}
+        zam = str(info.get("zamiennik", "") or "").replace(" ", "").upper()
+        if zam:
+            subs.add(zam)
+        subs.discard(code)
+        return subs
+
+    def eval_rep_card(self, card: dict):
+        """Status karty: SETTLED (✅) | READY (🟢) | CHECK (🟡) | WAITING (🔴) | NO_RETURN.
+        Dopasowanie REP + numer części + ilość, z zamiennikami; każdy wiersz DEMOBIL
+        może pokryć tylko jedną wymaganą sztukę (bez podwójnego liczenia)."""
+        if card.get("settled"):
+            return "SETTLED", {}
+        required = [p for p in card.get("positions", [])
+                    if p.get("return") and self.get_safe_int(p.get("qty", 0)) > 0]
+        if not required:
+            return "NO_RETURN", {}
+        entries = [e for e in self.demobil_returns if e["rep"] == card["rep"]]
+        pool = list(entries)
+        details, all_ok = [], True
+        for p in required:
+            code = str(p.get("code", "")).replace(" ", "").upper()
+            acceptable = {code} | self._rep_substitutes(code)
+            need = self.get_safe_int(p.get("qty", 0))
+            matched, remaining = 0, []
+            for e in pool:
+                if e["part"] in acceptable and matched < need:
+                    matched += 1
+                else:
+                    remaining.append(e)
+            pool = remaining
+            details.append({"code": code, "need": need, "got": matched})
+            if matched < need:
+                all_ok = False
+        if all_ok:
+            return "READY", {"positions": details}
+        if entries:
+            return "CHECK", {"positions": details}
+        return "WAITING", {"positions": details}
+
     def refresh_data_thread(self):
         if not self.is_online:
             self._ui_after(0, lambda: self.update_status("Tryb offline - odświeżanie z pamięci lokalnej"))
@@ -3616,6 +3830,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.arkusz1_data = self.gw.get_all_values(self.ws_arkusz1)
             stok_wym_data = self.gw.get_all_values(self.ws_stok_wym)
             self.demobil_stock = self._load_demobil_stock()
+            self.refresh_demobil_returns()
 
             self.parts_list = []
             new_products_db = {}
@@ -4031,6 +4246,212 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.notebook.select(self.tab_proformy)
         elif key == "sync":
             self.open_conflicts_window()
+
+    # =============================================================================
+    # ZAKŁADKA: ZWROTY / ROZLICZENIA (karty napraw REP)
+    # 🔴 Czekamy | 🟡 Do sprawdzenia | 🟢 Można rozliczyć | ✅ Rozliczone
+    # =============================================================================
+    _REP_STATUS = {"WAITING": "🔴 Czekamy", "CHECK": "🟡 Do sprawdzenia",
+                   "READY": "🟢 Można rozliczyć", "SETTLED": "✅ Rozliczone"}
+
+    def _build_zwroty_tab(self):
+        top = tb.Frame(self.tab_zwroty)
+        top.pack(fill=tk.X, pady=(4, 6))
+        tb.Button(top, text="Odśwież odczyt DEMOBIL", command=self._zwroty_refresh,
+                  bootstyle="primary").pack(side=tk.LEFT)
+        tb.Button(top, text="Karta zlecenia PV/REP...", command=self.open_rep_card_dialog,
+                  bootstyle="info-outline").pack(side=tk.LEFT, padx=6)
+        tb.Button(top, text="Rozlicz zaznaczoną naprawę", command=self._settle_selected_rep,
+                  bootstyle="success").pack(side=tk.LEFT, padx=6)
+        self.zw_rot_info = tb.Label(top, text="", bootstyle="secondary")
+        self.zw_rot_info.pack(side=tk.LEFT, padx=12)
+
+        cols = ("Status", "REP", "Data wydania", "Dni", "Pozycje wymagane", "Zwrócone / wymagane", "Koszt naprawy", "Rozliczono")
+        self.tree_zwroty = tb.Treeview(self.tab_zwroty, columns=cols, show="headings")
+        self._zwroty_map = {}
+        for c, w in zip(cols, [190, 150, 120, 50, 300, 140, 110, 220]):
+            self.tree_zwroty.heading(c, text=c)
+            self.tree_zwroty.column(c, width=w, anchor="w" if c in ("Pozycje wymagane", "Rozliczono") else "center")
+        self.tree_zwroty.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+        self.tree_zwroty.bind("<Double-1>", lambda e: self.open_rep_card_dialog(prefill_rep=self._zwroty_map.get(self.tree_zwroty.selection()[0]) if self.tree_zwroty.selection() else None))
+        self.refresh_zwroty_tab()
+
+    def _zwroty_refresh(self):
+        if self.is_online:
+            threading.Thread(target=self._zwroty_refresh_worker, daemon=True).start()
+        else:
+            self.refresh_zwroty_tab()
+
+    def _zwroty_refresh_worker(self):
+        try:
+            self.refresh_demobil_returns()
+        except Exception as e:
+            self.log_error(f"Odśwież zwroty/DEMOBIL: {e}")
+        self._ui_after(0, self.refresh_zwroty_tab)
+
+    def refresh_zwroty_tab(self):
+        if not hasattr(self, "tree_zwroty"):
+            return
+        offline = not self.is_online
+        self.zw_rot_info.config(
+            text=(f"Ostatni odczyt DEMOBIL: {self.demobil_read_at or 'brak'}"
+                  + ("  |  OFFLINE — podgląd, rozliczanie zablokowane" if offline else "")),
+            bootstyle="warning" if offline else "secondary")
+        for it in self.tree_zwroty.get_children():
+            self.tree_zwroty.delete(it)
+        self._zwroty_map = {}
+        today = datetime.now().date()
+        for rep, card in sorted(self.repairs.items()):
+            status, info = self.eval_rep_card(card)
+            if status == "NO_RETURN":
+                continue  # same pozycje bez zwrotu — nie wiszą jako zaległe
+            try:
+                days = (today - datetime.strptime(card.get("date", "")[:10], "%Y-%m-%d").date()).days
+            except Exception:
+                days = "-"
+            req = [p for p in card.get("positions", []) if p.get("return")]
+            pos_txt = ", ".join(f"{p.get('code','')} x{p.get('qty',0)}" for p in req) or "—"
+            det = info.get("positions", [])
+            got = sum(d.get("got", 0) for d in det)
+            need = sum(d.get("need", 0) for d in det)
+            cost = sum(self.get_safe_float(p.get("cost", 0.0)) * self.get_safe_int(p.get("qty", 0))
+                       for p in card.get("positions", []))
+            settled_txt = f"{card.get('settled_by','')} {card.get('settled_at','')}".strip() if card.get("settled") else "—"
+            iid = self.tree_zwroty.insert("", tk.END, values=(
+                self._REP_STATUS.get(status, status), rep, card.get("date", ""), days, pos_txt,
+                f"{got} / {need}", f"{cost:.2f} zł", settled_txt))
+            self._zwroty_map[iid] = rep
+
+    def _settle_selected_rep(self):
+        sel = self.tree_zwroty.selection()
+        if not sel:
+            return messagebox.showinfo("Rozliczenie", "Zaznacz naprawę na liście.", parent=self)
+        rep = self._zwroty_map.get(sel[0])
+        card = self.repairs.get(rep)
+        if not card:
+            return
+        status, _info = self.eval_rep_card(card)
+        if status == "SETTLED":
+            return messagebox.showinfo("Rozliczenie", f"{rep} jest już rozliczona.", parent=self)
+        if status != "READY":
+            return messagebox.showwarning("Rozliczenie",
+                                          f"{rep}: status {self._REP_STATUS.get(status, status)}. "
+                                          "Rozliczyć można dopiero gdy wszystkie wymagane zwroty się zgadzają (🟢).",
+                                          parent=self)
+        if not self.is_online or not self.demobil_read_at:
+            return messagebox.showwarning("Tryb offline",
+                                          "Rozliczanie wymaga aktualnego odczytu DEMOBIL (połączenie online). "
+                                          "Offline pokazujemy tylko ostatni odczyt z datą.", parent=self)
+        if not messagebox.askyesno("Rozlicz naprawę", f"Rozliczyć naprawę {rep}?\nZostanie zapisane: kto i kiedy.", parent=self):
+            return
+        who = self.current_user or self.get_operator_signature()
+        card["settled"] = True
+        card["settled_by"] = who
+        card["settled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        self.save_repairs_to_cloud(reason=f"rozliczenie naprawy {rep}")
+        self.log_operation("ROZLICZENIE_NAPRAWY", f"{rep} | {who}")
+        self.refresh_zwroty_tab()
+        self.show_toast("Naprawa rozliczona", f"{rep} — {who}", "success")
+
+    # -------------------------------------------------------------------------
+    # Karta zlecenia PV/REP: wydane części, rezerwacje, zwroty, koszt naprawy
+    # -------------------------------------------------------------------------
+    def open_rep_card_dialog(self, prefill_rep: str = None):
+        win = tb.Toplevel(self)
+        win.title("Karta zlecenia PV/REP")
+        win.geometry("720x560")
+        top = tb.Frame(win)
+        top.pack(fill=tk.X, padx=10, pady=10)
+        tb.Label(top, text="Numer REP:").pack(side=tk.LEFT)
+        rep_var = tk.StringVar(value=prefill_rep or "")
+        ent = tb.Entry(top, textvariable=rep_var, width=24, font=("Segoe UI", 11))
+        ent.pack(side=tk.LEFT, padx=6)
+        txt = tk.Text(win, wrap=tk.WORD, font=("Segoe UI", 10))
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        def _show(*_a):
+            rep = rep_var.get().strip().upper()
+            txt.delete("1.0", tk.END)
+            if not rep:
+                return
+            if not rep.startswith("REP"):
+                txt.insert(tk.END, "To nie jest numer REP (musi zaczynać się od „REP”) — to zwykła sprzedaż.\n")
+                return
+            card = self.repairs.get(rep)
+            if not card:
+                txt.insert(tk.END, f"Brak karty naprawy dla {rep} w arkuszu NAPRAWY.\n")
+                return
+            status, info = self.eval_rep_card(card)
+            txt.insert(tk.END, f"NAPRAWA {rep}\nStatus: {self._REP_STATUS.get(status, status)}\n"
+                               f"Data wydania: {card.get('date','')}  |  Pracownik: {card.get('employee','')}\n\n")
+            txt.insert(tk.END, "WYDANE CZĘŚCI:\n")
+            total = 0.0
+            for p in card.get("positions", []):
+                qty = self.get_safe_int(p.get("qty", 0))
+                cost = self.get_safe_float(p.get("cost", 0.0))
+                total += qty * cost
+                txt.insert(tk.END, f"  • {p.get('code','')} — {p.get('name','')}  x{qty}  "
+                                   f"({cost:.2f} zł/szt.)  zwrot: {'TAK' if p.get('return') else 'NIE'}\n")
+            txt.insert(tk.END, f"\nŁĄCZNY KOSZT NAPRAWY: {total:.2f} zł\n\n")
+            det = info.get("positions", [])
+            if det:
+                txt.insert(tk.END, "ZWROTY (dopasowanie z DEMOBIL):\n")
+                for d in det:
+                    txt.insert(tk.END, f"  • {d['code']}: zwrócono {d['got']} z {d['need']} szt.\n")
+                txt.insert(tk.END, "\n")
+            rez = [r for r in (self.reservations_cache or []) if str(r[2]).strip().upper() == rep] if self.reservations_cache else []
+            txt.insert(tk.END, f"REZERWACJE: {len(rez)}\n")
+            for r in rez:
+                txt.insert(tk.END, f"  • {r[0]} x{r[3]} | {r[4]} | {r[6]}\n")
+            if card.get("settled"):
+                txt.insert(tk.END, f"\nROZLICZONO: {card.get('settled_by','')} — {card.get('settled_at','')}\n")
+
+        tb.Button(top, text="Pokaż", command=_show, bootstyle="primary").pack(side=tk.LEFT, padx=4)
+        ent.bind("<Return>", _show)
+        if prefill_rep:
+            _show()
+
+    # -------------------------------------------------------------------------
+    # Karta części — jedno okno: stany, lokalizacje, zamienniki, rezerwacje,
+    # ruchy i historia cen. Otwierana dwuklikiem z list.
+    # -------------------------------------------------------------------------
+    def open_part_card(self, code: str):
+        code = str(code or "").strip().replace(" ", "").upper()
+        info = self.products_db.get(code)
+        if not info:
+            return messagebox.showinfo("Karta części", f"Nie znaleziono części {code}.", parent=self)
+        win = tb.Toplevel(self)
+        win.title(f"Karta części — {code}")
+        win.geometry("640x620")
+        txt = tk.Text(win, wrap=tk.WORD, font=("Segoe UI", 10))
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        st = info.get("stocks", {})
+        txt.insert(tk.END, f"{code} — {info.get('name','')}\n\nSTANY:\n")
+        for w in WAREHOUSES:
+            txt.insert(tk.END, f"  {WAREHOUSES[w]['short']}: {self.get_safe_int(st.get(w, 0))}\n")
+        txt.insert(tk.END, f"\nLOKALIZACJE: {self._format_locations_display(info.get('locations', {})) or '—'}\n")
+        alts = info.get("alts", [])
+        txt.insert(tk.END, f"ZAMIENNIKI: {', '.join(alts) if alts else '—'}\n")
+        rez = [r for r in (self.reservations_cache or []) if str(r[0]).strip().upper() == code] if self.reservations_cache else []
+        txt.insert(tk.END, f"\nREZERWACJE: {len(rez)}\n")
+        for r in rez:
+            txt.insert(tk.END, f"  • PV {r[2]} | x{r[3]} | {r[4]} | {r[6]}\n")
+        moves = []
+        if self.is_online and getattr(self, "ws_historia", None):
+            try:
+                with self.gsheets_lock:
+                    rows = self.gw.get_all_values(self.ws_historia)
+                moves = [r for r in rows[1:] if len(r) > 3 and str(r[3]).strip().upper() == code][-15:]
+            except Exception as e:
+                self.log_error(f"Karta części — ruchy: {e}")
+        txt.insert(tk.END, "\nRUCHY (ostatnie):\n")
+        for r in moves:
+            txt.insert(tk.END, f"  • {r[0]} | {r[1]} | doc {r[2]} | {r[5]} | {r[6]}\n")
+        if not moves:
+            txt.insert(tk.END, "  (brak — wymagane połączenie online)\n")
+        txt.insert(tk.END, "\nHISTORIA CEN:\n")
+        for date, price, source in sqlite_load_price_history(code)[-10:]:
+            txt.insert(tk.END, f"  • {date} | {float(price):.2f} zł | {source}\n")
 
     def build_tab_dashboard(self):
         # 1. Karty KPI
@@ -4710,6 +5131,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Label(row2, text="Dokument PV/REP:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
         self.wyd_pv_ent = tb.Entry(row2, width=22)
         self.wyd_pv_ent.pack(side=tk.LEFT, padx=(0, 12))
+        self.wyd_pv_ent.bind("<KeyRelease>", self._on_wyd_pv_changed)
+        self.wyd_return_var = tk.BooleanVar(value=True)
+        tb.Checkbutton(row2, text="Wymaga zwrotu starej części (REP)", variable=self.wyd_return_var,
+                       bootstyle="info-round-toggle").pack(side=tk.LEFT, padx=8)
 
         tb.Label(row2, text="Dokument FV/REP:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(0, 6))
         self.wyd_fv_ent = tb.Entry(row2, width=22)
@@ -4759,6 +5184,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.tree_wydania.configure(yscrollcommand=sb.set)
         self.tree_wydania.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        self.tree_wydania.bind("<Double-1>", lambda e: self.open_part_card(
+            self.tree_wydania.item(self.tree_wydania.selection()[0], "values")[2]) if self.tree_wydania.selection() else None)
 
         act_bar = tb.Frame(self.tab_wydania, padding=(0, 6))
         act_bar.pack(fill=tk.X)
@@ -4858,6 +5286,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.log_operation("ROZLICZENIE_PROFORMY", f"{doc_id} -> {fv_num}")
         self.show_toast("Rozliczono Proformę", f"Przypisano FV: {fv_num} (zaktualizowano w Google Sheets)", "success")
 
+    def _on_wyd_pv_changed(self, event=None):
+        """Wpisanie numeru zaczynającego się od REP automatycznie zaznacza wymóg zwrotu."""
+        is_rep = self.wyd_pv_ent.get().strip().upper().startswith("REP")
+        self.wyd_return_var.set(is_rep)
+
     def submit_wydanie(self):
         raw_sel = self.search_combo_wyd.get().strip()
         if not raw_sel:
@@ -4871,6 +5304,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.wyd_mag_var.get(), _var_int(self.wyd_qty_var, 1),
             self.wyd_pv_ent.get().strip(), self.wyd_fv_ent.get().strip(),
             self.wyd_proforma_var.get(),
+            return_required=self.wyd_return_var.get(),
         )
 
     def _confirm_large_qty(self, kind: str, code: str, qty: int, stock: int, parent=None) -> bool:
@@ -4886,7 +5320,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def _remanent_in_progress(self) -> bool:
         return bool(self.db.get("settings", {}).get("remanent_w_toku"))
 
-    def _execute_issue(self, raw_code, clean_code, part_info, part_name, mag_name, qty, pv_val, fv_val, is_proforma):
+    def _execute_issue(self, raw_code, clean_code, part_info, part_name, mag_name, qty, pv_val, fv_val, is_proforma, return_required=None):
         if not self._require_write("wydania", "wydania części"):
             return False
         if self._remanent_in_progress():
@@ -4931,6 +5365,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "status": "OCZEKUJE_NA_FV",
             }
             save_local_db(self.db)
+
+        # REP (numer zaczynający się od "REP") = naprawa: karta + domyślny wymóg zwrotu.
+        # Pozycje bez zwrotu (odznaczone) nie trafiają do rozliczeń — nie wiszą jako zaległe.
+        if str(pv_val or "").strip().upper().startswith("REP"):
+            req_return = True if return_required is None else bool(return_required)
+            cost = self.get_safe_float(part_info.get("cost", 0.0)) if part_info else 0.0
+            self._upsert_repair_position(str(pv_val).strip().upper(), clean_code, part_name,
+                                         qty, req_return, cost, now_str)
 
         row_idx = part_info["row_index"] if part_info else -1
         col_idx = WAREHOUSES.get(mag_name, {}).get("sheet_col", -1)
@@ -6147,7 +6589,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.tree_stan.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
 
-        self.tree_stan.bind("<Double-1>", lambda e: self.edit_selected_stan_required())
+        self.tree_stan.bind("<Double-1>", lambda e: self.open_part_card(
+            self.tree_stan.item(self.tree_stan.selection()[0], "values")[0]) if self.tree_stan.selection() else None)
 
     def sort_stan_column(self, col):
         reverse = self.stan_sort_state.get(col, False)
@@ -7287,7 +7730,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.tree_req.heading(c, text=c)
             self.tree_req.column(c, width=w, anchor="w" if c == "Nazwa części" else "center")
         self.tree_req.pack(fill=tk.BOTH, expand=True)
-        self.tree_req.bind("<Double-1>", lambda e: self._edit_req_from_tree())
+        self.tree_req.bind("<Double-1>", lambda e: self.open_part_card(
+            self.tree_req.item(self.tree_req.selection()[0], "values")[0]) if self.tree_req.selection() else None)
 
         r_bar = tb.Frame(right_f)
         r_bar.pack(fill=tk.X, pady=(0, 6))
@@ -7301,6 +7745,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.tree_reorder.heading(c, text=c)
             self.tree_reorder.column(c, width=w, anchor="w" if c == "Nazwa części" else "center")
         self.tree_reorder.pack(fill=tk.BOTH, expand=True)
+        self.tree_reorder.bind("<Double-1>", lambda e: self.open_part_card(
+            self.tree_reorder.item(self.tree_reorder.selection()[0], "values")[0]) if self.tree_reorder.selection() else None)
 
     def _order_selected_reorder(self):
         sel = self.tree_reorder.selection()
@@ -8306,6 +8752,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.ws_dziennik_upr = get_or_create('DZIENNIK_UPRAWNIEŃ', SHEET_SCHEMAS['DZIENNIK_UPRAWNIEŃ'], cols=6)
         self.ws_zamowienia = get_or_create('ZAMOWIENIA', SHEET_SCHEMAS['ZAMOWIENIA'], cols=10)
         self.ws_zwroty = get_or_create('ZWROTY', SHEET_SCHEMAS['ZWROTY'], cols=12)
+        self.ws_naprawy = get_or_create('NAPRAWY', SHEET_SCHEMAS['NAPRAWY'], cols=8)
 
         try:
             header_row = self.gw.retry(self.ws_arkusz1.row_values, 1)

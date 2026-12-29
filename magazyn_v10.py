@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-APP_VERSION = "10.3"
+APP_VERSION = "10.4"
 
 """
 ZINTEGROWANY SYSTEM MAGAZYNOWO-REMANENTOWY & WYCENIARKA
@@ -111,9 +111,9 @@ except ImportError:
 
 # Etykiety / kody kreskowe
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageTk
+    from PIL import Image, ImageDraw, ImageFont, ImageTk, ImageChops
 except ImportError:
-    Image = ImageDraw = ImageFont = ImageTk = None
+    Image = ImageDraw = ImageFont = ImageTk = ImageChops = None
 
 try:
     import barcode
@@ -166,7 +166,67 @@ def _default_label_layout():
         "scale": {k: 100 for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
         "barcode_h": 0,
         "qr_size": 0,
+        "content_rotation": 0,
+        "center_h": False,
+        "center_v": False,
+        "line_spacing": 0,
     }
+
+
+def _label_content_bbox(img):
+    if img is None or ImageChops is None:
+        return None
+    try:
+        background = Image.new("RGB", img.size, "white")
+        return ImageChops.difference(img.convert("RGB"), background).getbbox()
+    except Exception:
+        return None
+
+
+def _postprocess_label_image(img, template):
+    if img is None:
+        return None
+    try:
+        rotation = int(template.get("content_rotation", 0) or 0) % 360
+    except Exception:
+        rotation = 0
+    if rotation not in (0, 90, 180, 270):
+        rotation = 0
+    center_h = bool(template.get("center_h", False))
+    center_v = bool(template.get("center_v", False))
+    if not rotation and not center_h and not center_v:
+        return img
+    bbox = _label_content_bbox(img)
+    if not bbox:
+        return img
+    canvas_w, canvas_h = img.size
+    if rotation:
+        content = img.crop(bbox).rotate(-rotation, expand=True)
+        scale = min(1.0, canvas_w / max(1, content.width), canvas_h / max(1, content.height))
+        if scale < 1.0:
+            resampling = getattr(Image, "Resampling", Image)
+            content = content.resize(
+                (max(1, int(content.width * scale)), max(1, int(content.height * scale))),
+                resampling.LANCZOS)
+        center_x = (bbox[0] + bbox[2]) // 2
+        center_y = (bbox[1] + bbox[3]) // 2
+        x = center_x - content.width // 2
+        y = center_y - content.height // 2
+        if center_h:
+            x = (canvas_w - content.width) // 2
+        if center_v:
+            y = (canvas_h - content.height) // 2
+        x = max(0, min(canvas_w - content.width, x))
+        y = max(0, min(canvas_h - content.height, y))
+        output = Image.new("RGB", img.size, "white")
+        output.paste(content, (x, y))
+        return output
+    content = img.crop(bbox)
+    dx = img.width // 2 - (bbox[0] + bbox[2]) // 2 if center_h else 0
+    dy = img.height // 2 - (bbox[1] + bbox[3]) // 2 if center_v else 0
+    output = Image.new("RGB", img.size, "white")
+    output.paste(content, (bbox[0] + dx, bbox[1] + dy))
+    return output
 
 
 def _default_label_templates():
@@ -461,7 +521,7 @@ def _var_int(var, default=0):
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.3",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.4",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -7058,6 +7118,20 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         var_tmpl = tk.StringVar(value=(templates[0].get("name", "") if templates else ""))
         var_mode = tk.StringVar(value=(templates[0].get("number_mode", "numer") if templates else "numer"))
+        initial_template = dict(_default_label_layout())
+        if templates:
+            initial_template.update(templates[0])
+
+        def _layout_int(template, key, default=0):
+            try:
+                return int(float(template.get(key, default) or default))
+            except Exception:
+                return default
+
+        var_content_rotation = tk.IntVar(value=_layout_int(initial_template, "content_rotation"))
+        var_center_h = tk.BooleanVar(value=bool(initial_template.get("center_h", False)))
+        var_center_v = tk.BooleanVar(value=bool(initial_template.get("center_v", False)))
+        var_line_spacing = tk.IntVar(value=_layout_int(initial_template, "line_spacing"))
 
         var_mag = tk.StringVar(value="MAGAZYN")
         var_part = tk.StringVar(value=nazwa)
@@ -7086,7 +7160,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             combo_tmpl.config(values=new_names)
             if var_tmpl.get() not in new_names and new_names:
                 var_tmpl.set(new_names[0])
-                update_preview()
+            current = next((x for x in self.get_label_templates()
+                            if x.get("name") == var_tmpl.get()), None)
+            if current:
+                load_layout_vars(current)
+            update_preview()
         tb.Button(top_bar, text="Kreator szablonów...", command=open_kreator,
                   bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
         tb.Button(top_bar, text="Drukarka...", command=self.open_label_printer_settings,
@@ -7095,10 +7173,17 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(top_bar, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=4)
 
-        preview_frame = tb.LabelFrame(win, text="Podgląd na żywo (Taśma DK-22212 62 mm)", padding=8)
+        preview_frame = tb.LabelFrame(win, text="Podgląd wydruku na żywo (Taśma DK-22212 62 mm)", padding=8)
         preview_frame.pack(fill=tk.X, padx=15, pady=8)
         canvas = tk.Canvas(preview_frame, width=860, height=320, bg="#333333", highlightthickness=1)
         canvas.pack()
+
+        def load_layout_vars(template):
+            rotation = _layout_int(template, "content_rotation")
+            var_content_rotation.set(rotation if rotation in (0, 90, 180, 270) else 0)
+            var_center_h.set(bool(template.get("center_h", False)))
+            var_center_v.set(bool(template.get("center_v", False)))
+            var_line_spacing.set(max(0, _layout_int(template, "line_spacing")))
 
         def _build_template():
             t = next((x for x in self.get_label_templates() if x.get("name") == var_tmpl.get()), None) or {}
@@ -7129,6 +7214,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         pass
                 pos[key] = [bx, by_]
             t["pos"] = pos
+            t["content_rotation"] = int(var_content_rotation.get()) % 360
+            t["center_h"] = bool(var_center_h.get())
+            t["center_v"] = bool(var_center_v.get())
+            t["line_spacing"] = max(0, _var_int(var_line_spacing, 0))
             if var_part.get().strip():
                 t["show_name"] = True
             if var_loc.get().strip():
@@ -7151,6 +7240,21 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             canvas.delete("all")
             canvas.create_image(430, 160, image=tk_img, anchor="center")
 
+        layout_bar = tb.Frame(win)
+        layout_bar.pack(fill=tk.X, padx=15, pady=(0, 6))
+        tb.Label(layout_bar, text="Obrót treści:").pack(side=tk.LEFT)
+        rotation_combo = tb.Combobox(layout_bar, textvariable=var_content_rotation,
+                                     values=[0, 90, 180, 270], state="readonly", width=6)
+        rotation_combo.pack(side=tk.LEFT, padx=4)
+        rotation_combo.bind("<<ComboboxSelected>>", update_preview)
+        tb.Label(layout_bar, text="Odstęp wierszy [px]:").pack(side=tk.LEFT, padx=(10, 4))
+        tb.Spinbox(layout_bar, from_=0, to=500, increment=5, textvariable=var_line_spacing,
+                   width=6, command=update_preview).pack(side=tk.LEFT, padx=4)
+        tb.Checkbutton(layout_bar, text="Wyśrodkuj w poziomie", variable=var_center_h,
+                       command=update_preview).pack(side=tk.LEFT, padx=4)
+        tb.Checkbutton(layout_bar, text="Wyśrodkuj w pionie", variable=var_center_v,
+                       command=update_preview).pack(side=tk.LEFT, padx=4)
+
         ctrl = tb.Frame(win, padding=10)
         ctrl.pack(fill=tk.BOTH, expand=True, padx=15)
 
@@ -7169,6 +7273,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             t = next((x for x in self.get_label_templates() if x.get("name") == var_tmpl.get()), None)
             if t:
                 var_mode.set(t.get("number_mode", "numer"))
+                load_layout_vars(t)
+                update_preview()
         combo_tmpl.bind("<<ComboboxSelected>>", on_tmpl)
 
         right_c = tb.LabelFrame(ctrl, text="Pozycjonowanie X / Y (px)", padding=8)
@@ -12404,8 +12510,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         printer_name, info = self._label_printer_info(QPrinterInfo)
         printed = 0
         for image in images:
-            rotated = image.rotate(-90, expand=True)
-            target_h_mm = max(35.0, rotated.height * 25.4 / 300.0)
+            print_image = image
+            target_h_mm = max(35.0, print_image.height * 25.4 / 300.0)
             printer = QPrinter(info, QPrinter.PrinterMode.ScreenResolution)
             printer.setPrinterName(printer_name)
             printer.setResolution(300)
@@ -12425,7 +12531,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 rect = printer.pageLayout().paintRectPixels(printer.resolution())
                 if rect.width() <= 0 or rect.height() <= 0:
                     raise RuntimeError("Sterownik drukarki zwrócił pusty obszar druku.")
-                qimage = self._pil_to_label_qimage(QtGui, rotated)
+                qimage = self._pil_to_label_qimage(QtGui, print_image)
                 scaled = qimage.scaled(
                     int(rect.width()), int(rect.height()),
                     QtCore.Qt.AspectRatioMode.KeepAspectRatio,
@@ -12503,6 +12609,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         align = t.get("text_align", "center")
         if align not in ("left", "center", "right"):
             align = "center"
+        try:
+            line_spacing = max(0, int(float(t.get("line_spacing", 0) or 0)))
+        except Exception:
+            line_spacing = 0
         margin = 40
 
         def _pos(key):
@@ -12631,7 +12741,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             else:
                 x = text_left + (text_area_w - w_px) // 2 + dx
             draw.text((x, by + dy), txt, fill="black", font=fnt)
-            return by + h_px + max(6, int(h_px * 0.28))
+            spacing = line_spacing if line_spacing > 0 else max(6, int(h_px * 0.28))
+            return by + h_px + spacing
 
         y = 30
         is_badge = True
@@ -12690,7 +12801,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             qr_side = max(60, min(width - 80, qr_side))
             self._paste_qr_on_label(img, kod, loc_txt, zamiennik=zamiennik,
                                     size=qr_side, ox=qdx, oy=qdy)
-        return img
+        img = img.rotate(-90, expand=True)
+        return _postprocess_label_image(img, t)
     def _paste_barcode(self, img, code, box):
         x0, y0, tw, th = box
         try:
@@ -12911,6 +13023,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "show_location": tk.BooleanVar(value=True), "show_qr": tk.BooleanVar(value=True),
             "badge_text": tk.StringVar(),
             "text_align": tk.StringVar(value="center"),
+            "content_rotation": tk.IntVar(value=0),
+            "center_h": tk.BooleanVar(value=False),
+            "center_v": tk.BooleanVar(value=False),
+            "line_spacing": tk.IntVar(value=0),
             "barcode_h": tk.IntVar(value=0), "qr_size": tk.IntVar(value=0),
         }
         for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
@@ -12935,6 +13051,17 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             vars_["show_qr"].set(bool(t.get("show_qr", True)))
             vars_["badge_text"].set(t.get("badge_text", "") or "")
             vars_["text_align"].set(t.get("text_align", "center"))
+            try:
+                rotation = int(t.get("content_rotation", 0) or 0)
+                vars_["content_rotation"].set(rotation if rotation in (0, 90, 180, 270) else 0)
+            except Exception:
+                vars_["content_rotation"].set(0)
+            vars_["center_h"].set(bool(t.get("center_h", False)))
+            vars_["center_v"].set(bool(t.get("center_v", False)))
+            try:
+                vars_["line_spacing"].set(max(0, int(float(t.get("line_spacing", 0) or 0))))
+            except Exception:
+                vars_["line_spacing"].set(0)
             try:
                 vars_["barcode_h"].set(int(float(t.get("barcode_h", 0) or 0)))
                 vars_["qr_size"].set(int(float(t.get("qr_size", 0) or 0)))
@@ -12970,6 +13097,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "show_qr": vars_["show_qr"].get(),
                 "badge_text": vars_["badge_text"].get().strip(),
                 "text_align": vars_["text_align"].get(),
+                "content_rotation": int(vars_["content_rotation"].get()) % 360,
+                "center_h": bool(vars_["center_h"].get()),
+                "center_v": bool(vars_["center_v"].get()),
+                "line_spacing": max(0, min(500, _var_int(vars_["line_spacing"], 0))),
                 "barcode_h": max(0, min(400, _var_int(vars_["barcode_h"], 0))),
                 "qr_size": max(0, min(400, _var_int(vars_["qr_size"], 0))),
                 "pos": {k: [max(-250, min(250, _var_int(vars_[f"pos_{k}_x"], 0))),
@@ -13016,9 +13147,20 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         for txt, val in (("Do lewej", "left"), ("Do środka", "center"), ("Do prawej", "right")):
             tb.Radiobutton(row9, text=txt, value=val, variable=vars_["text_align"]).pack(side=tk.LEFT, padx=4)
         grid_row(9, "Wyrównanie tekstu:", row9)
-        grid_row(10, "Wysokość kodu kresk. [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
+        grid_row(10, "Obrót treści [°]:", tb.Combobox(
+            f, textvariable=vars_["content_rotation"], values=[0, 90, 180, 270],
+            state="readonly", width=8))
+        grid_row(11, "Odstęp między wierszami [px] (0 = auto):", tb.Spinbox(
+            f, from_=0, to=500, increment=5, textvariable=vars_["line_spacing"], width=8))
+        center_row = tb.Frame(f)
+        tb.Checkbutton(center_row, text="Wyśrodkuj w poziomie",
+                       variable=vars_["center_h"]).pack(side=tk.LEFT, padx=4)
+        tb.Checkbutton(center_row, text="Wyśrodkuj w pionie",
+                       variable=vars_["center_v"]).pack(side=tk.LEFT, padx=4)
+        grid_row(12, "Wyśrodkowanie treści:", center_row)
+        grid_row(13, "Wysokość kodu kresk. [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
                                                                           textvariable=vars_["barcode_h"], width=8))
-        grid_row(11, "Rozmiar QR [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
+        grid_row(14, "Rozmiar QR [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
                                                                 textvariable=vars_["qr_size"], width=8))
 
         pos_frame = tb.Labelframe(ed_inner, text=" Przesuwanie elementów (px: X = w bok, Y = w dół) ", padding=6)
@@ -13053,7 +13195,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                   command=reset_scales, bootstyle="secondary-outline").grid(row=len(elems) + 1, column=3,
                                                                             sticky="we", pady=4)
 
-        prev_frame = tb.Labelframe(vpan, text=" Podgląd (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
+        prev_frame = tb.Labelframe(vpan, text=" Podgląd wydruku (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
         vpan.add(prev_frame, weight=2)
         prev_lbl = tb.Label(prev_frame, text="(brak podglądu)", anchor="center")
         prev_lbl.pack(fill=tk.BOTH, expand=True)

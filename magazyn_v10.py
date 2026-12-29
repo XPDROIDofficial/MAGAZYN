@@ -12820,7 +12820,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             content_rotation = 0
         if content_rotation not in (0, 90, 180, 270):
             content_rotation = 0
-        img = img.rotate(-content_rotation, expand=True)
+        total_rotation = (-90 - content_rotation) % 360
+        img = img.rotate(total_rotation, expand=True)
         img = _postprocess_label_image(img, t)
         img.info["label_content_rotation"] = content_rotation
         return img

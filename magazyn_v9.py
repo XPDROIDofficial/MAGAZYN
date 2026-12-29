@@ -1859,6 +1859,17 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 pass
         self.update_status(f"{title}: {message}")
 
+    def notify_conflict(self, title: str, message: str):
+        """Jawne powiadomienie o konflikcie synchronizacji — operacja NIE została
+        zapisana w chmurze i czeka na decyzję. Pyta, czy otworzyć okno konfliktów."""
+        try:
+            open_win = messagebox.askyesno(title, message + "\n\nOtworzyć okno konfliktów?",
+                                           icon="warning", parent=self)
+            if open_win:
+                self.open_conflicts_window()
+        except Exception:
+            self.show_toast(title, message, "warning", duration=8000)
+
     def build_menu(self):
         menubar = tk.Menu(self)
 
@@ -2014,10 +2025,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.show_toast("Auto-odświeżanie", f"Automatyczne odświeżanie: {state_lbl}", "info")
 
     def on_employee_changed(self, event=None):
+        """Przełącznik pracownika na górnym pasku = realna zmiana sesji (jak
+        logowanie PIN-em): zmienia current_user, rolę i uprawnienia (RBAC),
+        a nie tylko etykietę operatora w logach."""
         emp = self.active_employee_var.get()
+        user = (self.users or {}).get(emp)
+        if not user or not self._account_active(user):
+            self.active_employee_var.set(self.current_user or PRACOWNICY[0])
+            messagebox.showwarning("Zmiana pracownika",
+                                   f"Użytkownik „{emp}” nie istnieje lub konto jest nieaktywne/wygasłe.",
+                                   parent=self)
+            return
+        self.current_user = emp
+        self.current_role = user.get("role", "gosc")
+        self.blind_mode = bool(get_role_def(self.current_role).get("force_blind"))
+        self.db["auth"] = {"user": emp, "role": self.current_role}
         self.db.setdefault("settings", {})["active_employee"] = emp
         save_local_db(self.db)
-        self.show_toast("Operator dokumentów", f"Aktywny pracownik: {emp}", "info", duration=1800)
+        self.apply_permissions()
+        self.show_toast("Zmiana pracownika", f"Sesja: {emp} — {role_label(self.current_role)}", "info", duration=2500)
 
     # =========================================================================
     # KONTROLA DOSTĘPU: UŻYTKOWNICY, ROLE, LOGOWANIE PIN, ZAKŁADKI
@@ -2860,12 +2886,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             cloud_val = self._cloud_increment_counter(f"COUNTER-{prefix}")
             if cloud_val is not None:
                 return f"{prefix}-{cloud_val:05d}"
-            key = f"{prefix}-CONT"
+            # Offline: numer z sufiksem stanowiska — gwarantuje unikalność
+            # (nie koliduje z numerami chmurowymi ani z drugim stanowiskiem),
+            # dzięki czemu _sheet_has_doc nie uzna dokumentu za duplikat.
+            key = f"{prefix}-CONT-{self.get_clean_hostname()}"
             current_cnt = counters.get(key, 0) + 1
             counters[key] = current_cnt
             self.db["daily_counters"] = counters
             save_local_db(self.db)
-            return f"{prefix}-{current_cnt:05d}"
+            return f"{prefix}-{self.get_clean_hostname()}-C{current_cnt:05d}"
         today_str = datetime.now().strftime("%Y%m%d")
         host = self.get_clean_hostname()
         key = f"{prefix}-{host}-{today_str}"
@@ -4390,15 +4419,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 try:
                     self._apply_cloud_issue(op)
                     self._ui_after(0, self.load_recent_wydania_tree)
+                    self._ui_after(0, lambda: self.show_toast(
+                        "Wydanie zapisane", f"Dokument {doc_id} ({raw_code} x{qty})", "success"))
                 except CloudConflict:
-                    pass
+                    self._ui_after(0, lambda: self.notify_conflict(
+                        "Konflikt stanu — wydanie NIE zapisane w chmurze",
+                        f"Dokument {doc_id} ({raw_code} x{qty}): stan w chmurze różni się od oczekiwanego. "
+                        "Lokalna zmiana pozostała, operacja czeka na decyzję w konfliktach."))
                 except Exception as e:
                     self._queue_offline(op)
                     self.log_error(f"Wydanie -> kolejka offline: {e}")
+                    self._ui_after(0, lambda: self.show_toast(
+                        "Zapisano lokalnie", f"{doc_id} oczekuje na synchronizację z chmurą.", "warning", duration=4000))
             threading.Thread(target=_cloud_issue, daemon=True).start()
         else:
             self._queue_offline(op)
             save_local_db(self.db)
+            self.show_toast("Zapisano lokalnie (offline)", f"Dokument {doc_id} ({raw_code} x{qty}) — synchronizacja po połączeniu.",
+                            "info", duration=4000)
 
         self.tree_wydania.insert("", 0, values=(doc_id, now_str, raw_code, part_name, pv_val, fv_val, qty, mag_name, "PROFORMA" if is_proforma else "ZATWIERDZONE"))
         self.search_combo_wyd.set("")
@@ -4408,7 +4446,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.wyd_proforma_var.set(False)
         self.refresh_stan_magazynowy()
         self.refresh_dashboard()
-        self.show_toast("Wydanie zapisane", f"Dokument {doc_id} ({raw_code} x{qty})", "success")
 
         if self.continuous_scan_var.get():
             self._ui_after(50, lambda: (self.search_combo_wyd.focus_set(), self.search_combo_wyd.set("")))
@@ -5262,15 +5299,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             def _cloud_in():
                 try:
                     self._apply_cloud_receipt(op)
+                    self._ui_after(0, lambda: self.show_toast(
+                        "Przyjęcie zapisane", f"{doc_id}: +{qty} szt. na {mag_name}", "success"))
                 except CloudConflict:
-                    pass
+                    self._ui_after(0, lambda: self.notify_conflict(
+                        "Konflikt stanu — przyjęcie NIE zapisane w chmurze",
+                        f"Dokument {doc_id} ({clean_code} +{qty}): stan w chmurze różni się od oczekiwanego. "
+                        "Lokalna zmiana pozostała, operacja czeka na decyzję w konfliktach."))
                 except Exception as e:
                     self._queue_offline(op)
                     self.log_error(f"Przyjęcie -> kolejka offline: {e}")
+                    self._ui_after(0, lambda: self.show_toast(
+                        "Zapisano lokalnie", f"{doc_id} oczekuje na synchronizację z chmurą.", "warning", duration=4000))
             threading.Thread(target=_cloud_in, daemon=True).start()
         else:
             self._queue_offline(op)
             save_local_db(self.db)
+            self.show_toast("Zapisano lokalnie (offline)", f"{doc_id}: +{qty} szt. na {mag_name} — synchronizacja po połączeniu.",
+                            "info", duration=4000)
 
         pv_repair = (self.prz_repair_var.get() or "").strip() if hasattr(self, "prz_repair_var") else ""
         if pv_repair:
@@ -5282,7 +5328,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.refresh_stan_magazynowy()
         self.populate_transfers()
         self.refresh_dashboard()
-        self.show_toast("Przyjęcie zapisane", f"{doc_id}: +{qty} szt. na {mag_name}", "success")
 
         if self.continuous_scan_var.get():
             self._ui_after(50, lambda: (self.search_combo_prz.focus_set(), self.search_combo_prz.set("")))
@@ -7918,21 +7963,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             save_local_db(self.db)
         raise CloudConflict(f"Konflikt wartości: oczekiwano {expected}, w chmurze {actual}")
 
-    def _find_row_by_code(self, code: str) -> int:
+    def _find_row_by_code(self, code: str, strict: bool = False) -> int:
         """Znajduje bieżący numer wiersza części w Arkusz1 po KOD (kolumna A).
         Odporny na usunięcie/sortowanie/wstawienie wierszy — kolejka offline nie
-        polega na zapisanym row_idx."""
+        polega na zapisanym row_idx. strict=True: błąd sieci rzuca wyjątek
+        (zamiast zwracać -1), dzięki czemu operacja NIE jest uznawana za wykonaną."""
         if not self.ws_arkusz1 or not code:
             return -1
         target = str(code).strip().replace(" ", "").upper()
         try:
             with self.gsheets_lock:
                 rows = self.gw.get_all_values(self.ws_arkusz1)
-            for i, r in enumerate(rows[1:], start=2):
-                if r and str(r[0]).strip().replace(" ", "").upper() == target:
-                    return i
         except Exception as e:
             self.log_error(f"_find_row_by_code({code}): {e}")
+            if strict:
+                raise
+            return -1
+        for i, r in enumerate(rows[1:], start=2):
+            if r and str(r[0]).strip().replace(" ", "").upper() == target:
+                return i
         return -1
 
     def _sheet_has_doc(self, ws, doc_id: str) -> bool:
@@ -7949,53 +7998,89 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.log_error(f"_sheet_has_doc({doc_id}): {e}")
         return False
 
+    def _save_cloud_progress(self, op: dict):
+        """Zapisuje flagi postępu operacji chmurowej (op["_cloud"]). Op jest
+        współdzielonym obiektem z kolejki offline, więc mutacja + zapis lokalny
+        gwarantują, że retry pominie kroki już wykonane w chmurze (brak
+        podwójnego odejmowania/dodawania stanu)."""
+        with _DB_LOCK:
+            save_local_db(self.db)
+
     def _apply_cloud_issue(self, op: dict) -> bool:
         with self.gsheets_lock:
             issue_data = op["issue_data"]
             doc_id = str(issue_data[0]) if issue_data else ""
-            if self._sheet_has_doc(self.ws_wydania, doc_id):
+            flags = op.setdefault("_cloud", {})
+            if flags.get("doc") or self._sheet_has_doc(self.ws_wydania, doc_id):
+                # Dokument w chmurze => cała operacja wykonana (kolejność kroków:
+                # stan -> dokument), więc nic nie powtarzamy.
+                flags["stock"] = True
+                flags["doc"] = True
                 return True
-            new_stock_str = "niewpisana"
             qty = op.get("qty", 1)
             code = op.get("code") or (str(issue_data[2]) if len(issue_data) > 2 else "")
-            row_idx = self._find_row_by_code(code) if code else -1
-            col_idx = op.get("col_idx", -1)
-            if row_idx > 0 and col_idx > 0 and str(op.get("mag_name", "")).lower() != "niewpisana":
-                cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                if op.get("expected") is not None and cur != op["expected"]:
-                    self._record_conflict(op, op["expected"], cur)
-                new_val = cur - qty
-                self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
-                self.gw.update_cell(self.ws_arkusz1, row_idx, 7, datetime.now().strftime("%Y-%m-%d %H:%M"))
-                new_stock_str = str(new_val)
-                op["row_idx"] = row_idx
-            self.gw.append_row(self.ws_wydania, issue_data)
-            d = issue_data
-            self.record_historia_operacji("WYDANIE", d[0], d[2], d[3], op.get("mag_name", ""), f"-{qty}", new_stock_str)
+            new_stock_str = "niewpisana"
+            if not flags.get("stock"):
+                # strict=True: błąd sieci przerywa operację — dokument NIE zostanie
+                # dopisany bez zmiany stanu, a op zostanie w kolejce do retry.
+                row_idx = self._find_row_by_code(code, strict=True) if code else -1
+                col_idx = op.get("col_idx", -1)
+                if row_idx > 0 and col_idx > 0 and str(op.get("mag_name", "")).lower() != "niewpisana":
+                    cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                    if op.get("expected") is not None and cur != op["expected"]:
+                        self._record_conflict(op, op["expected"], cur)
+                    new_val = cur - qty
+                    self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
+                    self.gw.update_cell(self.ws_arkusz1, row_idx, 7, datetime.now().strftime("%Y-%m-%d %H:%M"))
+                    new_stock_str = str(new_val)
+                    op["row_idx"] = row_idx
+                flags["stock"] = True
+                flags["stock_value"] = new_stock_str
+                self._save_cloud_progress(op)
+            else:
+                new_stock_str = flags.get("stock_value", "niewpisana")
+            if not flags.get("doc"):
+                self.gw.append_row(self.ws_wydania, issue_data)
+                flags["doc"] = True
+                self._save_cloud_progress(op)
+                d = issue_data
+                self.record_historia_operacji("WYDANIE", d[0], d[2], d[3], op.get("mag_name", ""), f"-{qty}", new_stock_str)
         return True
 
     def _apply_cloud_receipt(self, op: dict) -> bool:
         with self.gsheets_lock:
             issue_data = op["issue_data"]
             doc_id = str(issue_data[0]) if issue_data else ""
-            if self._sheet_has_doc(self.ws_przyjecia, doc_id):
+            flags = op.setdefault("_cloud", {})
+            if flags.get("doc") or self._sheet_has_doc(self.ws_przyjecia, doc_id):
+                flags["stock"] = True
+                flags["doc"] = True
                 return True
             qty = op.get("qty", 1)
             code = op.get("code") or (str(issue_data[2]) if len(issue_data) > 2 else "")
-            row_idx = self._find_row_by_code(code) if code else -1
-            col_idx = op.get("col_idx", -1)
             new_val = qty
-            if row_idx > 0 and col_idx > 0:
-                cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                if op.get("expected") is not None and cur != op["expected"]:
-                    self._record_conflict(op, op["expected"], cur)
-                new_val = cur + qty
-                self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
-                self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
-                op["row_idx"] = row_idx
-            self.gw.append_row(self.ws_przyjecia, issue_data)
-            d = issue_data
-            self.record_historia_operacji("PRZYJĘCIE", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", str(new_val))
+            if not flags.get("stock"):
+                row_idx = self._find_row_by_code(code, strict=True) if code else -1
+                col_idx = op.get("col_idx", -1)
+                if row_idx > 0 and col_idx > 0:
+                    cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                    if op.get("expected") is not None and cur != op["expected"]:
+                        self._record_conflict(op, op["expected"], cur)
+                    new_val = cur + qty
+                    self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
+                    self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
+                    op["row_idx"] = row_idx
+                flags["stock"] = True
+                flags["stock_value"] = str(new_val)
+                self._save_cloud_progress(op)
+            else:
+                new_val = flags.get("stock_value", new_val)
+            if not flags.get("doc"):
+                self.gw.append_row(self.ws_przyjecia, issue_data)
+                flags["doc"] = True
+                self._save_cloud_progress(op)
+                d = issue_data
+                self.record_historia_operacji("PRZYJĘCIE", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", str(new_val))
         return True
 
     def _apply_cloud_transfer(self, op: dict) -> bool:

@@ -9740,8 +9740,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 col_idx = op.get("col_idx", -1)
                 if row_idx > 0 and col_idx > 0:
                     cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                    if op.get("expected") is not None and cur != op["expected"]:
-                        self._record_conflict(op, op["expected"], cur)
                     new_val = cur + qty
                     self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
                     self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
@@ -9777,8 +9775,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 col_idx = op.get("col_idx", -1)
                 if row_idx > 0 and col_idx > 0:
                     cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                    if op.get("expected") is not None and cur != op["expected"]:
-                        self._record_conflict(op, op["expected"], cur)
                     self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
                     self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
                     op["row_idx"] = row_idx
@@ -13222,13 +13218,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             elements.append((qr_img, "qr"))
 
         gap = line_spacing if line_spacing > 0 else 8
+        section_gap = max(20, gap + 12)
         packed = []
         row = []
         row_width = 0
         row_height = 0
         y = margin
 
-        def flush_row():
+        def flush_row(extra_gap=0):
             nonlocal row, row_width, row_height, y
             if not row:
                 return
@@ -13245,18 +13242,20 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 py = max(0, y + dy)
                 packed.append((element, px, py))
                 x += element.width + gap
-            y += row_height + gap
+            y += row_height + gap + extra_gap
             row = []
             row_width = 0
             row_height = 0
 
+        previous_pkey = None
         for element, pkey in elements:
             if row:
                 flush_row()
             row.append((element, pkey))
             row_width = element.width
             row_height = element.height
-            flush_row()
+            flush_row(extra_gap=section_gap if previous_pkey is not None and pkey != previous_pkey else 0)
+            previous_pkey = pkey
         bottom = max((py + element.height for element, _px, py in packed), default=margin)
         pack_height = max(300, int(math.ceil(bottom + margin)))
         try:

@@ -13248,10 +13248,36 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         row_width = 0
         row_height = 0
         y = margin
+        swap_axis = rotation in (90, 270)
+        if rotation == 180:
+            elements.reverse()
 
         def flush_row(extra_gap=0):
             nonlocal row, row_width, row_height, y
             if not row:
+                return
+            if swap_axis:
+                band_h = row_height
+                x = printable_width - margin if rotation == 90 else margin
+                for element, pkey in row:
+                    if rotation == 90:
+                        x -= element.width
+                    dx, dy = _pos(pkey)
+                    if align == "left":
+                        ey = y if rotation == 90 else y + band_h - element.height
+                    elif align == "right":
+                        ey = y + band_h - element.height if rotation == 90 else y
+                    else:
+                        ey = y + (band_h - element.height) // 2
+                    max_x = max(margin, printable_width - margin - element.width)
+                    px = max(margin, min(max_x, x + dx))
+                    py = max(0, ey + dy)
+                    packed.append((element, px, py))
+                    x += -gap if rotation == 90 else element.width + gap
+                y += band_h + gap + extra_gap
+                row = []
+                row_width = 0
+                row_height = 0
                 return
             if align == "left":
                 x = margin
@@ -13273,13 +13299,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         previous_pkey = None
         for element, pkey in elements:
-            if row:
-                flush_row()
-            row.append((element, pkey))
-            row_width = element.width
-            row_height = element.height
-            flush_row(extra_gap=section_gap if previous_pkey is not None and pkey != previous_pkey else 0)
+            extra = section_gap if previous_pkey is not None and pkey != previous_pkey else 0
+            if swap_axis:
+                if row and row_width + element.width > content_width:
+                    flush_row(extra_gap=extra)
+                    extra = 0
+                row.append((element, pkey))
+                row_width += element.width + gap
+                row_height = max(row_height, element.height)
+            else:
+                if row:
+                    flush_row()
+                row.append((element, pkey))
+                row_width = element.width
+                row_height = element.height
+                flush_row(extra_gap=extra)
             previous_pkey = pkey
+        if row:
+            flush_row()
         bottom = max((py + element.height for element, _px, py in packed), default=margin)
         pack_height = max(300, int(math.ceil(bottom + margin)))
         try:

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-APP_VERSION = "10.2"
+APP_VERSION = "10.3"
 
 """
 ZINTEGROWANY SYSTEM MAGAZYNOWO-REMANENTOWY & WYCENIARKA
@@ -461,7 +461,7 @@ def _var_int(var, default=0):
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.2",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.3",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -1920,6 +1920,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         settings_menu.add_command(label="Ustawienia Wyceniarki (Mnożniki / Próg / E-mail)", command=self.open_pricer_settings)
         settings_menu.add_command(label="Szablony wiadomości Panasonic...", command=self.open_panasonic_templates)
         settings_menu.add_command(label="Marże na grupy części...", command=self.open_margin_groups_editor)
+        settings_menu.add_command(label="Drukarka etykiet Brother (bez okna wydruku)...", command=self.open_label_printer_settings)
         settings_menu.add_separator()
         settings_menu.add_command(label="Kopie zapasowe (częstotliwość / folder / przywracanie)...", command=self.open_backup_manager)
         settings_menu.add_separator()
@@ -7088,6 +7089,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 update_preview()
         tb.Button(top_bar, text="Kreator szablonów...", command=open_kreator,
                   bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
+        tb.Button(top_bar, text="Drukarka...", command=self.open_label_printer_settings,
+                  bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
         tb.Label(top_bar, text="Treść:").pack(side=tk.LEFT, padx=(16, 0))
         for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(top_bar, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=4)
@@ -7176,17 +7179,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             tk.Scale(right_c, from_=-150, to=150, orient=tk.HORIZONTAL, variable=offsets[ky], length=110, command=update_preview).grid(row=idx, column=2, padx=4)
 
         def save_and_print():
+            if not state.get("pil_image"):
+                return messagebox.showwarning("Drukowanie", "Najpierw wygeneruj podgląd etykiety.", parent=win)
             out_dir = os.path.join(os.getcwd(), "etykiety")
             os.makedirs(out_dir, exist_ok=True)
             out_path = os.path.join(out_dir, f"etykieta_{re.sub(r'[^A-Za-z0-9_-]', '_', kod)}.png")
             state["pil_image"].save(out_path, dpi=(300, 300))
             try:
-                os.startfile(out_path, "print")
-                self.show_toast("Drukowanie", f"Wysłano etykietę {kod} do drukarki.", "success")
-            except Exception:
-                messagebox.showinfo("Zapisano etykietę", f"Zapisano w:\n{out_path}", parent=win)
+                self.print_label_images_direct([state["pil_image"]])
+                self.show_toast("Drukowanie", f"Wysłano etykietę {kod} bezpośrednio do drukarki.", "success")
+            except Exception as exc:
+                self.log_error(f"Bezpośredni druk etykiety {kod}: {exc}")
+                messagebox.showerror(
+                    "Bezpośredni druk",
+                    f"Nie udało się wysłać etykiety do drukarki:\n{exc}\n\nPNG zapisano: {out_path}",
+                    parent=win)
 
-        tb.Button(win, text="Drukuj na Brother QL-600 / Zapisz PNG (./etykiety/)", command=save_and_print, bootstyle="success").pack(pady=10)
+        tb.Button(win, text="Drukuj bezpośrednio na Brother QL-600 / Zapisz PNG (./etykiety/)", command=save_and_print, bootstyle="success").pack(pady=10)
         update_preview()
 
     # =========================================================================
@@ -12334,6 +12343,155 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # ETYKIETY — DRUK WIELU NARAZ
     # =========================================================================
 
+    def _label_qt_modules(self):
+        try:
+            from PySide6 import QtCore, QtGui, QtWidgets
+            from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
+        except ImportError as exc:
+            raise RuntimeError(
+                "Bezpośredni druk wymaga PySide6. Zainstaluj: pip install PySide6"
+            ) from exc
+        if QtWidgets.QApplication.instance() is None:
+            self._label_qt_app = QtWidgets.QApplication([])
+        return QtCore, QtGui, QPrinter, QPrinterInfo
+
+    def _label_printer_info(self, QPrinterInfo):
+        names = list(QPrinterInfo.availablePrinterNames())
+        configured = str(self.db.get("settings", {}).get("label_printer", "") or "").strip()
+        printer_name = configured or next(
+            (name for name in names if "QL-600" in name.upper() or "BROTHER" in name.upper()), "")
+        if not printer_name:
+            raise RuntimeError(
+                "Nie wykryto Brother QL-600. Wybierz drukarkę w Ustawienia → Drukarka etykiet.")
+        info = QPrinterInfo.printerInfo(printer_name)
+        if info.isNull():
+            raise RuntimeError(f"Drukarka „{printer_name}” jest niedostępna na tym stanowisku.")
+        return printer_name, info
+
+    def _label_page_size(self, info, QtCore, QtGui, target_h_mm):
+        candidates = []
+        for page_size in info.supportedPageSizes():
+            try:
+                size_mm = page_size.size(QtGui.QPageSize.Unit.Millimeter)
+                if 58.0 <= size_mm.width() <= 64.0:
+                    candidates.append((page_size, size_mm))
+            except Exception:
+                continue
+        if candidates:
+            named = [item for item in candidates
+                     if "62" in item[0].name() and "100" not in item[0].name()
+                     and "29" not in item[0].name()]
+            pool = named or candidates
+            return min(pool, key=lambda item: abs(item[1].height() - target_h_mm))[0]
+        return QtGui.QPageSize(
+            QtCore.QSizeF(62.0, target_h_mm),
+            QtGui.QPageSize.Unit.Millimeter, "",
+            QtGui.QPageSize.SizeMatchPolicy.FuzzyMatch)
+
+    def _pil_to_label_qimage(self, QtGui, image):
+        rgb = image.convert("RGB")
+        width, height = rgb.size
+        data = rgb.tobytes("raw", "RGB")
+        qimage = QtGui.QImage(data, width, height, width * 3,
+                              QtGui.QImage.Format.Format_RGB888)
+        return qimage.copy()
+
+    def print_label_images_direct(self, images):
+        """Drukuje bez QPrintDialog; każda etykieta ma własny format taśby 62 mm."""
+        if not images:
+            return 0
+        QtCore, QtGui, QPrinter, QPrinterInfo = self._label_qt_modules()
+        printer_name, info = self._label_printer_info(QPrinterInfo)
+        printed = 0
+        for image in images:
+            rotated = image.rotate(-90, expand=True)
+            target_h_mm = max(35.0, rotated.height * 25.4 / 300.0)
+            printer = QPrinter(info, QPrinter.PrinterMode.ScreenResolution)
+            printer.setPrinterName(printer_name)
+            printer.setResolution(300)
+            printer.setPageSize(self._label_page_size(info, QtCore, QtGui, target_h_mm))
+            printer.setPageOrientation(QtGui.QPageLayout.Orientation.Portrait)
+            printer.setPageMargins(
+                QtCore.QMarginsF(0.0, 0.0, 0.0, 0.0),
+                QtGui.QPageLayout.Unit.Millimeter)
+            try:
+                printer.setFullPage(True)
+            except Exception:
+                pass
+            painter = QtGui.QPainter()
+            if not painter.begin(printer):
+                raise RuntimeError(f"Nie można otworzyć zadania drukowania dla „{printer_name}”.")
+            try:
+                rect = printer.pageLayout().paintRectPixels(printer.resolution())
+                if rect.width() <= 0 or rect.height() <= 0:
+                    raise RuntimeError("Sterownik drukarki zwrócił pusty obszar druku.")
+                qimage = self._pil_to_label_qimage(QtGui, rotated)
+                scaled = qimage.scaled(
+                    int(rect.width()), int(rect.height()),
+                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                    QtCore.Qt.TransformationMode.SmoothTransformation)
+                x = int(rect.x() + (rect.width() - scaled.width()) / 2)
+                y = int(rect.y() + (rect.height() - scaled.height()) / 2)
+                painter.fillRect(rect, QtGui.QColor("white"))
+                painter.drawImage(x, y, scaled)
+            finally:
+                painter.end()
+            printed += 1
+        return printed
+
+    def open_label_printer_settings(self):
+        settings = self.db.setdefault("settings", {})
+        discovery_error = ""
+        try:
+            _QtCore, _QtGui, _QPrinter, QPrinterInfo = self._label_qt_modules()
+            names = list(QPrinterInfo.availablePrinterNames())
+        except Exception as exc:
+            names = []
+            discovery_error = str(exc)
+        current = str(settings.get("label_printer", "") or "").strip()
+        if current and current not in names:
+            names.insert(0, current)
+
+        win = tb.Toplevel(self)
+        win.title("Drukarka etykiet Brother — druk bez okna Windows")
+        win.geometry("620x300")
+        win.grab_set()
+        tb.Label(win, text=discovery_error or
+                 "Wybierz drukarkę Brother QL-600 zainstalowaną w systemie.",
+                 bootstyle="secondary", wraplength=580, justify=tk.LEFT).pack(
+                     anchor="w", padx=14, pady=(14, 6))
+        tb.Label(win, text="Nazwa drukarki:").pack(anchor="w", padx=14)
+        var_name = tk.StringVar(value=current)
+        tb.Combobox(win, textvariable=var_name, values=names, state="normal", width=52).pack(
+            fill=tk.X, padx=14, pady=6)
+        tb.Label(win, text="Druk odbywa się przez QPrinter bez QPrintDialog — bez okna „Dopasuj do rozmiaru”.",
+                 bootstyle="info", wraplength=580, justify=tk.LEFT).pack(
+                     anchor="w", padx=14, pady=6)
+
+        def _save():
+            settings["label_printer"] = var_name.get().strip()
+            save_local_db(self.db)
+            win.destroy()
+            self.show_toast("Drukarka etykiet", "Ustawienia zapisane lokalnie na tym stanowisku.", "success")
+
+        def _test():
+            try:
+                image = self._render_label_image(
+                    "TEST-001", "Test drukarki", "STOK", "A-01", zamiennik="")
+                if image is None:
+                    raise RuntimeError("Brak Pillow — nie można wygenerować etykiety testowej.")
+                self.print_label_images_direct([image])
+                messagebox.showinfo("Test druku", "Zadanie wysłane bezpośrednio do drukarki.", parent=win)
+            except Exception as exc:
+                self.log_error(f"Test drukarki etykiet: {exc}")
+                messagebox.showerror("Test druku", str(exc), parent=win)
+
+        buttons = tb.Frame(win)
+        buttons.pack(pady=12)
+        tb.Button(buttons, text="Zapisz", command=_save, bootstyle="success").pack(side=tk.LEFT, padx=6)
+        tb.Button(buttons, text="Test druku", command=_test, bootstyle="info-outline").pack(side=tk.LEFT, padx=6)
+        tb.Button(buttons, text="Anuluj", command=win.destroy, bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
+
     def _render_label_image(self, kod, nazwa, mag_txt, loc_txt, template=None, zamiennik=""):
         if Image is None:
             return None
@@ -12588,8 +12746,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         combo_tmpl.bind("<<ComboboxSelected>>", on_tmpl)
         on_tmpl()
 
-        tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Wysokość taśmy stała (62 mm), "
-                            "szerokość etykiety dynamiczna — dopasowana do treści. "
+        tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Druk bezpośredni przez QPrinter — bez okna Windows. "
+                            "Wysokość taśmy stała (62 mm), szerokość etykiety dynamiczna — dopasowana do treści. "
                             "Kod kreskowy podąża za wybraną treścią "
                             "(Oba = kod części + mniejszy kod zamiennika). QR zawiera zamiennik."),
                  bootstyle="secondary", wraplength=730, justify=tk.LEFT).pack(anchor="w", padx=14, pady=(2, 4))
@@ -12612,7 +12770,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 t["barcode_mode"] = "zamienny"
             elif mode == "numer":
                 t["barcode_mode"] = "numer"
-            done = 0
+            images = []
             for idx in lst.curselection() or range(lst.size()):
                 kod, nazwa, _loc = items[idx]
                 clean = kod.replace(" ", "").upper()
@@ -12623,21 +12781,19 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                                template=t, zamiennik=info.get("zamiennik", ""))
                 if img is None:
                     break
+                images.append(img)
                 safe = re.sub(r'[^A-Za-z0-9_-]', '_', kod)
                 out_path = os.path.join(out_dir, f"etykieta_{safe}_{short}.png")
                 img.save(out_path, dpi=(300, 300))
-                try:
-                    win32_print = os.startfile
-                except AttributeError:
-                    win32_print = None
-                if win32_print:
-                    try:
-                        win32_print(out_path, "print")
-                        done += 1
-                    except Exception as e:
-                        self.log_error(f"Etykieta print {kod}: {e}")
-                else:
-                    done += 1
+            if not images:
+                return messagebox.showwarning(
+                    tr("labels.multi"), "Nie wygenerowano etykiet do druku.", parent=win)
+
+            try:
+                done = self.print_label_images_direct(images)
+            except Exception as exc:
+                self.log_error(f"Bezpośredni druk wielu etykiet: {exc}")
+                return messagebox.showerror("Bezpośredni druk", str(exc), parent=win)
             self.show_toast(tr("labels.multi"), tr("labels.done", n=done))
             win.destroy()
 
@@ -13012,13 +13168,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             path = os.path.join(out_dir, "etykieta_probna.png")
             img.save(path, dpi=(300, 300))
             try:
-                os.startfile(path, "print")
-            except Exception:
-                try:
-                    os.startfile(path)
-                except Exception as e:
-                    self.log_error(f"Wydruk próbny etykiety: {e}")
-            self.log_operation("ETYKIETA_PROBNA", f"szablon: {t.get('name', '')}")
+                self.print_label_images_direct([img])
+            except Exception as exc:
+                self.log_error(f"Wydruk próbny etykiety: {exc}")
+                messagebox.showerror(
+                    "Wydruk próbny",
+                    f"Nie udało się wysłać etykiety do drukarki:\n{exc}\n\nPNG zapisano: {path}",
+                    parent=win)
+            else:
+                self.log_operation("ETYKIETA_PROBNA", f"szablon: {t.get('name', '')}")
 
         btns = tb.Frame(left)
         btns.pack(fill=tk.X, pady=4)

@@ -12688,27 +12688,38 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception:
             pass
 
-        left = tb.Frame(win)
-        left.pack(side=tk.LEFT, fill=tk.Y, padx=(12, 4), pady=12)
+        # Przesuwne przegrody jak dynamiczne okna: lista ↔ ustawienia/podgląd,
+        # a w prawym panelu ustawienia ↔ podgląd. Podgląd jest nad zapisem/drukiem.
+        hpan = ttk.PanedWindow(win, orient=tk.HORIZONTAL)
+        hpan.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+        left = tb.Frame(hpan)
+        right = tb.Frame(hpan)
+        hpan.add(left, weight=0)
+        hpan.add(right, weight=1)
+
         tb.Label(left, text="Szablony:", font=("Segoe UI", 10, "bold")).pack(anchor="w")
         lb = tk.Listbox(left, width=30, height=20)
         lb.pack(fill=tk.Y, expand=True, pady=4)
 
-        right = tb.Frame(win)
-        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(4, 12), pady=12)
+        save_bar = tb.Frame(right)
+        save_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(6, 0))
+        vpan = ttk.PanedWindow(right, orient=tk.VERTICAL)
+        vpan.pack(fill=tk.BOTH, expand=True)
 
-        editor_wrap = tb.Labelframe(right, text=" Ustawienia szablonu ", padding=4)
-        editor_wrap.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 10))
+        editor_wrap = tb.Labelframe(vpan, text=" Ustawienia szablonu ", padding=4)
+        vpan.add(editor_wrap, weight=3)
 
         ed_canvas = tk.Canvas(editor_wrap, highlightthickness=0, width=470)
         ed_vsb = tb.Scrollbar(editor_wrap, orient="vertical", command=ed_canvas.yview)
+        ed_hsb = tb.Scrollbar(editor_wrap, orient="horizontal", command=ed_canvas.xview)
         ed_inner = tb.Frame(ed_canvas)
         ed_inner.bind("<Configure>",
                       lambda _e: ed_canvas.configure(scrollregion=ed_canvas.bbox("all")))
         ed_canvas.create_window((0, 0), window=ed_inner, anchor="nw")
-        ed_canvas.configure(yscrollcommand=ed_vsb.set)
-        ed_canvas.pack(side=tk.LEFT, fill=tk.Y, expand=True)
+        ed_canvas.configure(yscrollcommand=ed_vsb.set, xscrollcommand=ed_hsb.set)
+        ed_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         ed_vsb.pack(side=tk.RIGHT, fill=tk.Y)
+        ed_hsb.pack(side=tk.BOTTOM, fill=tk.X)
 
         def _ed_wheel(event):
             try:
@@ -12886,8 +12897,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                   command=reset_scales, bootstyle="secondary-outline").grid(row=len(elems) + 1, column=3,
                                                                             sticky="we", pady=4)
 
-        prev_frame = tb.Labelframe(right, text=" Podgląd (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
-        prev_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, pady=6)
+        prev_frame = tb.Labelframe(vpan, text=" Podgląd (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
+        vpan.add(prev_frame, weight=2)
         prev_lbl = tb.Label(prev_frame, text="(brak podglądu)", anchor="center")
         prev_lbl.pack(fill=tk.BOTH, expand=True)
         self._lbl_preview_photo = None
@@ -13016,8 +13027,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                 ("Przywróć wbudowane", reset_builtin, "warning-outline")):
             tb.Button(btns, text=txt, command=cmd, bootstyle=style).pack(fill=tk.X, pady=2)
 
-        save_bar = tb.Frame(win)
-        save_bar.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=8)
         tb.Button(save_bar, text="Zapisz szablony (wszystkie stanowiska)", command=save_all,
                   bootstyle="success").pack(side=tk.LEFT, padx=6)
         tb.Button(save_bar, text="Wydruk próbny", command=print_sample,

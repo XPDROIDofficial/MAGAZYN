@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-APP_VERSION = "10.8"
+APP_VERSION = "10.9"
 
 """
 ZINTEGROWANY SYSTEM MAGAZYNOWO-REMANENTOWY & WYCENIARKA
@@ -176,6 +176,7 @@ def _default_label_layout():
         "center_h": False,
         "center_v": False,
         "line_spacing": 0,
+        "manual_length_mm": 0,
     }
 
 
@@ -518,7 +519,7 @@ def _label_content_rotation(value):
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.8",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.9",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -1402,7 +1403,13 @@ def get_default_db_structure():
         "error_log": [],
         "label_queue": [],
         "orders": [],
+        "orders_dirty": False,
+        "orders_dirty_ids": [],
+        "orders_changes": {},
         "repairs": {},
+        "repairs_dirty": False,
+        "repairs_dirty_ids": [],
+        "repairs_changes": {},
         "users": {},
         "auth": {"user": "", "role": ""},
         "user_hidden_tabs": {},
@@ -2271,21 +2278,70 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.db["orders"] = self.orders
             save_local_db(self.db)
 
+    def _dirty_record_ids(self, kind: str) -> set:
+        raw = self.db.get(f"{kind}_dirty_ids", [])
+        ids = {str(x).strip() for x in raw if x is not None and str(x).strip()} if isinstance(raw, list) else set()
+        if not ids:
+            changes = self.db.get(f"{kind}_changes", {})
+            if isinstance(changes, dict):
+                ids = {str(k).strip() for k in changes if str(k).strip()}
+        return ids
+
+    def _set_dirty_record_ids(self, kind: str, ids: set):
+        values = sorted(str(x) for x in ids if str(x).strip())
+        self.db[f"{kind}_dirty_ids"] = values
+        self.db[f"{kind}_dirty"] = bool(values)
+        save_local_db(self.db)
+
+    def _mark_order_change(self, order: dict, fields, received_delta: int = 0, is_new: bool = False):
+        oid = str(order.get("id", "")).strip()
+        if not oid:
+            return
+        changes = self.db.setdefault("orders_changes", {})
+        if not isinstance(changes, dict):
+            changes = {}
+            self.db["orders_changes"] = changes
+        item = changes.setdefault(oid, {"fields": [], "received_delta": 0, "is_new": False})
+        item["fields"] = sorted(set(item.get("fields", [])) | set(fields))
+        item["received_delta"] = self.get_safe_int(item.get("received_delta", 0)) + int(received_delta or 0)
+        item["is_new"] = bool(item.get("is_new") or is_new)
+        ids = self._dirty_record_ids("orders")
+        ids.add(oid)
+        self._set_dirty_record_ids("orders", ids)
+        save_local_db(self.db)
+
+    def _clear_order_change(self, oid: str):
+        changes = self.db.get("orders_changes", {})
+        if isinstance(changes, dict):
+            changes.pop(str(oid), None)
+        ids = self._dirty_record_ids("orders")
+        ids.discard(str(oid))
+        self._set_dirty_record_ids("orders", ids)
+
+    def _order_from_row(self, row) -> dict:
+        r = list(row or [])
+        g = lambda i: str(r[i]).strip() if len(r) > i else ""
+        return {
+            "id": g(0), "date": g(1), "code": g(2).replace(" ", "").upper(), "name": g(3),
+            "qty_ordered": self.get_safe_int(g(4)), "qty_received": self.get_safe_int(g(5)),
+            "status": g(6), "pv": g(7), "note": g(8), "created_by": g(9),
+        }
+
     def load_orders_from_cloud(self):
         if not (self.is_online and self.ws_zamowienia):
             return
         try:
             rows = self.gw.get_all_values(self.ws_zamowienia)
-            orders = []
-            for r in rows[1:]:
-                if not r or not str(r[0]).strip():
-                    continue
-                g = lambda i: str(r[i]).strip() if len(r) > i else ""
-                orders.append({
-                    "id": g(0), "date": g(1), "code": g(2).replace(" ", "").upper(), "name": g(3),
-                    "qty_ordered": self.get_safe_int(g(4)), "qty_received": self.get_safe_int(g(5)),
-                    "status": g(6), "pv": g(7), "note": g(8), "created_by": g(9),
-                })
+            remote_orders = [self._order_from_row(r) for r in rows[1:] if r and str(r[0]).strip()]
+            dirty_ids = self._dirty_record_ids("orders")
+            if not dirty_ids and self.db.get("orders_dirty"):
+                dirty_ids = {str(o.get("id", "")) for o in self.orders if str(o.get("id", "")).strip()}
+            local_by_id = {str(o.get("id", "")): o for o in self.orders}
+            remote_ids = {str(o.get("id", "")) for o in remote_orders}
+            orders = [local_by_id.get(str(o.get("id", "")), o) if str(o.get("id", "")) in dirty_ids else o
+                      for o in remote_orders]
+            orders.extend(o for oid, o in local_by_id.items()
+                          if oid in dirty_ids and oid not in remote_ids)
             self.orders = orders
             self.save_orders_local()
             self._ui_after(0, self.refresh_reorder_table)
@@ -2298,46 +2354,85 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 o.get("qty_ordered", 0), o.get("qty_received", 0), self._order_status(o),
                 o.get("pv", ""), o.get("note", ""), o.get("created_by", "")]
 
+    def _merged_order_values(self, remote_row, order: dict, change: dict) -> list:
+        local_vals = self._orders_row_values(order)
+        vals = list(remote_row or [])
+        vals += [""] * max(0, 10 - len(vals))
+        fields = set((change or {}).get("fields", [])) or {
+            "id", "date", "code", "name", "qty_ordered", "qty_received", "status", "pv", "note", "created_by"
+        }
+        columns = {"id": 0, "date": 1, "code": 2, "name": 3, "qty_ordered": 4,
+                   "qty_received": 5, "status": 6, "pv": 7, "note": 8, "created_by": 9}
+        is_new = bool((change or {}).get("is_new"))
+        delta = self.get_safe_int((change or {}).get("received_delta", 0))
+        for field, idx in columns.items():
+            if field not in fields:
+                continue
+            if field == "qty_received" and delta and not is_new:
+                ordered = self.get_safe_int(vals[4])
+                current = self.get_safe_int(vals[5])
+                vals[idx] = min(ordered, current + delta) if ordered > 0 else current + delta
+            else:
+                vals[idx] = local_vals[idx]
+        vals[6] = self._order_status(self._order_from_row(vals))
+        return vals
+
     def push_order_to_cloud(self, oid: str) -> bool:
-        """Upsert JEDNEGO zamówienia po ID (update wiersza lub append).
-        Nie nadpisuje całego arkusza — zamówienia innych stanowisk zostają."""
+        """Wysyła tylko zmienione pole zamówienia na bieżący wiersz chmury."""
+        oid = str(oid).strip()
         if not (self.is_online and self.ws_zamowienia):
-            self.db["orders_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("orders")
+            ids.add(oid)
+            self._set_dirty_record_ids("orders", ids)
             return False
-        order = next((o for o in self.orders if str(o.get("id", "")) == str(oid)), None)
+        order = next((o for o in self.orders if str(o.get("id", "")) == oid), None)
         if order is None:
             return False
         try:
             with self.gsheets_lock:
                 rows = self.gw.get_all_values(self.ws_zamowienia)
-            target = next((i for i, r in enumerate(rows, start=1)
-                           if i > 1 and r and str(r[0]).strip() == str(oid)), None)
-            vals = self._orders_row_values(order)
-            if target:
-                self.gw.update_ranges(self.ws_zamowienia,
-                                      [{"range": f"A{target}:J{target}", "values": [vals]}],
-                                      value_input_option="RAW")
-            else:
-                self.gw.append_row(self.ws_zamowienia, vals)
+                target = next((i for i, r in enumerate(rows, start=1)
+                               if i > 1 and r and str(r[0]).strip() == oid), None)
+                changes = self.db.get("orders_changes", {})
+                change = changes.get(oid, {}) if isinstance(changes, dict) else {}
+                vals = (self._merged_order_values(rows[target - 1], order, change) if target
+                        else self._orders_row_values(order))
+                if target:
+                    self.gw.update_ranges(self.ws_zamowienia,
+                                          [{"range": f"A{target}:J{target}", "values": [vals]}],
+                                          value_input_option="RAW")
+                else:
+                    self.gw.append_row(self.ws_zamowienia, vals)
+                order.clear()
+                order.update(self._order_from_row(vals))
+                self.save_orders_local()
+                self._clear_order_change(oid)
             return True
         except Exception as e:
-            self.db["orders_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("orders")
+            ids.add(oid)
+            self._set_dirty_record_ids("orders", ids)
             self.log_error(f"Zapis zamówienia {oid}: {e}")
             return False
 
     def push_all_orders_to_cloud(self) -> bool:
+        ids = self._dirty_record_ids("orders")
+        if not ids and self.db.get("orders_dirty"):
+            ids = {str(o.get("id", "")) for o in self.orders if str(o.get("id", "")).strip()}
+        if not ids:
+            self.db["orders_dirty"] = False
+            save_local_db(self.db)
+            return True
         ok = True
-        for o in list(self.orders):
-            ok = self.push_order_to_cloud(o.get("id", "")) and ok
-        if ok:
+        for oid in sorted(ids):
+            ok = self.push_order_to_cloud(oid) and ok
+        if not self._dirty_record_ids("orders"):
             self.db["orders_dirty"] = False
             save_local_db(self.db)
         return ok
 
     def save_orders_to_cloud(self, reason=""):
-        """Zgodność wsteczna: wysyłka wszystkich lokalnych zamówień pojedynczo."""
+        """Wysyła wyłącznie zamówienia oznaczone jako niezsynchronizowane."""
         return self.push_all_orders_to_cloud()
 
     def create_order(self, code: str, name: str, qty: int, pv: str = "", note: str = ""):
@@ -2352,7 +2447,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "created_by": self.current_user or self.get_operator_signature(),
         }
         self.orders.append(order)
-        self.save_orders_to_cloud(reason="nowe zamówienie")
+        self._mark_order_change(order, ["id", "date", "code", "name", "qty_ordered", "qty_received",
+                                        "status", "pv", "note", "created_by"], is_new=True)
+        self.save_orders_local()
+        self.push_order_to_cloud(order["id"])
         self.log_operation("ZAMOWIENIE", f"{order['id']} | {code} x{qty}")
         self.refresh_reorder_table()
         self.show_toast("Zamówienie utworzone", f"{order['id']}: {code} x{qty} (W DRODZE)", "success")
@@ -2398,7 +2496,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self._queue_offline(op)
         order["qty_received"] = self.get_safe_int(order.get("qty_received", 0)) + qty
         order["status"] = self._order_status(order)
-        self.save_orders_to_cloud(reason=f"dostawa do {order['id']}")
+        self._mark_order_change(order, ["qty_received", "status"], received_delta=qty)
+        self.save_orders_local()
+        self.push_order_to_cloud(order["id"])
         self.log_operation("DOSTAWA_ZAMOWIENIA", f"{order['id']} | {code} +{qty} ({order['status']})")
         self.refresh_stan_magazynowy()
         self.refresh_reorder_table()
@@ -3751,24 +3851,109 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.db["repairs"] = self.repairs
             save_local_db(self.db)
 
+    def _repair_from_row(self, row) -> dict:
+        r = list(row or [])
+        g = lambda i: str(r[i]).strip() if len(r) > i else ""
+        try:
+            positions = json.loads(g(3)) if g(3) else []
+        except Exception:
+            positions = []
+        if not isinstance(positions, list):
+            positions = []
+        return {"rep": g(0).upper(), "date": g(1), "employee": g(2), "positions": positions,
+                "settled": g(4).upper() in ("TAK", "TRUE", "1", "YES"), "settled_by": g(5),
+                "settled_at": g(6), "note": g(7)}
+
+    def _mark_repair_change(self, rep: str, fields, position_delta: dict = None,
+                            settlement: dict = None, is_new: bool = False):
+        rep = str(rep or "").strip().upper()
+        if not rep:
+            return
+        changes = self.db.setdefault("repairs_changes", {})
+        if not isinstance(changes, dict):
+            changes = {}
+            self.db["repairs_changes"] = changes
+        item = changes.setdefault(rep, {"fields": [], "position_deltas": [], "is_new": False})
+        item["fields"] = sorted(set(item.get("fields", [])) | set(fields))
+        if position_delta:
+            item.setdefault("position_deltas", []).append(dict(position_delta))
+        if settlement:
+            item.update(dict(settlement))
+        item["is_new"] = bool(item.get("is_new") or is_new)
+        ids = self._dirty_record_ids("repairs")
+        ids.add(rep)
+        self._set_dirty_record_ids("repairs", ids)
+        save_local_db(self.db)
+
+    def _clear_repair_change(self, rep: str):
+        changes = self.db.get("repairs_changes", {})
+        if isinstance(changes, dict):
+            changes.pop(str(rep).upper(), None)
+        ids = self._dirty_record_ids("repairs")
+        ids.discard(str(rep).upper())
+        self._set_dirty_record_ids("repairs", ids)
+
+    def _merged_repair_card(self, remote_card: dict, local_card: dict, change: dict) -> dict:
+        change = change or {}
+        if not remote_card:
+            return local_card
+        merged = dict(remote_card)
+        merged["positions"] = [dict(p) for p in remote_card.get("positions", [])]
+        fields = set((change or {}).get("fields", []))
+        deltas = list((change or {}).get("position_deltas", []))
+        if deltas:
+            for delta in deltas:
+                code = str(delta.get("code", "")).replace(" ", "").upper()
+                delta_qty = self.get_safe_int(delta.get("qty", 0))
+                match = next((p for p in merged["positions"]
+                              if str(p.get("code", "")).replace(" ", "").upper() == code), None)
+                if match is None:
+                    if delta_qty > 0:
+                        merged["positions"].append({
+                            "code": code, "name": delta.get("name", ""), "qty": delta_qty,
+                            "return": bool(delta.get("return")), "cost": self.get_safe_float(delta.get("cost", 0.0)),
+                        })
+                    continue
+                new_qty = self.get_safe_int(match.get("qty", 0)) + delta_qty
+                if new_qty <= 0:
+                    merged["positions"].remove(match)
+                else:
+                    match["qty"] = new_qty
+                    if delta_qty > 0:
+                        match["name"] = delta.get("name", match.get("name", ""))
+                        match["return"] = bool(match.get("return")) or bool(delta.get("return"))
+                        match["cost"] = self.get_safe_float(delta.get("cost", match.get("cost", 0.0)))
+        elif "positions" in fields:
+            merged["positions"] = [dict(p) for p in local_card.get("positions", [])]
+        for field in ("date", "employee", "note"):
+            if field in fields:
+                merged[field] = local_card.get(field, "")
+        if "settled" in fields or "settled" in change:
+            merged["settled"] = bool(change.get("settled", local_card.get("settled", False)))
+            merged["settled_by"] = change.get("settled_by", local_card.get("settled_by", ""))
+            merged["settled_at"] = change.get("settled_at", local_card.get("settled_at", ""))
+        return merged
+
     def load_repairs_from_cloud(self):
         if not (self.is_online and self.ws_naprawy):
             return
         try:
             rows = self.gw.get_all_values(self.ws_naprawy)
+            remote_cards = [self._repair_from_row(r) for r in rows[1:] if r and str(r[0]).strip()]
+            dirty_ids = self._dirty_record_ids("repairs")
+            if not dirty_ids and self.db.get("repairs_dirty"):
+                dirty_ids = {str(r).upper() for r in self.repairs if str(r).strip()}
+            dirty_norms = {self._norm_rep(rep) for rep in dirty_ids}
+            local_by_norm = {self._norm_rep(rep): (rep, card) for rep, card in self.repairs.items()}
+            remote_norms = {self._norm_rep(c["rep"]) for c in remote_cards}
             repairs = {}
-            for r in rows[1:]:
-                if not r or not str(r[0]).strip():
-                    continue
-                g = lambda i: str(r[i]).strip() if len(r) > i else ""
-                rep = g(0).upper()
-                try:
-                    positions = json.loads(g(3)) if g(3) else []
-                except Exception:
-                    positions = []
-                repairs[rep] = {"rep": rep, "date": g(1), "employee": g(2), "positions": positions,
-                                "settled": g(4).upper() in ("TAK", "TRUE", "1", "YES"),
-                                "settled_by": g(5), "settled_at": g(6), "note": g(7)}
+            for card in remote_cards:
+                norm = self._norm_rep(card["rep"])
+                local_entry = local_by_norm.get(norm)
+                repairs[card["rep"]] = local_entry[1] if norm in dirty_norms and local_entry else card
+            for norm, (key, card) in local_by_norm.items():
+                if norm in dirty_norms and norm not in remote_norms:
+                    repairs[key] = card
             self.repairs = repairs
             self.save_repairs_local()
             self._ui_after(0, self.refresh_zwroty_tab)
@@ -3782,78 +3967,108 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 c.get("settled_at", ""), c.get("note", "")]
 
     def push_repair_to_cloud(self, rep: str) -> bool:
-        """Upsert JEDNEJ karty REP po numerze REP (update wiersza lub append).
-        Nie nadpisuje całego arkusza — karty innych stanowisk zostają nietknięte."""
+        """Scala zmiany karty z bieżącym wierszem NAPRAWY zamiast nadpisywać cache."""
+        rep = str(rep or "").strip().upper()
         if not (self.is_online and self.ws_naprawy):
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("repairs")
+            ids.add(rep)
+            self._set_dirty_record_ids("repairs", ids)
             return False
-        card = self.repairs.get(rep)
+        card_key = next((key for key in self.repairs if self._norm_rep(key) == self._norm_rep(rep)), rep)
+        card = self.repairs.get(card_key)
         if card is None:
             return False
+        rep = str(card.get("rep", rep)).strip().upper()
         try:
             with self.gsheets_lock:
                 rows = self.gw.get_all_values(self.ws_naprawy)
-            target = next((i for i, r in enumerate(rows, start=1)
-                           if i > 1 and r and str(r[0]).strip().upper() == rep), None)
-            vals = self._repairs_row_values(card)
-            if target:
-                self.gw.update_ranges(self.ws_naprawy,
-                                      [{"range": f"A{target}:H{target}", "values": [vals]}],
-                                      value_input_option="RAW")
-            else:
-                self.gw.append_row(self.ws_naprawy, vals)
+                target = next((i for i, r in enumerate(rows, start=1)
+                               if i > 1 and r and self._norm_rep(r[0]) == self._norm_rep(rep)), None)
+                remote_card = self._repair_from_row(rows[target - 1]) if target else None
+                changes = self.db.get("repairs_changes", {})
+                change = changes.get(rep, {}) if isinstance(changes, dict) else {}
+                if not change:
+                    change = {"fields": ["date", "employee", "positions", "settled", "settled_by", "settled_at", "note"]}
+                merged = self._merged_repair_card(remote_card, card, change) if remote_card else card
+                vals = self._repairs_row_values(merged)
+                if target:
+                    self.gw.update_ranges(self.ws_naprawy,
+                                          [{"range": f"A{target}:H{target}", "values": [vals]}],
+                                          value_input_option="RAW")
+                else:
+                    self.gw.append_row(self.ws_naprawy, vals)
+                self.repairs[card_key] = merged
+                self.save_repairs_local()
+                self._clear_repair_change(rep)
             return True
         except Exception as e:
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("repairs")
+            ids.add(rep)
+            self._set_dirty_record_ids("repairs", ids)
             self.log_error(f"Zapis karty NAPRAWY {rep}: {e}")
             return False
 
     def push_all_repairs_to_cloud(self) -> bool:
-        """Wysyła lokalne karty pojedynczo (upsert po REP). Bezpieczne przy wielu stanowiskach."""
+        ids = self._dirty_record_ids("repairs")
+        if not ids and self.db.get("repairs_dirty"):
+            ids = {str(r).upper() for r in self.repairs if str(r).strip()}
+        if not ids:
+            self.db["repairs_dirty"] = False
+            save_local_db(self.db)
+            return True
         ok = True
-        for rep in list(self.repairs.keys()):
+        for rep in sorted(ids):
             ok = self.push_repair_to_cloud(rep) and ok
-        if ok:
+        if not self._dirty_record_ids("repairs"):
             self.db["repairs_dirty"] = False
             save_local_db(self.db)
         return ok
 
     def save_repairs_to_cloud(self, reason=""):
-        """Zgodność wsteczna: zapis pojedynczej zmienionej karty (reason opcjonalny)."""
+        """Wysyła wyłącznie karty oznaczone jako niezsynchronizowane."""
         return self.push_all_repairs_to_cloud()
 
     def _upsert_repair_position(self, rep: str, code: str, name: str, qty: int,
                                 req_return: bool, cost: float, date: str):
         """Dopisuje/łączy pozycję wydanej części w karcie naprawy REP."""
-        card = self.repairs.get(rep)
+        rep = str(rep or "").strip().upper()
+        card = self._find_repair_card(rep)
+        is_new = card is None
+        reopened = False
         if card is None:
             card = {"rep": rep, "date": date, "employee": self.current_user or "",
                     "positions": [], "settled": False, "settled_by": "", "settled_at": "", "note": ""}
             self.repairs[rep] = card
         elif card.get("settled") and req_return:
-            # Nowe wydanie do tej samej REP po rozliczeniu = nowy cykl naprawy;
-            # rozliczenie DEMOBIL-owe nadal nie jest cofane samo z siebie.
+            reopened = True
             card["settled"] = False
             card["settled_by"] = ""
             card["settled_at"] = ""
             self.log_operation("NAPRAWA_REOTWARCIE", f"{rep} — nowa pozycja po rozliczeniu")
+        clean_code = str(code or "").replace(" ", "").upper()
         for p in card["positions"]:
-            if str(p.get("code", "")).upper() == code:
+            if str(p.get("code", "")).replace(" ", "").upper() == clean_code:
                 p["qty"] = self.get_safe_int(p.get("qty", 0)) + qty
                 p["return"] = bool(p.get("return")) or req_return
                 p["cost"] = cost
                 break
         else:
-            card["positions"].append({"code": code, "name": name, "qty": qty,
+            card["positions"].append({"code": clean_code, "name": name, "qty": qty,
                                       "return": bool(req_return), "cost": cost})
+        fields = ["positions"]
+        settlement = None
+        if reopened:
+            fields += ["settled", "settled_by", "settled_at"]
+            settlement = {"settled": False, "settled_by": "", "settled_at": ""}
+        self._mark_repair_change(
+            card["rep"], fields,
+            position_delta={"code": clean_code, "name": name, "qty": qty,
+                            "return": bool(req_return), "cost": cost},
+            settlement=settlement, is_new=is_new,
+        )
         self.save_repairs_local()
         if self.is_online and self.ws_naprawy:
-            threading.Thread(target=self.push_repair_to_cloud, args=(rep,), daemon=True).start()
-        else:
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
+            threading.Thread(target=self.push_repair_to_cloud, args=(card["rep"],), daemon=True).start()
 
     @staticmethod
     def _norm_rep(value) -> str:
@@ -3877,26 +4092,26 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def _undo_repair_position(self, pv_val: str, code: str, qty: int):
         """Cofnięcie wydania REP: koryguje/usuwa pozycję w karcie naprawy, żeby
         naprawa nie czekała na zwrot po cofniętym wydaniu."""
-        rep = str(pv_val or "").strip()
+        rep = re.split(r"\s+\[PONAD STAN:", str(pv_val or ""), maxsplit=1)[0].strip()
         if not rep:
             return
         card = self._find_repair_card(rep)
         if not card:
             return
+        clean_code = str(code or "").replace(" ", "").upper()
+        qty = max(1, self.get_safe_int(qty) or 1)
         for p in list(card.get("positions", [])):
-            if str(p.get("code", "")).replace(" ", "").upper() == code:
+            if str(p.get("code", "")).replace(" ", "").upper() == clean_code:
                 p["qty"] = self.get_safe_int(p.get("qty", 0)) - qty
                 if p["qty"] <= 0:
                     card["positions"].remove(p)
                 break
-        if not card.get("positions"):
-            self.repairs.pop(card["rep"], None)
+        card["positions"] = list(card.get("positions", []))
+        self._mark_repair_change(card["rep"], ["positions"],
+                                 position_delta={"code": clean_code, "qty": -qty})
         self.save_repairs_local()
         if self.is_online and self.ws_naprawy:
             threading.Thread(target=self.push_repair_to_cloud, args=(card["rep"],), daemon=True).start()
-        else:
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
         self.refresh_zwroty_tab()
 
     def _load_demobil_returns(self) -> list:
@@ -4341,7 +4556,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.refresh_reorder_table()
 
     def mag_action_issue(self):
-        if not self._require_write("wydania", "wydania części (Magazynier)"):
+        if not self._require_perm("issue", "wydania części (Magazynier)", tab_key="wydania"):
             return
         code, info = self._mag_part()
         if not info:
@@ -4356,6 +4571,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showwarning("Wydaj", f"Za mały stan na {mag}: {cur} szt., próba wydania {qty}.", parent=self)
         if not self._confirm_large_qty("Wydanie", code, qty, cur):
             return
+        stocks_before = dict(info["stocks"])
         pv_val = self.mag_pv_var.get().strip()
         is_rep = pv_val.upper().startswith("REP") or self.mag_is_rep_var.get()
         req_return = bool(self.mag_return_var.get()) if is_rep else False
@@ -4367,7 +4583,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
               "issue_data": [doc_id, now_str, code, name, pv_val, "", qty, mag],
               "stanowisko": self.get_operator_signature(), "expected": cur}
         self._queue_op_id(op)
-        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": dict(info["stocks"]), "code": code})
+        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": stocks_before, "code": code, "pv": pv_val})
         if is_rep:
             cost = self.get_safe_float(info.get("cost", 0.0))
             self._upsert_repair_position(pv_val.upper(), code, name, qty, req_return, cost, now_str)
@@ -4375,7 +4591,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self._mag_after_action(code)
 
     def mag_action_receive(self):
-        if not self._require_write("przyjecia", "przyjęcia części (Magazynier)"):
+        if not self._require_perm("receive", "przyjęcia części (Magazynier)", tab_key="przyjecia"):
             return
         code, info = self._mag_part()
         if not info:
@@ -4385,6 +4601,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if qty <= 0:
             return
         cur = self.get_safe_int(info["stocks"].get(mag, 0))
+        stocks_before = dict(info["stocks"])
         info["stocks"][mag] = cur + qty
         doc_id = self.generate_next_id("PRZ")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -4393,12 +4610,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
               "issue_data": [doc_id, now_str, code, info.get("name", ""), mag, qty],
               "stanowisko": self.get_operator_signature(), "expected": cur}
         self._queue_op_id(op)
-        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": dict(info["stocks"]), "code": code})
+        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": stocks_before, "code": code})
         self._mag_execute(op, f"{doc_id}: {code} +{qty} na {mag}")
         self._mag_after_action(code)
 
     def mag_action_transfer(self):
-        if not self._require_write("wydania", "przesunięcia między magazynami (Magazynier)"):
+        if not self._require_perm("issue", "przesunięcia między magazynami (Magazynier)", tab_key="wydania"):
+            return
+        if not self._require_perm("receive", "przyjęcie przesunięcia (Magazynier)", tab_key="przyjecia"):
             return
         code, info = self._mag_part()
         if not info:
@@ -4407,10 +4626,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         src, dst = self.mag_wh_var.get(), self.mag_to_var.get()
         if src == dst:
             return messagebox.showwarning("Przesuń", "Magazyn źródłowy i docelowy muszą się różnić.", parent=self)
+        if not self._confirm_reservation_availability(code, info.get("name", ""), src, qty):
+            return
         cur_src = self.get_safe_int(info["stocks"].get(src, 0))
         cur_dst = self.get_safe_int(info["stocks"].get(dst, 0))
         if qty <= 0 or cur_src < qty:
             return messagebox.showwarning("Przesuń", f"Za mały stan na {src}: {cur_src} szt., przesunięcie {qty}.", parent=self)
+        stocks_before = dict(info["stocks"])
         info["stocks"][src] = cur_src - qty
         info["stocks"][dst] = cur_dst + qty
         doc_id = self.generate_next_id("PRS")
@@ -4420,11 +4642,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
               "from_wh": src, "to_wh": dst, "expected": cur_src + cur_dst,
               "stanowisko": self.get_operator_signature()}
         self._queue_op_id(op)
-        self.push_undo({"type": "PRZESUNIECIE", "op": op, "code": code})
+        self.push_undo({"type": "PRZESUNIECIE", "op": op, "code": code, "local": stocks_before})
         self._mag_execute(op, f"{doc_id}: {code} x{qty} {src} → {dst}")
         self._mag_after_action(code)
 
     def mag_action_return(self):
+        if not self._require_perm("receive", "zwroty części (Magazynier)", tab_key="wydania"):
+            return
         code, info = self._mag_part()
         if not info:
             return
@@ -4443,13 +4667,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 braki.append(code)
         closed = {"ZWOLNIONA", "ZAMKNIĘTA", "REALIZOWANA"}
         rez = [r for r in (self.reservations_cache or [])
-               if str(r[6]).strip().upper() not in closed] if self.reservations_cache else []
+               if str(r.get("status", "")).strip().upper() not in closed] if self.reservations_cache else []
         prof = [p for p in self.db.get("proformas", {}).values() if str(p.get("status", "")).upper() == "OCZEKUJE_NA_FV"]
         q_err = [o for o in self.db.get("offline_queue", []) if o.get("error")]
         conf = self.db.get("conflicts", [])
         rows = [
             ("Braki do zamówienia", len(braki), ", ".join(braki[:10]) or "—", "stock"),
-            ("Rezerwacje aktywne (PV/REP)", len(rez), ", ".join(str(r[2]) for r in rez[:6]) or "—", "res"),
+            ("Rezerwacje aktywne (PV/REP)", len(rez), ", ".join(str(r.get("pv", "")) for r in rez[:6]) or "—", "res"),
             ("Proformy oczekujące na FV", len(prof), ", ".join(str(p.get("id", "")) for p in prof[:6]) or "—", "prof"),
             ("Błędy synchronizacji / konflikty", len(q_err) + len(conf),
              (str(q_err[0].get("error", "")) if q_err else (f"konflikty: {len(conf)}" if conf else "—")), "sync"),
@@ -4572,9 +4796,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not messagebox.askyesno("Rozlicz naprawę", f"Rozliczyć naprawę {rep}?\nZostanie zapisane: kto i kiedy.", parent=self):
             return
         who = self.current_user or self.get_operator_signature()
+        settled_at = datetime.now().strftime("%Y-%m-%d %H:%M")
         card["settled"] = True
         card["settled_by"] = who
-        card["settled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        card["settled_at"] = settled_at
+        self._mark_repair_change(card["rep"], ["settled", "settled_by", "settled_at"],
+                                 settlement={"settled": True, "settled_by": who, "settled_at": settled_at})
         self.save_repairs_local()
         if not self.push_repair_to_cloud(rep):
             self.show_toast("Zapis lokalny", f"{rep}: rozliczenie zostanie zsynchronizowane po połączeniu.", "warning")
@@ -5234,7 +5461,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def open_return_dialog(self, prefill: dict = None):
         """Zwrot od serwisanta — OSOBNY dokument (ZWROTY), powiązany z wydaniem (ID)
         i numerem PV/REP. To nie jest cofnięcie wydania: zwracana sztuka wraca na stan."""
-        if not self._require_write("wydania", "zwroty części"):
+        if not self._require_perm("receive", "zwroty części", tab_key="wydania"):
             return
         prefill = prefill or {}
         win = tb.Toplevel(self)
@@ -5556,7 +5783,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return bool(self.db.get("settings", {}).get("remanent_w_toku"))
 
     def _execute_issue(self, raw_code, clean_code, part_info, part_name, mag_name, qty, pv_val, fv_val, is_proforma, return_required=None, is_rep_override=False):
-        if not self._require_write("wydania", "wydania części"):
+        if not self._require_perm("issue", "wydania części", tab_key="wydania"):
             return False
         if self._remanent_in_progress():
             if not messagebox.askyesno("Remanent w toku",
@@ -5580,6 +5807,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             fv_val = "PROFORMA"
 
         expected_before = cur_local if part_info and mag_name in part_info["stocks"] else None
+        stocks_before = dict(part_info["stocks"]) if part_info else None
         if expected_before is not None and expected_before < qty:
             if not self.warn_low_stock(clean_code, part_name, mag_name, qty):
                 return False
@@ -5628,7 +5856,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "expected": expected_before,
         }
         self._queue_op_id(op)
-        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": dict(part_info["stocks"]) if part_info else None, "code": clean_code})
+        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": stocks_before, "code": clean_code, "pv": pv_val})
 
         if self.is_online and self.ws_wydania:
             def _cloud_issue():
@@ -7135,6 +7363,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         var_center_h = tk.BooleanVar(value=bool(initial_template.get("center_h", False)))
         var_center_v = tk.BooleanVar(value=bool(initial_template.get("center_v", False)))
         var_line_spacing = tk.IntVar(value=_layout_int(initial_template, "line_spacing"))
+        var_manual_length = tk.IntVar(value=_layout_int(initial_template, "manual_length_mm"))
 
         var_mag = tk.StringVar(value="MAGAZYN")
         var_part = tk.StringVar(value=nazwa)
@@ -7186,6 +7415,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             var_center_h.set(bool(template.get("center_h", False)))
             var_center_v.set(bool(template.get("center_v", False)))
             var_line_spacing.set(max(0, _layout_int(template, "line_spacing")))
+            var_manual_length.set(max(0, _layout_int(template, "manual_length_mm")))
 
         def _build_template():
             t = next((x for x in self.get_label_templates() if x.get("name") == var_tmpl.get()), None) or {}
@@ -7220,6 +7450,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             t["center_h"] = bool(var_center_h.get())
             t["center_v"] = bool(var_center_v.get())
             t["line_spacing"] = max(0, _var_int(var_line_spacing, 0))
+            t["manual_length_mm"] = max(0, _var_int(var_manual_length, 0))
             if var_part.get().strip():
                 t["show_name"] = True
             if var_loc.get().strip():
@@ -7260,6 +7491,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Label(layout_bar, text="Odstęp wierszy [px]:").pack(side=tk.LEFT, padx=(10, 4))
         tb.Spinbox(layout_bar, from_=0, to=500, increment=5, textvariable=var_line_spacing,
                    width=6, command=update_preview).pack(side=tk.LEFT, padx=4)
+        tb.Label(layout_bar, text="Długość [mm] (0=auto):").pack(side=tk.LEFT, padx=(10, 4))
+        tb.Spinbox(layout_bar, from_=0, to=1000, increment=5, textvariable=var_manual_length,
+                   width=7, command=update_preview).pack(side=tk.LEFT, padx=4)
         tb.Checkbutton(layout_bar, text="Wyśrodkuj w poziomie", variable=var_center_h,
                        command=update_preview).pack(side=tk.LEFT, padx=4)
         tb.Checkbutton(layout_bar, text="Wyśrodkuj w pionie", variable=var_center_v,
@@ -7276,7 +7510,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Entry(left_c, textvariable=var_part).pack(fill=tk.X, pady=3)
         tb.Label(left_c, text="Lokalizacja:").pack(anchor="w")
         tb.Entry(left_c, textvariable=var_loc).pack(fill=tk.X, pady=3)
-        for v in (var_mag, var_part, var_loc, var_mode):
+        for v in (var_mag, var_part, var_loc, var_mode, var_manual_length):
             v.trace_add("write", update_preview)
 
         def on_tmpl(evt=None):
@@ -9295,6 +9529,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         op = entry.get("op", {})
         code = entry.get("code", "")
         local = entry.get("local")
+        if etype == "WYDANIE":
+            issue_data = op.get("issue_data") or []
+            pv_val = op.get("pv") or (issue_data[4] if len(issue_data) > 4 else "")
+            if pv_val:
+                self._undo_repair_position(pv_val, code, op.get("qty", 1))
 
         def _revert_cloud():
             try:
@@ -13012,16 +13251,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             row_height = 0
 
         for element, pkey in elements:
-            extra = element.width + (gap if row else 0)
-            if row and row_width + extra > content_width:
+            if row:
                 flush_row()
-                extra = element.width
             row.append((element, pkey))
-            row_width += extra
-            row_height = max(row_height, element.height)
-        flush_row()
+            row_width = element.width
+            row_height = element.height
+            flush_row()
         bottom = max((py + element.height for element, _px, py in packed), default=margin)
         pack_height = max(300, int(math.ceil(bottom + margin)))
+        try:
+            manual_length_mm = float(str(t.get("manual_length_mm", 0) or 0).replace(",", "."))
+        except Exception:
+            manual_length_mm = 0
+        if manual_length_mm > 0:
+            pack_height = max(pack_height, int(math.ceil(manual_length_mm * 300 / 25.4)))
+        if pack_height > LABEL_QL_MAX_HEIGHT_PX:
+            raise RuntimeError(
+                f"Długość etykiety przekracza limit QL-600 ({LABEL_QL_MAX_HEIGHT_PX} px). "
+                "Skróć treść lub ręcznie wpisaną długość.")
         pack = Image.new("RGB", (printable_width, pack_height), "white")
         for element, px, py in packed:
             pack.paste(element, (int(px), int(py)))
@@ -13075,13 +13322,18 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         row_m.pack(fill=tk.X, padx=14, pady=2)
         tb.Label(row_m, text="Treść na etykiecie:").pack(side=tk.LEFT)
         var_mode = tk.StringVar(value="numer")
+        var_manual_length = tk.IntVar(value=(templates[0].get("manual_length_mm", 0) if templates else 0))
         for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(row_m, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=6)
+        tb.Label(row_m, text="Długość [mm] (0=auto):").pack(side=tk.LEFT, padx=(12, 4))
+        tb.Spinbox(row_m, from_=0, to=1000, increment=5, textvariable=var_manual_length,
+                   width=7).pack(side=tk.LEFT, padx=4)
 
         def on_tmpl(evt=None):
             t = next((x for x in templates if x.get("name") == var_tmpl.get()), None)
             if t:
                 var_mode.set(t.get("number_mode", "numer"))
+                var_manual_length.set(t.get("manual_length_mm", 0) or 0)
         combo_tmpl.bind("<<ComboboxSelected>>", on_tmpl)
         on_tmpl()
 
@@ -13109,6 +13361,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 t["barcode_mode"] = "zamienny"
             elif mode == "numer":
                 t["barcode_mode"] = "numer"
+            t["manual_length_mm"] = max(0, _var_int(var_manual_length, 0))
             images = []
             for idx in lst.curselection() or range(lst.size()):
                 kod, nazwa, _loc = items[idx]
@@ -13254,6 +13507,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "center_h": tk.BooleanVar(value=False),
             "center_v": tk.BooleanVar(value=False),
             "line_spacing": tk.IntVar(value=0),
+            "manual_length_mm": tk.IntVar(value=0),
             "barcode_h": tk.IntVar(value=0), "qr_size": tk.IntVar(value=0),
         }
         for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
@@ -13285,6 +13539,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 vars_["line_spacing"].set(max(0, int(float(t.get("line_spacing", 0) or 0))))
             except Exception:
                 vars_["line_spacing"].set(0)
+            try:
+                vars_["manual_length_mm"].set(max(0, int(float(t.get("manual_length_mm", 0) or 0))))
+            except Exception:
+                vars_["manual_length_mm"].set(0)
             try:
                 vars_["barcode_h"].set(int(float(t.get("barcode_h", 0) or 0)))
                 vars_["qr_size"].set(int(float(t.get("qr_size", 0) or 0)))
@@ -13324,6 +13582,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "center_h": bool(vars_["center_h"].get()),
                 "center_v": bool(vars_["center_v"].get()),
                 "line_spacing": max(0, min(500, _var_int(vars_["line_spacing"], 0))),
+                "manual_length_mm": max(0, min(1000, _var_int(vars_["manual_length_mm"], 0))),
                 "barcode_h": max(0, min(400, _var_int(vars_["barcode_h"], 0))),
                 "qr_size": max(0, min(400, _var_int(vars_["qr_size"], 0))),
                 "pos": {k: [max(-250, min(250, _var_int(vars_[f"pos_{k}_x"], 0))),
@@ -13385,6 +13644,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                                                           textvariable=vars_["barcode_h"], width=8))
         grid_row(14, "Rozmiar QR [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
                                                                 textvariable=vars_["qr_size"], width=8))
+        grid_row(15, "Minimalna długość [mm] (0 = auto):", tb.Spinbox(
+            f, from_=0, to=1000, increment=5, textvariable=vars_["manual_length_mm"], width=8))
 
         pos_frame = tb.Labelframe(ed_inner, text=" Przesuwanie elementów (px: X = w bok, Y = w dół) ", padding=6)
         pos_frame.pack(fill=tk.X, pady=(6, 0))

@@ -13180,9 +13180,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return lines or [""]
 
         elements = []
+        no_wrap = rotation in (90, 270)
         for txt, base_sz, bold, pkey in text_elements:
             font = _label_font(_font_px(base_sz, pkey), bold)
-            for line in _wrap_text(meas_draw, txt, font, content_width):
+            lines = str(txt).split("\n") if no_wrap else _wrap_text(meas_draw, txt, font, content_width)
+            for line in lines:
                 if not line:
                     element = Image.new("RGB", (1, max(8, _font_px(base_sz, pkey))), "white")
                 else:

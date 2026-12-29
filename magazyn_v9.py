@@ -203,6 +203,13 @@ SQLITE_DB_FILE = CACHE_DB_FILE            # zgodnosc ze starymi wywolanami
 TOKEN_FILE = 'token.json'
 SCOPES = ['https://www.googleapis.com/auth/spreadsheets']
 
+# DEMOBIL — osobna aplikacja/arkusz. Z tej aplikacji TYLKO podgląd stanów
+# (arkusz CZĘŚCI, kolumna CZĘŚĆ = numer części, 1 wiersz = 1 sztuka).
+# Wydania z demobilu odbywają się wyłącznie w aplikacji DEMOBIL.
+DEMOBIL_SHEET_ID = '13F1-4S94rqom4ZNKwdFezC2LtG3fVffxM-bHqPCM_J0'
+DEMOBIL_CZESCI_SHEET = 'CZĘŚCI'
+DEMOBIL_PART_COL = 2  # kolumna C: CZĘŚĆ
+
 BACKUP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backups")
 BACKUP_FILE = "kopia_magazyn.zip"         # JEDEN plik kopii zapasowej (nadpisywany)
 
@@ -283,6 +290,8 @@ SHEET_SCHEMAS = {
     'REZERWACJE': ["Kod", "Nazwa", "PV/REP (naprawa)", "Ilość", "Magazyn", "Data", "Status", "Uwagi"],
     'UŻYTKOWNICY': ["UŻYTKOWNIK", "PIN", "ROLA", "UKRYTE_ZAKŁADKI", "AKTYWNY", "WAŻNE_DO", "ZMIENIONO", "ZMIENIŁ"],
     'DZIENNIK_UPRAWNIEŃ': ["Data", "Kto", "Akcja", "Cel", "Przed", "Po"],
+    'ZAMOWIENIA': ["ID Zamówienia", "Data", "Kod części", "Nazwa", "Ilość zamówiona", "Ilość przyjęta", "Status", "PV/REP", "Notatka", "Utworzył"],
+    'ZWROTY': ["ID Zwrotu", "Data", "Kod części", "Nazwa", "Ilość", "Magazyn", "Wydanie (ID)", "PV/REP", "Stan części", "Lokalizacja zwrotu", "Utworzył", "Notatka"],
 }
 
 
@@ -292,11 +301,12 @@ SHEET_SCHEMAS = {
 DEFAULT_ADMIN_PASSWORD = "admin123"
 
 TAB_KEYS = [
-    "dashboard", "wydania", "przyjecia", "stan", "scanning", "stock",
+    "magazynier", "dashboard", "wydania", "przyjecia", "stan", "scanning", "stock",
     "history", "logi", "pricer", "panasonic", "proformy", "reports", "control", "fgazy",
 ]
 
 TAB_LABELS = {
+    "magazynier": "Magazynier",
     "dashboard": "Dashboard",
     "wydania": "Wydania",
     "przyjecia": "Przyjęcia",
@@ -336,9 +346,12 @@ ROLES = {
     },
     "magazynier": {
         "label": "Magazynier",
-        "tabs": ["dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "reports", "control"],
+        "tabs": ["magazynier", "dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "reports", "control"],
         "read_only": False,
-        "perms": {"edit_part", "undo", "issue", "receive", "inventory", "edit_required", "blind_scan"},
+        # Ekran Magazynier na wierzchu; reszta zakładek schowana głębiej
+        # (Moje zakładki → pokaż/ukryj).
+        "hidden_by_default": [k for k in TAB_KEYS if k != "magazynier"],
+        "perms": {"edit_part", "undo", "issue", "receive", "inventory", "edit_required", "blind_scan", "self_hide_tabs"},
     },
     "serwisant": {
         "label": "Serwisant",
@@ -355,7 +368,7 @@ ROLES = {
     },
     "kierownik_magazynu": {
         "label": "Kierownik magazynu (zatwierdzający)",
-        "tabs": ["dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "proformy", "reports", "control"],
+        "tabs": ["magazynier", "dashboard", "wydania", "przyjecia", "stan", "logi", "scanning", "stock", "proformy", "reports", "control"],
         "read_only": False,
         "perms": {"edit_part", "delete_part", "undo", "approve_undo_requests", "resolve_conflicts",
                   "issue", "receive", "inventory", "edit_required", "prices_edit", "settle_proforma", "blind_scan"},
@@ -1319,6 +1332,7 @@ def get_default_db_structure():
         "change_journal": [],
         "error_log": [],
         "label_queue": [],
+        "orders": [],
         "users": {},
         "auth": {"user": "", "role": ""},
         "user_hidden_tabs": {},
@@ -1741,6 +1755,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         self.client = None
         self.spreadsheet = None
+        self.ws_demobil_czesci = None
+        self.demobil_stock = {}  # {KOD: szt. w DEMOBIL (CZĘŚCI)} — tylko odczyt
+        self.ws_zamowienia = None
+        self.ws_zwroty = None
+        self.orders = []  # lista zamówień w drodze (cache lokalny; chmura = ZAMOWIENIA)
         self.ws_arkusz1 = None
         self.ws_wydania = None
         self.ws_przyjecia = None
@@ -1769,6 +1788,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         # Limity stoku (synchronizowane z STOK_WYMAGANE oraz lokalną bazą)
         self.stock_limits = self.db.get("stock_limits", {})
+        self.orders = self.db.get("orders", [])
         self.limits_history_log = self.db.get("limits_history_log", [])
 
         # Zmienne modułu wyceniarki
@@ -2134,6 +2154,149 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.log_error(f"Zapis UŻYTKOWNICY: {e}")
             return False
 
+    # =============================================================================
+    # ZAMÓWIENIA W DRODZE (brak → zamówione → częściowo dostarczone → przyjęte)
+    # =============================================================================
+    def _order_status(self, o: dict) -> str:
+        ordered = self.get_safe_int(o.get("qty_ordered", 0))
+        received = self.get_safe_int(o.get("qty_received", 0))
+        if ordered > 0 and received >= ordered:
+            return "PRZYJETE"
+        if received > 0:
+            return "CZESCIOWO"
+        return "ZAMOWIONE"
+
+    def _orders_for_code(self, code: str, open_only: bool = True) -> list:
+        return [o for o in self.orders
+                if str(o.get("code", "")).upper() == code
+                and (not open_only or self._order_status(o) != "PRZYJETE")]
+
+    def open_ordered_qty(self, code: str) -> int:
+        """Zamówione, lecz nie w pełni przyjęte — odjęte od braku, aby nie zamawiać dwa razy."""
+        return sum(max(0, self.get_safe_int(o.get("qty_ordered", 0)) - self.get_safe_int(o.get("qty_received", 0)))
+                   for o in self._orders_for_code(code, open_only=True))
+
+    def save_orders_local(self):
+        with _DB_LOCK:
+            self.db["orders"] = self.orders
+            save_local_db(self.db)
+
+    def load_orders_from_cloud(self):
+        if not (self.is_online and self.ws_zamowienia):
+            return
+        try:
+            rows = self.gw.get_all_values(self.ws_zamowienia)
+            orders = []
+            for r in rows[1:]:
+                if not r or not str(r[0]).strip():
+                    continue
+                g = lambda i: str(r[i]).strip() if len(r) > i else ""
+                orders.append({
+                    "id": g(0), "date": g(1), "code": g(2).replace(" ", "").upper(), "name": g(3),
+                    "qty_ordered": self.get_safe_int(g(4)), "qty_received": self.get_safe_int(g(5)),
+                    "status": g(6), "pv": g(7), "note": g(8), "created_by": g(9),
+                })
+            self.orders = orders
+            self.save_orders_local()
+            self._ui_after(0, self.refresh_reorder_table)
+            self._ui_after(0, self.refresh_orders_dialog_if_open)
+        except Exception as e:
+            self.log_error(f"Odczyt ZAMOWIENIA: {e}")
+
+    def save_orders_to_cloud(self, reason=""):
+        self.save_orders_local()
+        if not (self.is_online and self.ws_zamowienia):
+            self.db["orders_dirty"] = True
+            save_local_db(self.db)
+            return False
+        rows = [SHEET_SCHEMAS["ZAMOWIENIA"]]
+        for o in self.orders:
+            rows.append([o.get("id", ""), o.get("date", ""), o.get("code", ""), o.get("name", ""),
+                         o.get("qty_ordered", 0), o.get("qty_received", 0), self._order_status(o),
+                         o.get("pv", ""), o.get("note", ""), o.get("created_by", "")])
+        ws = self.ws_zamowienia
+        try:
+            old_rows = len(self.gw.get_all_values(ws))
+            self.gw.retry(ws.update, range_name="A1", values=rows)
+            if old_rows > len(rows):
+                self.gw.retry(ws.delete_rows, len(rows) + 1, old_rows)
+            self.db["orders_dirty"] = False
+            self.save_orders_local()
+            return True
+        except Exception as e:
+            self.db["orders_dirty"] = True
+            save_local_db(self.db)
+            self.log_error(f"Zapis ZAMOWIENIA: {e}")
+            return False
+
+    def create_order(self, code: str, name: str, qty: int, pv: str = "", note: str = ""):
+        if qty <= 0:
+            return None
+        order = {
+            "id": self.generate_next_id("ZAM"),
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "code": code, "name": name,
+            "qty_ordered": int(qty), "qty_received": 0,
+            "pv": pv, "note": note,
+            "created_by": self.current_user or self.get_operator_signature(),
+        }
+        self.orders.append(order)
+        self.save_orders_to_cloud(reason="nowe zamówienie")
+        self.log_operation("ZAMOWIENIE", f"{order['id']} | {code} x{qty}")
+        self.refresh_reorder_table()
+        self.show_toast("Zamówienie utworzone", f"{order['id']}: {code} x{qty} (W DRODZE)", "success")
+        return order
+
+    def register_delivery(self, order: dict, qty: int, mag_name: str):
+        """Przyjęcie dostawy do zamówienia: dokument PRZYJĘCIA (stan + chmura/kolejka)
+        + aktualizacja statusu. Częściowa dostawa → CZĘŚCIOWO, pełna → PRZYJETE."""
+        code = order.get("code", "")
+        info = self.products_db.get(code)
+        if not info:
+            messagebox.showwarning("Dostawa", f"Nie znaleziono części {code} w kartotece.", parent=self)
+            return False
+        left = self.get_safe_int(order.get("qty_ordered", 0)) - self.get_safe_int(order.get("qty_received", 0))
+        qty = min(int(qty), left)
+        if qty <= 0 or left <= 0:
+            return False
+        mag_name = mag_name if mag_name in WAREHOUSES else "ILOŚĆ_STOK"
+        name = info.get("name", order.get("name", ""))
+        doc_id = self.generate_next_id("PRZ")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        cur_local = self.get_safe_int(info["stocks"].get(mag_name, 0))
+        info["stocks"][mag_name] = cur_local + qty
+        op = {
+            "type": "PRZYJECIE", "row_idx": info.get("row_index", -1),
+            "col_idx": WAREHOUSES[mag_name]["sheet_col"], "mag_name": mag_name,
+            "qty": qty, "code": code, "issue_data": [doc_id, now_str, code, name, mag_name, qty],
+            "stanowisko": self.get_operator_signature(), "expected": cur_local,
+        }
+        self._queue_op_id(op)
+        if self.is_online and self.ws_przyjecia:
+            def _cloud_del():
+                try:
+                    self._apply_cloud_receipt(op)
+                except CloudConflict:
+                    self._ui_after(0, lambda: self.notify_conflict(
+                        "Konflikt stanu — dostawa NIE zapisana w chmurze", f"{doc_id} ({code} +{qty})"))
+                except Exception as e:
+                    self._queue_offline(op)
+                    self.log_error(f"Dostawa -> kolejka offline: {e}")
+            threading.Thread(target=_cloud_del, daemon=True).start()
+        else:
+            self._queue_offline(op)
+        order["qty_received"] = self.get_safe_int(order.get("qty_received", 0)) + qty
+        order["status"] = self._order_status(order)
+        self.save_orders_to_cloud(reason=f"dostawa do {order['id']}")
+        self.log_operation("DOSTAWA_ZAMOWIENIA", f"{order['id']} | {code} +{qty} ({order['status']})")
+        self.refresh_stan_magazynowy()
+        self.refresh_reorder_table()
+        self.refresh_required_stock_table()
+        self.refresh_dashboard()
+        self.refresh_orders_dialog_if_open()
+        self.show_toast("Dostawa przyjęta", f"{order['id']}: +{qty} {code} → {order['status']}", "success")
+        return True
+
     def log_permissions_change(self, action: str, target: str, before, after):
         who = self.current_user or self.get_operator_signature()
         row = [
@@ -2301,6 +2464,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
     def _capture_tab_meta(self):
         self._tab_meta = {
+            "magazynier": (self.tab_magazynier, " Magazynier "),
             "dashboard": (self.tab_dashboard, " 1. Dashboard "),
             "wydania": (self.tab_wydania, " 2. Wydania "),
             "przyjecia": (self.tab_przyjecia, " 3. Przyjęcia "),
@@ -2644,6 +2808,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.notebook = tb.Notebook(self, bootstyle="primary")
         self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 8))
 
+        self.tab_magazynier = tb.Frame(self.notebook, padding=8)
         self.tab_dashboard = tb.Frame(self.notebook, padding=8)
         self.tab_wydania = tb.Frame(self.notebook, padding=8)
         self.tab_przyjecia = tb.Frame(self.notebook, padding=8)
@@ -2659,6 +2824,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.tab_control = tb.Frame(self.notebook, padding=8)
         self.tab_fgazy = tb.Frame(self.notebook, padding=8)
 
+        self.notebook.add(self.tab_magazynier, text=" Magazynier ")
         self.notebook.add(self.tab_dashboard, text=" 1. Dashboard ")
         self.notebook.add(self.tab_wydania, text=" 2. Wydania ")
         self.notebook.add(self.tab_przyjecia, text=" 3. Przyjęcia ")
@@ -2674,6 +2840,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.notebook.add(self.tab_control, text=tr("tab.control"))
         self.notebook.add(self.tab_fgazy, text=" 14. F-Gazy ")
 
+        self._build_magazynier_tab()
         self.build_tab_dashboard()
         self.build_tab_wydania()
         self.build_tab_przyjecia()
@@ -3190,6 +3357,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     ok = self._apply_cloud_issue(op)
                 elif op_type == "PRZYJECIE":
                     ok = self._apply_cloud_receipt(op)
+                elif op_type == "ZWROT":
+                    ok = self._apply_cloud_return(op)
                 elif op_type == "PRZESUNIECIE":
                     ok = self._apply_cloud_transfer(op)
                 elif op_type == "REMANENT":
@@ -3352,6 +3521,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.ws_arkusz1 = self.gw.retry(self.spreadsheet.worksheet, 'Arkusz1')
             self.ensure_schema()
 
+            try:
+                demobil_ss = self.gw.retry(self.client.open_by_key, DEMOBIL_SHEET_ID)
+                self.ws_demobil_czesci = self.gw.retry(demobil_ss.worksheet, DEMOBIL_CZESCI_SHEET)
+            except Exception as e:
+                self.ws_demobil_czesci = None
+                self.log_error(f"Arkusz DEMOBIL/{DEMOBIL_CZESCI_SHEET} niedostępny — podgląd wyłączony: {e}")
+
             self.is_online = True
             self._ui_after(0, self.post_connect_setup)
         except Exception as e:
@@ -3369,8 +3545,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             threading.Thread(target=self.load_cofniecia_from_sheet, daemon=True).start()
             threading.Thread(target=self._cloud_load_valuations_and_settings, daemon=True).start()
             threading.Thread(target=self.load_users_from_cloud, daemon=True).start()
+            threading.Thread(target=self.load_orders_from_cloud, daemon=True).start()
             if self.db.get("users_dirty"):
                 threading.Thread(target=lambda: self.save_users_to_cloud(reason="synchronizacja zaległych zmian użytkowników"), daemon=True).start()
+            if self.db.get("orders_dirty"):
+                threading.Thread(target=lambda: self.save_orders_to_cloud(reason="synchronizacja zaległych zamówień"), daemon=True).start()
         else:
             self._set_connection_status("offline")
             if not os.path.exists(TOKEN_FILE):
@@ -3407,6 +3586,26 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         threading.Thread(target=_refresh_worker, daemon=True).start()
 
+    def _load_demobil_stock(self) -> dict:
+        """TYLKO ODCZYT: liczy sztuki części w arkuszu DEMOBIL → CZĘŚCI
+        (kolumna CZĘŚĆ; 1 wiersz = 1 sztuka). Zwraca {KOD: ilość}.
+        Brak dostępu do arkusza lub błąd = pusty słownik (kolumna pokaże '-').
+        Nic w arkuszu DEMOBIL nie jest modyfikowane — wydania robi aplikacja DEMOBIL."""
+        counts = {}
+        if not (self.is_online and self.ws_demobil_czesci):
+            return counts
+        try:
+            with self.gsheets_lock:
+                rows = self.gw.get_all_values(self.ws_demobil_czesci)
+            for r in rows[1:]:
+                if len(r) > DEMOBIL_PART_COL and str(r[DEMOBIL_PART_COL]).strip():
+                    key = str(r[DEMOBIL_PART_COL]).strip().replace(" ", "").upper()
+                    counts[key] = counts.get(key, 0) + 1
+        except Exception as e:
+            self.log_error(f"Odczyt DEMOBIL/{DEMOBIL_CZESCI_SHEET}: {e}")
+            return {}
+        return counts
+
     def refresh_data_thread(self):
         if not self.is_online:
             self._ui_after(0, lambda: self.update_status("Tryb offline - odświeżanie z pamięci lokalnej"))
@@ -3416,6 +3615,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         try:
             self.arkusz1_data = self.gw.get_all_values(self.ws_arkusz1)
             stok_wym_data = self.gw.get_all_values(self.ws_stok_wym)
+            self.demobil_stock = self._load_demobil_stock()
 
             self.parts_list = []
             new_products_db = {}
@@ -3603,6 +3803,235 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # =========================================================================
     # ZAKŁADKA 1: DASHBOARD & ACTIVITY FEED & REMANENT QUICK START & RAPORT EMAIL
     # =========================================================================
+    # =============================================================================
+    # ZAKŁADKA: MAGAZYNIER — jedno pole skanowania + akcje + sprawy na dziś
+    # =============================================================================
+    def _build_magazynier_tab(self):
+        top = tb.Frame(self.tab_magazynier)
+        top.pack(fill=tk.X, pady=(4, 8))
+        tb.Label(top, text="ZESKANUJ KOD CZĘŚCI", font=("Segoe UI", 12, "bold"), bootstyle="info").pack(anchor="w")
+        self.mag_scan_var = tk.StringVar()
+        scan_ent = tb.Entry(top, textvariable=self.mag_scan_var, font=("Segoe UI", 18), width=42)
+        scan_ent.pack(fill=tk.X, pady=4, ipady=8)
+        scan_ent.bind("<Return>", self._mag_on_scan)
+        scan_ent.focus_set()
+        self.mag_scan_ent = scan_ent
+        self.mag_info_lbl = tb.Label(top, text="Zeskanuj lub wpisz kod części i naciśnij Enter.",
+                                     font=("Segoe UI", 10), bootstyle="secondary")
+        self.mag_info_lbl.pack(anchor="w", pady=(2, 6))
+
+        ctrl = tb.Frame(top)
+        ctrl.pack(fill=tk.X, pady=4)
+        tb.Label(ctrl, text="Ilość:").pack(side=tk.LEFT, padx=(0, 4))
+        self.mag_qty_var = tk.IntVar(value=1)
+        tb.Spinbox(ctrl, from_=1, to=9999, textvariable=self.mag_qty_var, width=7).pack(side=tk.LEFT, padx=(0, 14))
+        tb.Label(ctrl, text="Magazyn:").pack(side=tk.LEFT, padx=(0, 4))
+        self.mag_wh_var = tk.StringVar(value="ILOŚĆ_STOK")
+        tb.Combobox(ctrl, textvariable=self.mag_wh_var, values=list(WAREHOUSES.keys()), state="readonly", width=16).pack(side=tk.LEFT, padx=(0, 14))
+        tb.Label(ctrl, text="Przesuń do:").pack(side=tk.LEFT, padx=(0, 4))
+        self.mag_to_var = tk.StringVar(value="ILOŚĆ_MAGAZYN")
+        tb.Combobox(ctrl, textvariable=self.mag_to_var, values=list(WAREHOUSES.keys()), state="readonly", width=16).pack(side=tk.LEFT)
+
+        actions = tb.Frame(top)
+        actions.pack(fill=tk.X, pady=8)
+        tb.Button(actions, text="WYDAJ", command=self.mag_action_issue, bootstyle="danger", padding=(18, 10),
+                  font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=4)
+        tb.Button(actions, text="PRZYJMIJ", command=self.mag_action_receive, bootstyle="success", padding=(18, 10),
+                  font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=4)
+        tb.Button(actions, text="ZWROT", command=self.mag_action_return, bootstyle="info", padding=(18, 10),
+                  font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=4)
+        tb.Button(actions, text="PRZESUŃ", command=self.mag_action_transfer, bootstyle="warning", padding=(18, 10),
+                  font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=4)
+
+        bottom = tb.Frame(self.tab_magazynier)
+        bottom.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+        tasks_f = tb.Labelframe(bottom, text=" Sprawy na dziś ", padding=8)
+        tasks_f.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
+        tb.Button(tasks_f, text="Odśwież sprawy", command=self.refresh_mag_tasks, bootstyle="secondary-outline").pack(anchor="e", pady=(0, 4))
+        cols = ("Sprawa", "Liczba", "Szczegóły")
+        self.mag_tasks_tree = tb.Treeview(tasks_f, columns=cols, show="headings", height=12)
+        for c, w in zip(cols, [190, 70, 520]):
+            self.mag_tasks_tree.heading(c, text=c)
+            self.mag_tasks_tree.column(c, width=w, anchor="w" if c != "Liczba" else "center")
+        self.mag_tasks_tree.pack(fill=tk.BOTH, expand=True)
+        self.mag_tasks_tree.bind("<Double-1>", lambda e: self._mag_tasks_open())
+        self.refresh_mag_tasks()
+
+    def _mag_on_scan(self, event=None):
+        raw = self.mag_scan_var.get().strip()
+        if not raw:
+            return
+        try:
+            _found, clean, _alt = self.resolve_barcode(raw)
+        except Exception:
+            clean = raw.replace(" ", "").upper()
+        self.mag_scan_var.set(clean)
+        code, info = self._mag_part()
+        if not info:
+            self.mag_info_lbl.config(text=f"{clean}: nie znaleziono w kartotece — sprawdź kod.", bootstyle="danger")
+            return
+        st = info.get("stocks", {})
+        summ = " | ".join(f"{WAREHOUSES[w]['short']}: {self.get_safe_int(st.get(w, 0))}" for w in WAREHOUSES)
+        self.mag_info_lbl.config(text=f"{code} — {info.get('name', '')}   [{summ}]", bootstyle="success")
+
+    def _mag_part(self):
+        code = self.mag_scan_var.get().strip().replace(" ", "").upper()
+        if not code:
+            messagebox.showinfo("Magazynier", "Najpierw zeskanuj kod części.", parent=self)
+            return None, None
+        info = self.products_db.get(code)
+        if not info:
+            messagebox.showwarning("Magazynier", f"Część {code} nie istnieje w kartotece.", parent=self)
+            return None, None
+        return code, info
+
+    def _mag_after_action(self, code: str):
+        self.mag_scan_var.set("")
+        self.mag_info_lbl.config(text="Zeskanuj lub wpisz kod części i naciśnij Enter.", bootstyle="secondary")
+        self.refresh_mag_tasks()
+        try:
+            self.mag_scan_ent.focus_set()
+        except Exception:
+            pass
+
+    def _mag_execute(self, op: dict, done_msg: str):
+        self._queue_op_id(op)
+        needs = {"WYDANIE": self.ws_wydania, "PRZYJECIE": self.ws_przyjecia,
+                 "PRZESUNIECIE": self.ws_arkusz1, "ZWROT": self.ws_zwroty}
+        fn_map = {"WYDANIE": self._apply_cloud_issue, "PRZYJECIE": self._apply_cloud_receipt,
+                  "PRZESUNIECIE": self._apply_cloud_transfer, "ZWROT": self._apply_cloud_return}
+        if self.is_online and needs.get(op["type"]):
+            def _cloud():
+                try:
+                    fn_map[op["type"]](op)
+                    self._ui_after(0, lambda: self.show_toast("Zapisane w chmurze", done_msg, "success"))
+                except CloudConflict:
+                    self._ui_after(0, lambda: self.notify_conflict(
+                        "Konflikt stanu — operacja NIE zapisana w chmurze", done_msg))
+                except Exception as e:
+                    self._queue_offline(op)
+                    self.log_error(f"Magazynier {op['type']} -> kolejka offline: {e}")
+                    self._ui_after(0, lambda: self.show_toast("Zapisano lokalnie", "Operacja oczekuje na synchronizację.",
+                                                              "warning", duration=4000))
+            threading.Thread(target=_cloud, daemon=True).start()
+        else:
+            self._queue_offline(op)
+            self.show_toast("Zapisano lokalnie (offline)", done_msg + " — synchronizacja po połączeniu.", "info", duration=4000)
+        self.refresh_stan_magazynowy()
+        self.refresh_dashboard()
+        self.refresh_reorder_table()
+
+    def mag_action_issue(self):
+        code, info = self._mag_part()
+        if not info:
+            return
+        qty = _var_int(self.mag_qty_var, 1)
+        mag = self.mag_wh_var.get()
+        cur = self.get_safe_int(info["stocks"].get(mag, 0))
+        if qty <= 0 or cur < qty:
+            return messagebox.showwarning("Wydaj", f"Za mały stan na {mag}: {cur} szt., próba wydania {qty}.", parent=self)
+        info["stocks"][mag] = cur - qty
+        doc_id = self.generate_next_id("WYD")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        op = {"type": "WYDANIE", "row_idx": info.get("row_index", -1), "col_idx": WAREHOUSES[mag]["sheet_col"],
+              "mag_name": mag, "qty": qty, "code": code,
+              "issue_data": [doc_id, now_str, code, info.get("name", ""), "", "", qty, mag],
+              "stanowisko": self.get_operator_signature(), "expected": cur}
+        self._mag_execute(op, f"{doc_id}: {code} x{qty} z {mag}")
+        self._mag_after_action(code)
+
+    def mag_action_receive(self):
+        code, info = self._mag_part()
+        if not info:
+            return
+        qty = _var_int(self.mag_qty_var, 1)
+        mag = self.mag_wh_var.get()
+        if qty <= 0:
+            return
+        cur = self.get_safe_int(info["stocks"].get(mag, 0))
+        info["stocks"][mag] = cur + qty
+        doc_id = self.generate_next_id("PRZ")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        op = {"type": "PRZYJECIE", "row_idx": info.get("row_index", -1), "col_idx": WAREHOUSES[mag]["sheet_col"],
+              "mag_name": mag, "qty": qty, "code": code,
+              "issue_data": [doc_id, now_str, code, info.get("name", ""), mag, qty],
+              "stanowisko": self.get_operator_signature(), "expected": cur}
+        self._mag_execute(op, f"{doc_id}: {code} +{qty} na {mag}")
+        self._mag_after_action(code)
+
+    def mag_action_transfer(self):
+        code, info = self._mag_part()
+        if not info:
+            return
+        qty = _var_int(self.mag_qty_var, 1)
+        src, dst = self.mag_wh_var.get(), self.mag_to_var.get()
+        if src == dst:
+            return messagebox.showwarning("Przesuń", "Magazyn źródłowy i docelowy muszą się różnić.", parent=self)
+        cur_src = self.get_safe_int(info["stocks"].get(src, 0))
+        cur_dst = self.get_safe_int(info["stocks"].get(dst, 0))
+        if qty <= 0 or cur_src < qty:
+            return messagebox.showwarning("Przesuń", f"Za mały stan na {src}: {cur_src} szt., przesunięcie {qty}.", parent=self)
+        info["stocks"][src] = cur_src - qty
+        info["stocks"][dst] = cur_dst + qty
+        doc_id = self.generate_next_id("PRS")
+        op = {"type": "PRZESUNIECIE", "row_idx": info.get("row_index", -1),
+              "col_from": WAREHOUSES[src]["sheet_col"], "col_to": WAREHOUSES[dst]["sheet_col"],
+              "qty": qty, "code": code, "name": info.get("name", ""), "doc_id": doc_id,
+              "from_wh": src, "to_wh": dst, "expected": cur_src + cur_dst,
+              "stanowisko": self.get_operator_signature()}
+        self._mag_execute(op, f"{doc_id}: {code} x{qty} {src} → {dst}")
+        self._mag_after_action(code)
+
+    def mag_action_return(self):
+        code, info = self._mag_part()
+        if not info:
+            return
+        self.open_return_dialog(prefill={"code": code, "qty": _var_int(self.mag_qty_var, 1), "mag": self.mag_wh_var.get()})
+
+    def refresh_mag_tasks(self):
+        if not hasattr(self, "mag_tasks_tree"):
+            return
+        braki = []
+        for code, info in self.products_db.items():
+            req = self.stok_wymagane_dict.get(code, self.stock_limits.get(code, {}).get("ILOŚĆ_STOK", 0))
+            if req <= 0:
+                continue
+            comb = sum(self.get_safe_int(q) for q in info.get("stocks", {}).values())
+            if comb < req and self.open_ordered_qty(code) <= 0:
+                braki.append(code)
+        closed = {"ZWOLNIONA", "ZAMKNIĘTA", "REALIZOWANA"}
+        rez = [r for r in (self.reservations_cache or [])
+               if str(r[6]).strip().upper() not in closed] if self.reservations_cache else []
+        prof = [p for p in self.db.get("proformas", {}).values() if str(p.get("status", "")).upper() == "OCZEKUJE_NA_FV"]
+        q_err = [o for o in self.db.get("offline_queue", []) if o.get("error")]
+        conf = self.db.get("conflicts", [])
+        rows = [
+            ("Braki do zamówienia", len(braki), ", ".join(braki[:10]) or "—", "stock"),
+            ("Rezerwacje aktywne (PV/REP)", len(rez), ", ".join(str(r[2]) for r in rez[:6]) or "—", "res"),
+            ("Proformy oczekujące na FV", len(prof), ", ".join(str(p.get("id", "")) for p in prof[:6]) or "—", "prof"),
+            ("Błędy synchronizacji / konflikty", len(q_err) + len(conf),
+             (str(q_err[0].get("error", "")) if q_err else (f"konflikty: {len(conf)}" if conf else "—")), "sync"),
+        ]
+        for it in self.mag_tasks_tree.get_children():
+            self.mag_tasks_tree.delete(it)
+        for title, n, details, key in rows:
+            self.mag_tasks_tree.insert("", tk.END, values=(title, n, details), tags=(key,))
+
+    def _mag_tasks_open(self):
+        sel = self.mag_tasks_tree.selection()
+        if not sel:
+            return
+        tag = self.mag_tasks_tree.item(sel[0], "tags")
+        key = tag[0] if tag else ""
+        if key == "stock":
+            self.notebook.select(self.tab_stock)
+        elif key == "res":
+            self.open_reservations_window()
+        elif key == "prof":
+            self.notebook.select(self.tab_proformy)
+        elif key == "sync":
+            self.open_conflicts_window()
+
     def build_tab_dashboard(self):
         # 1. Karty KPI
         kpi_frame = tb.Frame(self.tab_dashboard)
@@ -4152,6 +4581,104 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # =========================================================================
     # ZAKŁADKA 2: WYDANIA (ONLINE / OFFLINE + PROFORMY + COFNIĘCIA)
     # =========================================================================
+    def open_return_dialog(self, prefill: dict = None):
+        """Zwrot od serwisanta — OSOBNY dokument (ZWROTY), powiązany z wydaniem (ID)
+        i numerem PV/REP. To nie jest cofnięcie wydania: zwracana sztuka wraca na stan."""
+        if not self._require_write("wydania", "zwroty części"):
+            return
+        prefill = prefill or {}
+        win = tb.Toplevel(self)
+        win.title("Zwrot od serwisanta")
+        win.geometry("520x430")
+        win.grab_set()
+
+        tb.Label(win, text="Zwrot niewykorzystanej części po naprawie (PV/REP)",
+                 font=("Segoe UI", 11, "bold")).pack(pady=(12, 8))
+
+        code_var = tk.StringVar(value=prefill.get("code", ""))
+        qty_var = tk.IntVar(value=int(prefill.get("qty", 1) or 1))
+        mag_var = tk.StringVar(value=prefill.get("mag", "ILOŚĆ_STOK"))
+        issue_var = tk.StringVar(value=prefill.get("issue", ""))
+        pv_var = tk.StringVar(value=prefill.get("pv", ""))
+        cond_var = tk.StringVar(value="SPRAWNA / NIEWYKORZYSTANA")
+        loc_var = tk.StringVar(value="")
+        note_var = tk.StringVar(value="")
+        info_lbl = tb.Label(win, text=" ", font=("Segoe UI", 9, "italic"))
+        info_lbl.pack()
+
+        def _fill_info(*_a):
+            code = code_var.get().strip().replace(" ", "").upper()
+            info = self.products_db.get(code)
+            info_lbl.config(text=f"{info.get('name', '') if info else '(nie znaleziono w kartotece)'}")
+
+        grid = tb.Frame(win)
+        grid.pack(fill=tk.X, padx=20, pady=4)
+
+        def row(r, label, widget):
+            tb.Label(grid, text=label).grid(row=r, column=0, sticky="w", pady=3)
+            widget.grid(row=r, column=1, sticky="we", pady=3, padx=(8, 0))
+        grid.columnconfigure(1, weight=1)
+
+        row(0, "Kod części:", tb.Entry(grid, textvariable=code_var, width=28))
+        row(1, "Ilość:", tb.Spinbox(grid, from_=1, to=999, textvariable=qty_var, width=8))
+        row(2, "Magazyn przyjęcia zwrotu:", tb.Combobox(grid, textvariable=mag_var, values=list(WAREHOUSES.keys()), state="readonly", width=20))
+        row(3, "Wydanie (ID, opcjonalnie):", tb.Entry(grid, textvariable=issue_var, width=28))
+        row(4, "PV/REP (naprawa):", tb.Entry(grid, textvariable=pv_var, width=28))
+        row(5, "Stan części:", tb.Combobox(grid, textvariable=cond_var,
+                                           values=["SPRAWNA / NIEWYKORZYSTANA", "USZKODZONA", "DO OCENY"], state="readonly", width=20))
+        row(6, "Lokalizacja zwrotu:", tb.Entry(grid, textvariable=loc_var, width=28))
+        row(7, "Notatka:", tb.Entry(grid, textvariable=note_var, width=28))
+        code_var.trace_add("write", _fill_info)
+        _fill_info()
+
+        def _save():
+            code = code_var.get().strip().replace(" ", "").upper()
+            if not code:
+                return messagebox.showwarning("Zwrot", "Podaj kod części.", parent=win)
+            qty = _var_int(qty_var, 1)
+            if qty <= 0:
+                return messagebox.showwarning("Zwrot", "Ilość musi być większa od 0.", parent=win)
+            info = self.products_db.get(code)
+            name = info.get("name", "") if info else code
+            doc_id = self.generate_next_id("ZWR")
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+            mag = mag_var.get()
+            ret_row = [doc_id, now_str, code, name, qty, mag, issue_var.get().strip(), pv_var.get().strip(),
+                       cond_var.get(), loc_var.get().strip(), self.current_user or self.get_operator_signature(), note_var.get().strip()]
+            cur_local = self.get_safe_int(info["stocks"].get(mag, 0)) if info else 0
+            if info:
+                info["stocks"][mag] = cur_local + qty
+            op = {
+                "type": "ZWROT", "row_idx": info.get("row_index", -1) if info else -1,
+                "col_idx": WAREHOUSES[mag]["sheet_col"], "mag_name": mag,
+                "qty": qty, "code": code, "issue_data": ret_row,
+                "stanowisko": self.get_operator_signature(),
+                "expected": cur_local if info else None,
+            }
+            self._queue_op_id(op)
+            if self.is_online and self.ws_zwroty:
+                def _cloud_ret():
+                    try:
+                        self._apply_cloud_return(op)
+                        self._ui_after(0, lambda: self.show_toast("Zwrot zapisany", f"{doc_id}: {code} x{qty} → {mag}", "success"))
+                    except CloudConflict:
+                        self._ui_after(0, lambda: self.notify_conflict(
+                            "Konflikt stanu — zwrot NIE zapisany w chmurze", f"{doc_id} ({code} x{qty})"))
+                    except Exception as e:
+                        self._queue_offline(op)
+                        self.log_error(f"Zwrot -> kolejka offline: {e}")
+                        self._ui_after(0, lambda: self.show_toast("Zapisano lokalnie", f"{doc_id} oczekuje na synchronizację.", "warning"))
+                threading.Thread(target=_cloud_ret, daemon=True).start()
+            else:
+                self._queue_offline(op)
+                self.show_toast("Zapisano lokalnie (offline)", f"{doc_id}: zwrot {code} x{qty}", "info", duration=4000)
+            self.log_operation("ZWROT_SERWISANTA", f"{doc_id} | {code} x{qty} | wydanie {issue_var.get().strip() or '-'} | PV {pv_var.get().strip() or '-'}")
+            self.refresh_stan_magazynowy()
+            self.refresh_dashboard()
+            win.destroy()
+
+        tb.Button(win, text="Zarejestruj zwrot", command=_save, bootstyle="success", padding=(12, 6)).pack(pady=12)
+
     def build_tab_wydania(self):
         top_box = tb.Labelframe(self.tab_wydania, text=" Rejestracja Wydania Części ", padding=12, bootstyle="primary")
         top_box.pack(fill=tk.X, pady=(0, 8))
@@ -4215,6 +4742,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Button(row3, text="Wyszukaj dokument (PV/REP lub FV/REP)", command=self.search_document_number, bootstyle="info-outline").pack(side=tk.LEFT)
         tb.Button(row3, text="PDF wydania (WZ z podpisami)", command=self.generate_issue_pdf, bootstyle="secondary-outline").pack(side=tk.LEFT, padx=10)
         tb.Button(row3, text="Rezerwacje serwisowe (PV/REP)", command=self.open_reservations_window, bootstyle="warning-outline").pack(side=tk.LEFT)
+        tb.Button(row3, text="Zwrot od serwisanta...", command=self.open_return_dialog, bootstyle="info").pack(side=tk.LEFT, padx=10)
 
         # Lista ostatnich wydań + cofnięcia
         hist_box = tb.Labelframe(self.tab_wydania, text=" Ostatnie Wydania & Proformy ", padding=8, bootstyle="secondary")
@@ -4235,6 +4763,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         act_bar = tb.Frame(self.tab_wydania, padding=(0, 6))
         act_bar.pack(fill=tk.X)
         tb.Button(act_bar, text="Zgłoś cofnięcie zaznaczonego", command=self.request_undo_wydanie, bootstyle="danger-outline").pack(side=tk.LEFT, padx=4)
+        tb.Button(act_bar, text="Zwrot do zaznaczonego wydania...", command=self._return_to_selected_issue, bootstyle="info-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(act_bar, text="Rozlicz Proformę (FV w chmurze)", command=self.settle_selected_proforma, bootstyle="warning-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(act_bar, text="Uzupełnienia FV (po ID)", command=self.open_uzupelnienia, bootstyle="info-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(act_bar, text="Pełny Podgląd Wydań (Filtry/CSV)", command=self.open_podglad_wydan, bootstyle="info").pack(side=tk.LEFT, padx=4)
@@ -4242,6 +4771,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Button(act_bar, text="Panel Admina", command=self.open_admin_panel, bootstyle="danger").pack(side=tk.RIGHT, padx=4)
         tb.Button(act_bar, text="Wczytaj ostatnie wydania", command=self.load_recent_wydania_tree, bootstyle="secondary-outline").pack(side=tk.RIGHT, padx=4)
         
+    def _return_to_selected_issue(self):
+        sel = self.tree_wydania.selection()
+        if not sel:
+            return messagebox.showinfo("Zwrot", "Zaznacz wydanie na liście, do którego ma być zwrot.", parent=self)
+        v = self.tree_wydania.item(sel[0], "values")
+        # ID, Data, Kod, Nazwa, PV/REP, FV/REP, Ilość, Magazyn, Status
+        self.open_return_dialog(prefill={"issue": str(v[0]), "code": str(v[2]).replace(" ", "").upper(),
+                                         "pv": str(v[4]), "qty": 1, "mag": str(v[7])})
+
     def on_wyd_part_selected(self, event=None):
         val = self.search_combo_wyd.get().strip()
         if not val:
@@ -5597,9 +6135,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             bootstyle="warning-outline",
         ).pack(side=tk.RIGHT, padx=4)
 
-        cols = ("Kod", "Nazwa części", "STOK", "MAGAZYN", "S2I3", "SPR", "SUMA", "Wym. STOK", "Lokalizacje", "Zamienniki", "Wym. S2I3")
+        cols = ("Kod", "Nazwa części", "STOK", "MAGAZYN", "S2I3", "SPR", "SUMA", "Wym. STOK", "Lokalizacje", "Zamienniki", "Wym. S2I3", "DEMOBIL")
         self.tree_stan = tb.Treeview(self.tab_stan, columns=cols, show="headings", height=22)
-        widths = [130, 300, 70, 85, 70, 70, 75, 85, 210, 150, 80]
+        widths = [130, 300, 70, 85, 70, 70, 75, 85, 210, 150, 80, 80]
         for c, w in zip(cols, widths):
             self.tree_stan.heading(c, text=c, command=lambda col=c: self.sort_stan_column(col))
             self.tree_stan.column(c, width=w, anchor="w" if c in ("Nazwa części", "Lokalizacje", "Zamienniki") else "center")
@@ -5663,10 +6201,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 else:
                     tag = "ok"
 
+            dem = self.demobil_stock.get(code)
+            dem_txt = (str(dem) if dem else "0") if self.ws_demobil_czesci else "-"
             self.tree_stan.insert(
                 "",
                 tk.END,
-                values=(code, name, stok, mag, s2, spr, total, req if req > 0 else "-", loc_disp, ", ".join(info.get("alts", [])), req_s2 if req_s2 > 0 else "-"),
+                values=(code, name, stok, mag, s2, spr, total, req if req > 0 else "-", loc_disp, ", ".join(info.get("alts", [])), req_s2 if req_s2 > 0 else "-", dem_txt),
                 tags=(tag,),
             )
 
@@ -6752,13 +7292,120 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         r_bar = tb.Frame(right_f)
         r_bar.pack(fill=tk.X, pady=(0, 6))
         tb.Button(r_bar, text="Eksportuj Listę Zakupową (PDF / XLSX / CSV)", command=self.generate_shopping_list_dialog, bootstyle="danger").pack(side=tk.RIGHT)
+        tb.Button(r_bar, text="Zamówienia w drodze...", command=self.open_orders_dialog, bootstyle="info-outline").pack(side=tk.LEFT)
+        tb.Button(r_bar, text="Zamów zaznaczoną", command=self._order_selected_reorder, bootstyle="warning").pack(side=tk.LEFT, padx=6)
 
-        cols_re = ("Kod", "Nazwa części", "Stan łącznie", "Wymagane", "Do zamówienia", "Wym. S2I3", "Do zam. S2I3", "Zamienniki")
+        cols_re = ("Kod", "Nazwa części", "Stan łącznie", "Wymagane", "Do zamówienia", "W drodze", "Wym. S2I3", "Do zam. S2I3", "Zamienniki")
         self.tree_reorder = tb.Treeview(right_f, columns=cols_re, show="headings", height=20)
-        for c, w in zip(cols_re, [120, 195, 80, 80, 95, 70, 85, 130]):
+        for c, w in zip(cols_re, [120, 185, 75, 75, 90, 70, 70, 85, 120]):
             self.tree_reorder.heading(c, text=c)
             self.tree_reorder.column(c, width=w, anchor="w" if c == "Nazwa części" else "center")
         self.tree_reorder.pack(fill=tk.BOTH, expand=True)
+
+    def _order_selected_reorder(self):
+        sel = self.tree_reorder.selection()
+        if not sel:
+            return messagebox.showinfo("Zamówienie", "Zaznacz pozycję z braków do zamówienia.", parent=self)
+        vals = self.tree_reorder.item(sel[0], "values")
+        code, name = str(vals[0]), str(vals[1])
+        try:
+            qty = int(float(str(vals[4]).replace(",", ".")))
+        except (ValueError, TypeError):
+            qty = 0
+        if qty <= 0:
+            return messagebox.showinfo("Zamówienie", f"{code}: brak do zamówienia (może być już w drodze).", parent=self)
+        self.create_order(code, name, qty)
+
+    def refresh_orders_dialog_if_open(self):
+        win = getattr(self, "_orders_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    self._fill_orders_tree()
+            except Exception:
+                self._orders_win = None
+                self._orders_tree = None
+
+    def _close_orders_dialog(self):
+        win = getattr(self, "_orders_win", None)
+        self._orders_win = None
+        self._orders_tree = None
+        if win is not None:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def open_orders_dialog(self):
+        if getattr(self, "_orders_win", None) is not None:
+            self._orders_win.lift()
+            return
+        win = tb.Toplevel(self)
+        self._orders_win = win
+        win.title("Zamówienia w drodze")
+        win.geometry("920x480")
+        cols = ("ID", "Data", "Kod", "Nazwa", "Zamówiono", "Przyjęto", "Pozostało", "Status", "PV/REP")
+        tree = tb.Treeview(win, columns=cols, show="headings")
+        self._orders_tree = tree
+        for c, w in zip(cols, [160, 120, 120, 220, 85, 80, 85, 115, 120]):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, anchor="w" if c == "Nazwa" else "center")
+        tree.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        bar = tb.Frame(win)
+        bar.pack(fill=tk.X, padx=10, pady=(0, 10))
+        tb.Button(bar, text="Zarejestruj dostawę...", command=self._delivery_dialog, bootstyle="success").pack(side=tk.LEFT)
+        tb.Button(bar, text="Odśwież z chmury", command=self.load_orders_from_cloud).pack(side=tk.LEFT, padx=6)
+        tb.Button(bar, text="Zamknij", command=self._close_orders_dialog).pack(side=tk.RIGHT)
+        win.protocol("WM_DELETE_WINDOW", self._close_orders_dialog)
+        self._fill_orders_tree()
+
+    def _fill_orders_tree(self):
+        tree = getattr(self, "_orders_tree", None)
+        if not tree:
+            return
+        for it in tree.get_children():
+            tree.delete(it)
+        for o in sorted(self.orders, key=lambda x: x.get("date", ""), reverse=True):
+            ordered = self.get_safe_int(o.get("qty_ordered", 0))
+            received = self.get_safe_int(o.get("qty_received", 0))
+            st = self._order_status(o)
+            tree.insert("", tk.END, values=(o.get("id", ""), o.get("date", ""), o.get("code", ""), o.get("name", ""),
+                                            ordered, received, max(0, ordered - received), st, o.get("pv", "")),
+                        tags=("ok" if st == "PRZYJETE" else "deficit",))
+
+    def _delivery_dialog(self):
+        tree = getattr(self, "_orders_tree", None)
+        sel = tree.selection() if tree else []
+        if not sel:
+            return messagebox.showinfo("Dostawa", "Zaznacz zamówienie na liście.", parent=self)
+        oid = tree.item(sel[0], "values")[0]
+        order = next((o for o in self.orders if o.get("id") == oid), None)
+        if not order:
+            return
+        left = self.get_safe_int(order.get("qty_ordered", 0)) - self.get_safe_int(order.get("qty_received", 0))
+        if left <= 0:
+            return messagebox.showinfo("Dostawa", "To zamówienie jest już w pełni przyjęte.", parent=self)
+        win = tb.Toplevel(self)
+        win.title(f"Dostawa do {order['id']}")
+        win.geometry("460x280")
+        win.grab_set()
+        tb.Label(win, text=f"{order['code']} — {order.get('name', '')}", font=("Segoe UI", 10, "bold")).pack(pady=(12, 2))
+        tb.Label(win, text=f"Do przyjęcia: {left} szt. (zamówiono {order['qty_ordered']}, już przyjęto {order['qty_received']})").pack()
+        wh_var = tk.StringVar(value="ILOŚĆ_STOK")
+        qty_var = tk.IntVar(value=left)
+        row = tb.Frame(win)
+        row.pack(pady=8)
+        tb.Label(row, text="Magazyn:").pack(side=tk.LEFT)
+        tb.Combobox(row, textvariable=wh_var, values=list(WAREHOUSES.keys()), state="readonly", width=16).pack(side=tk.LEFT, padx=4)
+        row2 = tb.Frame(win)
+        row2.pack(pady=4)
+        tb.Label(row2, text="Ilość dostawy:").pack(side=tk.LEFT)
+        tb.Spinbox(row2, from_=1, to=max(1, left), textvariable=qty_var, width=8).pack(side=tk.LEFT, padx=4)
+
+        def _ok():
+            if self.register_delivery(order, _var_int(qty_var, left), wh_var.get()):
+                win.destroy()
+        tb.Button(win, text="Przyjmij dostawę", command=_ok, bootstyle="success").pack(pady=8)
 
     def _edit_req_from_tree(self, wh_key: str = "ILOŚĆ_STOK"):
         sel = self.tree_req.selection()
@@ -6801,9 +7448,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             st = info.get("stocks", {})
             comb = sum(self.get_safe_int(q) for q in st.values())
             s2_cur = self.get_safe_int(st.get("ILOŚĆ_S2I3", 0))
-            if (req > 0 and comb < req) or (req_s2 > 0 and s2_cur < req_s2):
+            on_way = self.open_ordered_qty(code)
+            to_order = max(0, req - comb - on_way) if req > 0 else 0
+            if (req > 0 and (comb < req or on_way > 0)) or (req_s2 > 0 and s2_cur < req_s2):
                 self.tree_reorder.insert("", tk.END, values=(code, info.get("name", ""), comb,
-                                                             req if req > 0 else "-", (req - comb) if req > 0 else "-",
+                                                             req if req > 0 else "-", to_order if req > 0 else "-",
+                                                             on_way if on_way > 0 else "-",
                                                              req_s2 if req_s2 > 0 else "-", (req_s2 - s2_cur) if req_s2 > 0 else "-",
                                                              ", ".join(info.get("alts", []))), tags=("deficit",))
 
@@ -7654,6 +8304,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.ws_rezerwacje = get_or_create('REZERWACJE', SHEET_SCHEMAS['REZERWACJE'])
         self.ws_uzytkownicy = get_or_create('UŻYTKOWNICY', SHEET_SCHEMAS['UŻYTKOWNICY'], cols=8)
         self.ws_dziennik_upr = get_or_create('DZIENNIK_UPRAWNIEŃ', SHEET_SCHEMAS['DZIENNIK_UPRAWNIEŃ'], cols=6)
+        self.ws_zamowienia = get_or_create('ZAMOWIENIA', SHEET_SCHEMAS['ZAMOWIENIA'], cols=10)
+        self.ws_zwroty = get_or_create('ZWROTY', SHEET_SCHEMAS['ZWROTY'], cols=12)
 
         try:
             header_row = self.gw.retry(self.ws_arkusz1.row_values, 1)
@@ -8081,6 +8733,39 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 self._save_cloud_progress(op)
                 d = issue_data
                 self.record_historia_operacji("PRZYJĘCIE", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", str(new_val))
+        return True
+
+    def _apply_cloud_return(self, op: dict) -> bool:
+        """Zwrot od serwisanta: osobny dokument w ZWROTY + powrót sztuki na stan.
+        Powiązany z wydaniem (ID) i numerem PV/REP — to NIE jest cofnięcie operacji."""
+        with self.gsheets_lock:
+            ret_data = op["issue_data"]
+            doc_id = str(ret_data[0]) if ret_data else ""
+            flags = op.setdefault("_cloud", {})
+            if flags.get("doc") or self._sheet_has_doc(self.ws_zwroty, doc_id):
+                flags["stock"] = True
+                flags["doc"] = True
+                return True
+            qty = op.get("qty", 1)
+            code = op.get("code", "")
+            if not flags.get("stock"):
+                row_idx = self._find_row_by_code(code, strict=True) if code else -1
+                col_idx = op.get("col_idx", -1)
+                if row_idx > 0 and col_idx > 0:
+                    cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                    if op.get("expected") is not None and cur != op["expected"]:
+                        self._record_conflict(op, op["expected"], cur)
+                    self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
+                    self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
+                    op["row_idx"] = row_idx
+                flags["stock"] = True
+                self._save_cloud_progress(op)
+            if not flags.get("doc"):
+                self.gw.append_row(self.ws_zwroty, ret_data)
+                flags["doc"] = True
+                self._save_cloud_progress(op)
+                d = ret_data
+                self.record_historia_operacji("ZWROT", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", "-")
         return True
 
     def _apply_cloud_transfer(self, op: dict) -> bool:

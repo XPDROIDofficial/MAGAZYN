@@ -12553,10 +12553,17 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         "Nie drukuję pomniejszonej lub obciętej etykiety. "
                         "Wybierz w sterowniku Brother taśmę ciągłą 62 mm i format niestandardowy."
                     )
-                x = int(rect.x() + (rect.width() - qimage.width()) / 2)
-                y = int(rect.y() + (rect.height() - qimage.height()) / 2)
                 painter.fillRect(rect, QtGui.QColor("white"))
-                painter.drawImage(x, y, qimage)
+                if landscape:
+                    painter.save()
+                    painter.translate(rect.x() + rect.width(), rect.y())
+                    painter.rotate(90)
+                    painter.drawImage(0, 0, qimage)
+                    painter.restore()
+                else:
+                    x = int(rect.x() + (rect.width() - qimage.width()) / 2)
+                    y = int(rect.y() + (rect.height() - qimage.height()) / 2)
+                    painter.drawImage(x, y, qimage)
             finally:
                 painter.end()
             printed += 1

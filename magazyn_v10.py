@@ -13150,41 +13150,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             except Exception:
                 return advance + 4
 
-        def _wrap_text(draw, txt, font, max_width):
-            lines = []
-            for paragraph in str(txt).split("\n"):
-                if paragraph == "":
-                    lines.append("")
-                    continue
-                current = ""
-                for word in paragraph.split(" "):
-                    candidate = word if not current else current + " " + word
-                    if _text_width(draw, candidate, font) <= max_width:
-                        current = candidate
-                        continue
-                    if current:
-                        lines.append(current)
-                        current = ""
-                    while word and _text_width(draw, word, font) > max_width:
-                        fit = 1
-                        for idx in range(1, len(word) + 1):
-                            if _text_width(draw, word[:idx], font) <= max_width:
-                                fit = idx
-                            else:
-                                break
-                        lines.append(word[:fit])
-                        word = word[fit:]
-                    current = word
-                if current:
-                    lines.append(current)
-            return lines or [""]
-
         elements = []
         no_wrap = rotation in (90, 270)
         for txt, base_sz, bold, pkey in text_elements:
             font = _label_font(_font_px(base_sz, pkey), bold)
-            lines = str(txt).split("\n") if no_wrap else _wrap_text(meas_draw, txt, font, content_width)
-            for line in lines:
+            for line in str(txt).split("\n"):
                 if not line:
                     element = Image.new("RGB", (1, max(8, _font_px(base_sz, pkey))), "white")
                 else:
@@ -13194,8 +13164,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     element = Image.new("RGB", (w, h), "white")
                     element_draw = ImageDraw.Draw(element)
                     element_draw.text((2 - bb[0], 2 - bb[1]), line, font=font, fill="black")
-                if rotation:
-                    element = element.rotate(-rotation, expand=True)
+                element_rotation = rotation
+                if not no_wrap and _text_width(meas_draw, line, font) > content_width:
+                    element_rotation = (rotation + 90) % 360
+                if element_rotation:
+                    element = element.rotate(-element_rotation, expand=True)
                 if element.width > content_width:
                     raise RuntimeError(
                         "Znak lub element tekstu jest szerszy niż obszar druku taśmy 62 mm. "

@@ -4185,14 +4185,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         actions = tb.Frame(top)
         actions.pack(fill=tk.X, pady=8)
-        tb.Button(actions, text="WYDAJ", command=self.mag_action_issue, bootstyle="danger", padding=(18, 10),
-                  font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=4)
-        tb.Button(actions, text="PRZYJMIJ", command=self.mag_action_receive, bootstyle="success", padding=(18, 10),
-                  font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=4)
-        tb.Button(actions, text="ZWROT", command=self.mag_action_return, bootstyle="info", padding=(18, 10),
-                  font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=4)
-        tb.Button(actions, text="PRZESUŃ", command=self.mag_action_transfer, bootstyle="warning", padding=(18, 10),
-                  font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT, padx=4)
+        tb.Button(actions, text="WYDAJ", command=self.mag_action_issue, bootstyle="danger", padding=(18, 10)).pack(side=tk.LEFT, padx=4)
+        tb.Button(actions, text="PRZYJMIJ", command=self.mag_action_receive, bootstyle="success", padding=(18, 10)).pack(side=tk.LEFT, padx=4)
+        tb.Button(actions, text="ZWROT", command=self.mag_action_return, bootstyle="info", padding=(18, 10)).pack(side=tk.LEFT, padx=4)
+        tb.Button(actions, text="PRZESUŃ", command=self.mag_action_transfer, bootstyle="warning", padding=(18, 10)).pack(side=tk.LEFT, padx=4)
 
         bottom = tb.Frame(self.tab_magazynier)
         bottom.pack(fill=tk.BOTH, expand=True, pady=(6, 0))

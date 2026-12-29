@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-APP_VERSION = "10.2"
+APP_VERSION = "10.10"
 
 """
 ZINTEGROWANY SYSTEM MAGAZYNOWO-REMANENTOWY & WYCENIARKA
@@ -15,6 +15,7 @@ from contextlib import closing
 import glob
 import io
 import json
+import math
 import os
 import queue
 import random
@@ -23,6 +24,7 @@ import shutil
 import smtplib
 import socket
 import sqlite3
+import struct
 import threading
 import time
 import zipfile
@@ -111,9 +113,9 @@ except ImportError:
 
 # Etykiety / kody kreskowe
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageTk
+    from PIL import Image, ImageDraw, ImageFont, ImageTk, ImageChops
 except ImportError:
-    Image = ImageDraw = ImageFont = ImageTk = None
+    Image = ImageDraw = ImageFont = ImageTk = ImageChops = None
 
 try:
     import barcode
@@ -134,6 +136,10 @@ except ImportError:
 # ETYKIETY — drukarka: Brother QL-600, taśma DK-22212 (62 mm, ciągła), 300 dpi
 # =============================================================================
 LABEL_PRINT_HEIGHT_PX = 696          # wysokość druku dla taśmy 62 mm przy 300 dpi
+LABEL_TAPE_WIDTH_PX = round(62 * 300 / 25.4)
+LABEL_QL_DEVICE_WIDTH_PX = 720
+LABEL_QL_MIN_HEIGHT_PX = 150
+LABEL_QL_MAX_HEIGHT_PX = 11811
 LABEL_PRINTER_INFO = "Brother QL-600 — taśma DK-22212 (62 mm), 300 dpi"
 
 _LABEL_FONT_CANDIDATES = (
@@ -166,7 +172,51 @@ def _default_label_layout():
         "scale": {k: 100 for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
         "barcode_h": 0,
         "qr_size": 0,
+        "content_rotation": 0,
+        "center_h": False,
+        "center_v": False,
+        "line_spacing": 0,
+        "manual_length_mm": 0,
     }
+
+
+def _label_content_bbox(img):
+    if img is None or ImageChops is None:
+        return None
+    try:
+        background = Image.new("RGB", img.size, "white")
+        return ImageChops.difference(img.convert("RGB"), background).getbbox()
+    except Exception:
+        return None
+
+
+def _postprocess_label_image(img, template):
+    if img is None:
+        return None
+    center_h = bool(template.get("center_h", False))
+    center_v = bool(template.get("center_v", False))
+    if not center_h and not center_v:
+        return img
+    bbox = _label_content_bbox(img)
+    if not bbox:
+        return img
+    content = img.crop(bbox)
+    dx = img.width // 2 - (bbox[0] + bbox[2]) // 2 if center_h else 0
+    dy = img.height // 2 - (bbox[1] + bbox[3]) // 2 if center_v else 0
+    output = Image.new("RGB", img.size, "white")
+    output.paste(content, (bbox[0] + dx, bbox[1] + dy))
+    return output
+
+
+def _pad_label_to_tape(img, content_rotation):
+    if img is None:
+        return None
+    target = LABEL_TAPE_WIDTH_PX
+    if img.width >= target:
+        return img
+    output = Image.new("RGB", (target, img.height), "white")
+    output.paste(img, ((target - img.width) // 2, 0))
+    return output
 
 
 def _default_label_templates():
@@ -456,12 +506,20 @@ def _var_int(var, default=0):
         return int(default)
 
 
+def _label_content_rotation(value):
+    try:
+        rotation = int(float(value or 0)) % 360
+    except Exception:
+        return 0
+    return rotation if rotation in (0, 90, 180, 270) else 0
+
+
 # =============================================================================
 # I18N — TŁUMACZENIA PL / EN / ES
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.2",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.9",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -1345,7 +1403,13 @@ def get_default_db_structure():
         "error_log": [],
         "label_queue": [],
         "orders": [],
+        "orders_dirty": False,
+        "orders_dirty_ids": [],
+        "orders_changes": {},
         "repairs": {},
+        "repairs_dirty": False,
+        "repairs_dirty_ids": [],
+        "repairs_changes": {},
         "users": {},
         "auth": {"user": "", "role": ""},
         "user_hidden_tabs": {},
@@ -1763,11 +1827,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.closing = False
         self.net_watch_job = None
         self.backup_job = None
+        self._drain_ui_job = None
 
         # Bezpieczny dispatcher UI: watki tla wrzucaja funkcje do kolejki,
         # petla glowna odbiera je w _drain_ui_queue (tkinter nie jest thread-safe).
         self._ui_queue = queue.Queue()
-        self.after(200, self._drain_ui_queue)
+        self._ui_timers = set()
+        self._ui_timers_lock = threading.Lock()
+        self._drain_ui_job = self.after(200, self._drain_ui_queue)
 
         self.client = None
         self.spreadsheet = None
@@ -1861,6 +1928,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "surplus": ("#1a334d", "#99ccff"),
                 "neutral": ("#2b3035", "#e0e0e0"),
                 "brak": ("#7a2021", "#ffffff"),
+                "s2i3_deficit": ("#4d3d1a", "#ffd966"),
             }
         else:
             colors = {
@@ -1869,6 +1937,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "surplus": ("#cce5ff", "#004085"),
                 "neutral": ("#ffffff", "#212529"),
                 "brak": ("#f8d7da", "#721c24"),
+                "s2i3_deficit": ("#fff3cd", "#856404"),
             }
 
         trees = [
@@ -1920,6 +1989,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         settings_menu.add_command(label="Ustawienia Wyceniarki (Mnożniki / Próg / E-mail)", command=self.open_pricer_settings)
         settings_menu.add_command(label="Szablony wiadomości Panasonic...", command=self.open_panasonic_templates)
         settings_menu.add_command(label="Marże na grupy części...", command=self.open_margin_groups_editor)
+        settings_menu.add_command(label="Drukarka etykiet Brother (bez okna wydruku)...", command=self.open_label_printer_settings)
         settings_menu.add_separator()
         settings_menu.add_command(label="Kopie zapasowe (częstotliwość / folder / przywracanie)...", command=self.open_backup_manager)
         settings_menu.add_separator()
@@ -2056,6 +2126,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 pass  # okno zniszczone
 
     def _hourly_refresh_tick(self):
+        self.auto_refresh_job = None
+        if self.closing:
+            return
         if self.is_online:
             self.update_status("Automatyczne odświeżanie godzinowe z Google Sheets...")
             self.start_refresh_data()
@@ -2207,21 +2280,70 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.db["orders"] = self.orders
             save_local_db(self.db)
 
+    def _dirty_record_ids(self, kind: str) -> set:
+        raw = self.db.get(f"{kind}_dirty_ids", [])
+        ids = {str(x).strip() for x in raw if x is not None and str(x).strip()} if isinstance(raw, list) else set()
+        if not ids:
+            changes = self.db.get(f"{kind}_changes", {})
+            if isinstance(changes, dict):
+                ids = {str(k).strip() for k in changes if str(k).strip()}
+        return ids
+
+    def _set_dirty_record_ids(self, kind: str, ids: set):
+        values = sorted(str(x) for x in ids if str(x).strip())
+        self.db[f"{kind}_dirty_ids"] = values
+        self.db[f"{kind}_dirty"] = bool(values)
+        save_local_db(self.db)
+
+    def _mark_order_change(self, order: dict, fields, received_delta: int = 0, is_new: bool = False):
+        oid = str(order.get("id", "")).strip()
+        if not oid:
+            return
+        changes = self.db.setdefault("orders_changes", {})
+        if not isinstance(changes, dict):
+            changes = {}
+            self.db["orders_changes"] = changes
+        item = changes.setdefault(oid, {"fields": [], "received_delta": 0, "is_new": False})
+        item["fields"] = sorted(set(item.get("fields", [])) | set(fields))
+        item["received_delta"] = self.get_safe_int(item.get("received_delta", 0)) + int(received_delta or 0)
+        item["is_new"] = bool(item.get("is_new") or is_new)
+        ids = self._dirty_record_ids("orders")
+        ids.add(oid)
+        self._set_dirty_record_ids("orders", ids)
+        save_local_db(self.db)
+
+    def _clear_order_change(self, oid: str):
+        changes = self.db.get("orders_changes", {})
+        if isinstance(changes, dict):
+            changes.pop(str(oid), None)
+        ids = self._dirty_record_ids("orders")
+        ids.discard(str(oid))
+        self._set_dirty_record_ids("orders", ids)
+
+    def _order_from_row(self, row) -> dict:
+        r = list(row or [])
+        g = lambda i: str(r[i]).strip() if len(r) > i else ""
+        return {
+            "id": g(0), "date": g(1), "code": g(2).replace(" ", "").upper(), "name": g(3),
+            "qty_ordered": self.get_safe_int(g(4)), "qty_received": self.get_safe_int(g(5)),
+            "status": g(6), "pv": g(7), "note": g(8), "created_by": g(9),
+        }
+
     def load_orders_from_cloud(self):
         if not (self.is_online and self.ws_zamowienia):
             return
         try:
             rows = self.gw.get_all_values(self.ws_zamowienia)
-            orders = []
-            for r in rows[1:]:
-                if not r or not str(r[0]).strip():
-                    continue
-                g = lambda i: str(r[i]).strip() if len(r) > i else ""
-                orders.append({
-                    "id": g(0), "date": g(1), "code": g(2).replace(" ", "").upper(), "name": g(3),
-                    "qty_ordered": self.get_safe_int(g(4)), "qty_received": self.get_safe_int(g(5)),
-                    "status": g(6), "pv": g(7), "note": g(8), "created_by": g(9),
-                })
+            remote_orders = [self._order_from_row(r) for r in rows[1:] if r and str(r[0]).strip()]
+            dirty_ids = self._dirty_record_ids("orders")
+            if not dirty_ids and self.db.get("orders_dirty"):
+                dirty_ids = {str(o.get("id", "")) for o in self.orders if str(o.get("id", "")).strip()}
+            local_by_id = {str(o.get("id", "")): o for o in self.orders}
+            remote_ids = {str(o.get("id", "")) for o in remote_orders}
+            orders = [local_by_id.get(str(o.get("id", "")), o) if str(o.get("id", "")) in dirty_ids else o
+                      for o in remote_orders]
+            orders.extend(o for oid, o in local_by_id.items()
+                          if oid in dirty_ids and oid not in remote_ids)
             self.orders = orders
             self.save_orders_local()
             self._ui_after(0, self.refresh_reorder_table)
@@ -2234,46 +2356,85 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 o.get("qty_ordered", 0), o.get("qty_received", 0), self._order_status(o),
                 o.get("pv", ""), o.get("note", ""), o.get("created_by", "")]
 
+    def _merged_order_values(self, remote_row, order: dict, change: dict) -> list:
+        local_vals = self._orders_row_values(order)
+        vals = list(remote_row or [])
+        vals += [""] * max(0, 10 - len(vals))
+        fields = set((change or {}).get("fields", [])) or {
+            "id", "date", "code", "name", "qty_ordered", "qty_received", "status", "pv", "note", "created_by"
+        }
+        columns = {"id": 0, "date": 1, "code": 2, "name": 3, "qty_ordered": 4,
+                   "qty_received": 5, "status": 6, "pv": 7, "note": 8, "created_by": 9}
+        is_new = bool((change or {}).get("is_new"))
+        delta = self.get_safe_int((change or {}).get("received_delta", 0))
+        for field, idx in columns.items():
+            if field not in fields:
+                continue
+            if field == "qty_received" and delta and not is_new:
+                ordered = self.get_safe_int(vals[4])
+                current = self.get_safe_int(vals[5])
+                vals[idx] = min(ordered, current + delta) if ordered > 0 else current + delta
+            else:
+                vals[idx] = local_vals[idx]
+        vals[6] = self._order_status(self._order_from_row(vals))
+        return vals
+
     def push_order_to_cloud(self, oid: str) -> bool:
-        """Upsert JEDNEGO zamówienia po ID (update wiersza lub append).
-        Nie nadpisuje całego arkusza — zamówienia innych stanowisk zostają."""
+        """Wysyła tylko zmienione pole zamówienia na bieżący wiersz chmury."""
+        oid = str(oid).strip()
         if not (self.is_online and self.ws_zamowienia):
-            self.db["orders_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("orders")
+            ids.add(oid)
+            self._set_dirty_record_ids("orders", ids)
             return False
-        order = next((o for o in self.orders if str(o.get("id", "")) == str(oid)), None)
+        order = next((o for o in self.orders if str(o.get("id", "")) == oid), None)
         if order is None:
             return False
         try:
             with self.gsheets_lock:
                 rows = self.gw.get_all_values(self.ws_zamowienia)
-            target = next((i for i, r in enumerate(rows, start=1)
-                           if i > 1 and r and str(r[0]).strip() == str(oid)), None)
-            vals = self._orders_row_values(order)
-            if target:
-                self.gw.update_ranges(self.ws_zamowienia,
-                                      [{"range": f"A{target}:J{target}", "values": [vals]}],
-                                      value_input_option="RAW")
-            else:
-                self.gw.append_row(self.ws_zamowienia, vals)
+                target = next((i for i, r in enumerate(rows, start=1)
+                               if i > 1 and r and str(r[0]).strip() == oid), None)
+                changes = self.db.get("orders_changes", {})
+                change = changes.get(oid, {}) if isinstance(changes, dict) else {}
+                vals = (self._merged_order_values(rows[target - 1], order, change) if target
+                        else self._orders_row_values(order))
+                if target:
+                    self.gw.update_ranges(self.ws_zamowienia,
+                                          [{"range": f"A{target}:J{target}", "values": [vals]}],
+                                          value_input_option="RAW")
+                else:
+                    self.gw.append_row(self.ws_zamowienia, vals)
+                order.clear()
+                order.update(self._order_from_row(vals))
+                self.save_orders_local()
+                self._clear_order_change(oid)
             return True
         except Exception as e:
-            self.db["orders_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("orders")
+            ids.add(oid)
+            self._set_dirty_record_ids("orders", ids)
             self.log_error(f"Zapis zamówienia {oid}: {e}")
             return False
 
     def push_all_orders_to_cloud(self) -> bool:
+        ids = self._dirty_record_ids("orders")
+        if not ids and self.db.get("orders_dirty"):
+            ids = {str(o.get("id", "")) for o in self.orders if str(o.get("id", "")).strip()}
+        if not ids:
+            self.db["orders_dirty"] = False
+            save_local_db(self.db)
+            return True
         ok = True
-        for o in list(self.orders):
-            ok = self.push_order_to_cloud(o.get("id", "")) and ok
-        if ok:
+        for oid in sorted(ids):
+            ok = self.push_order_to_cloud(oid) and ok
+        if not self._dirty_record_ids("orders"):
             self.db["orders_dirty"] = False
             save_local_db(self.db)
         return ok
 
     def save_orders_to_cloud(self, reason=""):
-        """Zgodność wsteczna: wysyłka wszystkich lokalnych zamówień pojedynczo."""
+        """Wysyła wyłącznie zamówienia oznaczone jako niezsynchronizowane."""
         return self.push_all_orders_to_cloud()
 
     def create_order(self, code: str, name: str, qty: int, pv: str = "", note: str = ""):
@@ -2288,7 +2449,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "created_by": self.current_user or self.get_operator_signature(),
         }
         self.orders.append(order)
-        self.save_orders_to_cloud(reason="nowe zamówienie")
+        self._mark_order_change(order, ["id", "date", "code", "name", "qty_ordered", "qty_received",
+                                        "status", "pv", "note", "created_by"], is_new=True)
+        self.save_orders_local()
+        self.push_order_to_cloud(order["id"])
         self.log_operation("ZAMOWIENIE", f"{order['id']} | {code} x{qty}")
         self.refresh_reorder_table()
         self.show_toast("Zamówienie utworzone", f"{order['id']}: {code} x{qty} (W DRODZE)", "success")
@@ -2334,7 +2498,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self._queue_offline(op)
         order["qty_received"] = self.get_safe_int(order.get("qty_received", 0)) + qty
         order["status"] = self._order_status(order)
-        self.save_orders_to_cloud(reason=f"dostawa do {order['id']}")
+        self._mark_order_change(order, ["qty_received", "status"], received_delta=qty)
+        self.save_orders_local()
+        self.push_order_to_cloud(order["id"])
         self.log_operation("DOSTAWA_ZAMOWIENIA", f"{order['id']} | {code} +{qty} ({order['status']})")
         self.refresh_stan_magazynowy()
         self.refresh_reorder_table()
@@ -3687,24 +3853,109 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.db["repairs"] = self.repairs
             save_local_db(self.db)
 
+    def _repair_from_row(self, row) -> dict:
+        r = list(row or [])
+        g = lambda i: str(r[i]).strip() if len(r) > i else ""
+        try:
+            positions = json.loads(g(3)) if g(3) else []
+        except Exception:
+            positions = []
+        if not isinstance(positions, list):
+            positions = []
+        return {"rep": g(0).upper(), "date": g(1), "employee": g(2), "positions": positions,
+                "settled": g(4).upper() in ("TAK", "TRUE", "1", "YES"), "settled_by": g(5),
+                "settled_at": g(6), "note": g(7)}
+
+    def _mark_repair_change(self, rep: str, fields, position_delta: dict = None,
+                            settlement: dict = None, is_new: bool = False):
+        rep = str(rep or "").strip().upper()
+        if not rep:
+            return
+        changes = self.db.setdefault("repairs_changes", {})
+        if not isinstance(changes, dict):
+            changes = {}
+            self.db["repairs_changes"] = changes
+        item = changes.setdefault(rep, {"fields": [], "position_deltas": [], "is_new": False})
+        item["fields"] = sorted(set(item.get("fields", [])) | set(fields))
+        if position_delta:
+            item.setdefault("position_deltas", []).append(dict(position_delta))
+        if settlement:
+            item.update(dict(settlement))
+        item["is_new"] = bool(item.get("is_new") or is_new)
+        ids = self._dirty_record_ids("repairs")
+        ids.add(rep)
+        self._set_dirty_record_ids("repairs", ids)
+        save_local_db(self.db)
+
+    def _clear_repair_change(self, rep: str):
+        changes = self.db.get("repairs_changes", {})
+        if isinstance(changes, dict):
+            changes.pop(str(rep).upper(), None)
+        ids = self._dirty_record_ids("repairs")
+        ids.discard(str(rep).upper())
+        self._set_dirty_record_ids("repairs", ids)
+
+    def _merged_repair_card(self, remote_card: dict, local_card: dict, change: dict) -> dict:
+        change = change or {}
+        if not remote_card:
+            return local_card
+        merged = dict(remote_card)
+        merged["positions"] = [dict(p) for p in remote_card.get("positions", [])]
+        fields = set((change or {}).get("fields", []))
+        deltas = list((change or {}).get("position_deltas", []))
+        if deltas:
+            for delta in deltas:
+                code = str(delta.get("code", "")).replace(" ", "").upper()
+                delta_qty = self.get_safe_int(delta.get("qty", 0))
+                match = next((p for p in merged["positions"]
+                              if str(p.get("code", "")).replace(" ", "").upper() == code), None)
+                if match is None:
+                    if delta_qty > 0:
+                        merged["positions"].append({
+                            "code": code, "name": delta.get("name", ""), "qty": delta_qty,
+                            "return": bool(delta.get("return")), "cost": self.get_safe_float(delta.get("cost", 0.0)),
+                        })
+                    continue
+                new_qty = self.get_safe_int(match.get("qty", 0)) + delta_qty
+                if new_qty <= 0:
+                    merged["positions"].remove(match)
+                else:
+                    match["qty"] = new_qty
+                    if delta_qty > 0:
+                        match["name"] = delta.get("name", match.get("name", ""))
+                        match["return"] = bool(match.get("return")) or bool(delta.get("return"))
+                        match["cost"] = self.get_safe_float(delta.get("cost", match.get("cost", 0.0)))
+        elif "positions" in fields:
+            merged["positions"] = [dict(p) for p in local_card.get("positions", [])]
+        for field in ("date", "employee", "note"):
+            if field in fields:
+                merged[field] = local_card.get(field, "")
+        if "settled" in fields or "settled" in change:
+            merged["settled"] = bool(change.get("settled", local_card.get("settled", False)))
+            merged["settled_by"] = change.get("settled_by", local_card.get("settled_by", ""))
+            merged["settled_at"] = change.get("settled_at", local_card.get("settled_at", ""))
+        return merged
+
     def load_repairs_from_cloud(self):
         if not (self.is_online and self.ws_naprawy):
             return
         try:
             rows = self.gw.get_all_values(self.ws_naprawy)
+            remote_cards = [self._repair_from_row(r) for r in rows[1:] if r and str(r[0]).strip()]
+            dirty_ids = self._dirty_record_ids("repairs")
+            if not dirty_ids and self.db.get("repairs_dirty"):
+                dirty_ids = {str(r).upper() for r in self.repairs if str(r).strip()}
+            dirty_norms = {self._norm_rep(rep) for rep in dirty_ids}
+            local_by_norm = {self._norm_rep(rep): (rep, card) for rep, card in self.repairs.items()}
+            remote_norms = {self._norm_rep(c["rep"]) for c in remote_cards}
             repairs = {}
-            for r in rows[1:]:
-                if not r or not str(r[0]).strip():
-                    continue
-                g = lambda i: str(r[i]).strip() if len(r) > i else ""
-                rep = g(0).upper()
-                try:
-                    positions = json.loads(g(3)) if g(3) else []
-                except Exception:
-                    positions = []
-                repairs[rep] = {"rep": rep, "date": g(1), "employee": g(2), "positions": positions,
-                                "settled": g(4).upper() in ("TAK", "TRUE", "1", "YES"),
-                                "settled_by": g(5), "settled_at": g(6), "note": g(7)}
+            for card in remote_cards:
+                norm = self._norm_rep(card["rep"])
+                local_entry = local_by_norm.get(norm)
+                repairs[card["rep"]] = local_entry[1] if norm in dirty_norms and local_entry else card
+            for norm, (key, card) in local_by_norm.items():
+                if norm in dirty_norms and norm not in remote_norms:
+                    repairs[key] = card
             self.repairs = repairs
             self.save_repairs_local()
             self._ui_after(0, self.refresh_zwroty_tab)
@@ -3718,78 +3969,108 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 c.get("settled_at", ""), c.get("note", "")]
 
     def push_repair_to_cloud(self, rep: str) -> bool:
-        """Upsert JEDNEJ karty REP po numerze REP (update wiersza lub append).
-        Nie nadpisuje całego arkusza — karty innych stanowisk zostają nietknięte."""
+        """Scala zmiany karty z bieżącym wierszem NAPRAWY zamiast nadpisywać cache."""
+        rep = str(rep or "").strip().upper()
         if not (self.is_online and self.ws_naprawy):
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("repairs")
+            ids.add(rep)
+            self._set_dirty_record_ids("repairs", ids)
             return False
-        card = self.repairs.get(rep)
+        card_key = next((key for key in self.repairs if self._norm_rep(key) == self._norm_rep(rep)), rep)
+        card = self.repairs.get(card_key)
         if card is None:
             return False
+        rep = str(card.get("rep", rep)).strip().upper()
         try:
             with self.gsheets_lock:
                 rows = self.gw.get_all_values(self.ws_naprawy)
-            target = next((i for i, r in enumerate(rows, start=1)
-                           if i > 1 and r and str(r[0]).strip().upper() == rep), None)
-            vals = self._repairs_row_values(card)
-            if target:
-                self.gw.update_ranges(self.ws_naprawy,
-                                      [{"range": f"A{target}:H{target}", "values": [vals]}],
-                                      value_input_option="RAW")
-            else:
-                self.gw.append_row(self.ws_naprawy, vals)
+                target = next((i for i, r in enumerate(rows, start=1)
+                               if i > 1 and r and self._norm_rep(r[0]) == self._norm_rep(rep)), None)
+                remote_card = self._repair_from_row(rows[target - 1]) if target else None
+                changes = self.db.get("repairs_changes", {})
+                change = changes.get(rep, {}) if isinstance(changes, dict) else {}
+                if not change:
+                    change = {"fields": ["date", "employee", "positions", "settled", "settled_by", "settled_at", "note"]}
+                merged = self._merged_repair_card(remote_card, card, change) if remote_card else card
+                vals = self._repairs_row_values(merged)
+                if target:
+                    self.gw.update_ranges(self.ws_naprawy,
+                                          [{"range": f"A{target}:H{target}", "values": [vals]}],
+                                          value_input_option="RAW")
+                else:
+                    self.gw.append_row(self.ws_naprawy, vals)
+                self.repairs[card_key] = merged
+                self.save_repairs_local()
+                self._clear_repair_change(rep)
             return True
         except Exception as e:
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("repairs")
+            ids.add(rep)
+            self._set_dirty_record_ids("repairs", ids)
             self.log_error(f"Zapis karty NAPRAWY {rep}: {e}")
             return False
 
     def push_all_repairs_to_cloud(self) -> bool:
-        """Wysyła lokalne karty pojedynczo (upsert po REP). Bezpieczne przy wielu stanowiskach."""
+        ids = self._dirty_record_ids("repairs")
+        if not ids and self.db.get("repairs_dirty"):
+            ids = {str(r).upper() for r in self.repairs if str(r).strip()}
+        if not ids:
+            self.db["repairs_dirty"] = False
+            save_local_db(self.db)
+            return True
         ok = True
-        for rep in list(self.repairs.keys()):
+        for rep in sorted(ids):
             ok = self.push_repair_to_cloud(rep) and ok
-        if ok:
+        if not self._dirty_record_ids("repairs"):
             self.db["repairs_dirty"] = False
             save_local_db(self.db)
         return ok
 
     def save_repairs_to_cloud(self, reason=""):
-        """Zgodność wsteczna: zapis pojedynczej zmienionej karty (reason opcjonalny)."""
+        """Wysyła wyłącznie karty oznaczone jako niezsynchronizowane."""
         return self.push_all_repairs_to_cloud()
 
     def _upsert_repair_position(self, rep: str, code: str, name: str, qty: int,
                                 req_return: bool, cost: float, date: str):
         """Dopisuje/łączy pozycję wydanej części w karcie naprawy REP."""
-        card = self.repairs.get(rep)
+        rep = str(rep or "").strip().upper()
+        card = self._find_repair_card(rep)
+        is_new = card is None
+        reopened = False
         if card is None:
             card = {"rep": rep, "date": date, "employee": self.current_user or "",
                     "positions": [], "settled": False, "settled_by": "", "settled_at": "", "note": ""}
             self.repairs[rep] = card
         elif card.get("settled") and req_return:
-            # Nowe wydanie do tej samej REP po rozliczeniu = nowy cykl naprawy;
-            # rozliczenie DEMOBIL-owe nadal nie jest cofane samo z siebie.
+            reopened = True
             card["settled"] = False
             card["settled_by"] = ""
             card["settled_at"] = ""
             self.log_operation("NAPRAWA_REOTWARCIE", f"{rep} — nowa pozycja po rozliczeniu")
+        clean_code = str(code or "").replace(" ", "").upper()
         for p in card["positions"]:
-            if str(p.get("code", "")).upper() == code:
+            if str(p.get("code", "")).replace(" ", "").upper() == clean_code:
                 p["qty"] = self.get_safe_int(p.get("qty", 0)) + qty
                 p["return"] = bool(p.get("return")) or req_return
                 p["cost"] = cost
                 break
         else:
-            card["positions"].append({"code": code, "name": name, "qty": qty,
+            card["positions"].append({"code": clean_code, "name": name, "qty": qty,
                                       "return": bool(req_return), "cost": cost})
+        fields = ["positions"]
+        settlement = None
+        if reopened:
+            fields += ["settled", "settled_by", "settled_at"]
+            settlement = {"settled": False, "settled_by": "", "settled_at": ""}
+        self._mark_repair_change(
+            card["rep"], fields,
+            position_delta={"code": clean_code, "name": name, "qty": qty,
+                            "return": bool(req_return), "cost": cost},
+            settlement=settlement, is_new=is_new,
+        )
         self.save_repairs_local()
         if self.is_online and self.ws_naprawy:
-            threading.Thread(target=self.push_repair_to_cloud, args=(rep,), daemon=True).start()
-        else:
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
+            threading.Thread(target=self.push_repair_to_cloud, args=(card["rep"],), daemon=True).start()
 
     @staticmethod
     def _norm_rep(value) -> str:
@@ -3813,26 +4094,26 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def _undo_repair_position(self, pv_val: str, code: str, qty: int):
         """Cofnięcie wydania REP: koryguje/usuwa pozycję w karcie naprawy, żeby
         naprawa nie czekała na zwrot po cofniętym wydaniu."""
-        rep = str(pv_val or "").strip()
+        rep = re.split(r"\s+\[PONAD STAN:", str(pv_val or ""), maxsplit=1)[0].strip()
         if not rep:
             return
         card = self._find_repair_card(rep)
         if not card:
             return
+        clean_code = str(code or "").replace(" ", "").upper()
+        qty = max(1, self.get_safe_int(qty) or 1)
         for p in list(card.get("positions", [])):
-            if str(p.get("code", "")).replace(" ", "").upper() == code:
+            if str(p.get("code", "")).replace(" ", "").upper() == clean_code:
                 p["qty"] = self.get_safe_int(p.get("qty", 0)) - qty
                 if p["qty"] <= 0:
                     card["positions"].remove(p)
                 break
-        if not card.get("positions"):
-            self.repairs.pop(card["rep"], None)
+        card["positions"] = list(card.get("positions", []))
+        self._mark_repair_change(card["rep"], ["positions"],
+                                 position_delta={"code": clean_code, "qty": -qty})
         self.save_repairs_local()
         if self.is_online and self.ws_naprawy:
             threading.Thread(target=self.push_repair_to_cloud, args=(card["rep"],), daemon=True).start()
-        else:
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
         self.refresh_zwroty_tab()
 
     def _load_demobil_returns(self) -> list:
@@ -4231,7 +4512,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not code:
             messagebox.showinfo("Magazynier", "Najpierw zeskanuj kod części.", parent=self)
             return None, None
-        info = self.products_db.get(code)
+        _raw, code, info = self.resolve_barcode(code)
         if not info:
             messagebox.showwarning("Magazynier", f"Część {code} nie istnieje w kartotece.", parent=self)
             return None, None
@@ -4277,7 +4558,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.refresh_reorder_table()
 
     def mag_action_issue(self):
-        if not self._require_write("wydania", "wydania części (Magazynier)"):
+        if not self._require_perm("issue", "wydania części (Magazynier)", tab_key="wydania"):
             return
         code, info = self._mag_part()
         if not info:
@@ -4292,6 +4573,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showwarning("Wydaj", f"Za mały stan na {mag}: {cur} szt., próba wydania {qty}.", parent=self)
         if not self._confirm_large_qty("Wydanie", code, qty, cur):
             return
+        stocks_before = dict(info["stocks"])
         pv_val = self.mag_pv_var.get().strip()
         is_rep = pv_val.upper().startswith("REP") or self.mag_is_rep_var.get()
         req_return = bool(self.mag_return_var.get()) if is_rep else False
@@ -4303,7 +4585,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
               "issue_data": [doc_id, now_str, code, name, pv_val, "", qty, mag],
               "stanowisko": self.get_operator_signature(), "expected": cur}
         self._queue_op_id(op)
-        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": dict(info["stocks"]), "code": code})
+        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": stocks_before, "code": code, "pv": pv_val})
         if is_rep:
             cost = self.get_safe_float(info.get("cost", 0.0))
             self._upsert_repair_position(pv_val.upper(), code, name, qty, req_return, cost, now_str)
@@ -4311,7 +4593,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self._mag_after_action(code)
 
     def mag_action_receive(self):
-        if not self._require_write("przyjecia", "przyjęcia części (Magazynier)"):
+        if not self._require_perm("receive", "przyjęcia części (Magazynier)", tab_key="przyjecia"):
             return
         code, info = self._mag_part()
         if not info:
@@ -4321,6 +4603,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if qty <= 0:
             return
         cur = self.get_safe_int(info["stocks"].get(mag, 0))
+        stocks_before = dict(info["stocks"])
         info["stocks"][mag] = cur + qty
         doc_id = self.generate_next_id("PRZ")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -4329,12 +4612,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
               "issue_data": [doc_id, now_str, code, info.get("name", ""), mag, qty],
               "stanowisko": self.get_operator_signature(), "expected": cur}
         self._queue_op_id(op)
-        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": dict(info["stocks"]), "code": code})
+        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": stocks_before, "code": code})
         self._mag_execute(op, f"{doc_id}: {code} +{qty} na {mag}")
         self._mag_after_action(code)
 
     def mag_action_transfer(self):
-        if not self._require_write("wydania", "przesunięcia między magazynami (Magazynier)"):
+        if not self._require_perm("issue", "przesunięcia między magazynami (Magazynier)", tab_key="wydania"):
+            return
+        if not self._require_perm("receive", "przyjęcie przesunięcia (Magazynier)", tab_key="przyjecia"):
             return
         code, info = self._mag_part()
         if not info:
@@ -4343,10 +4628,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         src, dst = self.mag_wh_var.get(), self.mag_to_var.get()
         if src == dst:
             return messagebox.showwarning("Przesuń", "Magazyn źródłowy i docelowy muszą się różnić.", parent=self)
+        if not self._confirm_reservation_availability(code, info.get("name", ""), src, qty):
+            return
         cur_src = self.get_safe_int(info["stocks"].get(src, 0))
         cur_dst = self.get_safe_int(info["stocks"].get(dst, 0))
         if qty <= 0 or cur_src < qty:
             return messagebox.showwarning("Przesuń", f"Za mały stan na {src}: {cur_src} szt., przesunięcie {qty}.", parent=self)
+        stocks_before = dict(info["stocks"])
         info["stocks"][src] = cur_src - qty
         info["stocks"][dst] = cur_dst + qty
         doc_id = self.generate_next_id("PRS")
@@ -4356,11 +4644,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
               "from_wh": src, "to_wh": dst, "expected": cur_src + cur_dst,
               "stanowisko": self.get_operator_signature()}
         self._queue_op_id(op)
-        self.push_undo({"type": "PRZESUNIECIE", "op": op, "code": code})
+        self.push_undo({"type": "PRZESUNIECIE", "op": op, "code": code, "local": stocks_before})
         self._mag_execute(op, f"{doc_id}: {code} x{qty} {src} → {dst}")
         self._mag_after_action(code)
 
     def mag_action_return(self):
+        if not self._require_perm("receive", "zwroty części (Magazynier)", tab_key="wydania"):
+            return
         code, info = self._mag_part()
         if not info:
             return
@@ -4379,13 +4669,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 braki.append(code)
         closed = {"ZWOLNIONA", "ZAMKNIĘTA", "REALIZOWANA"}
         rez = [r for r in (self.reservations_cache or [])
-               if str(r[6]).strip().upper() not in closed] if self.reservations_cache else []
+               if str(r.get("status", "")).strip().upper() not in closed] if self.reservations_cache else []
         prof = [p for p in self.db.get("proformas", {}).values() if str(p.get("status", "")).upper() == "OCZEKUJE_NA_FV"]
         q_err = [o for o in self.db.get("offline_queue", []) if o.get("error")]
         conf = self.db.get("conflicts", [])
         rows = [
             ("Braki do zamówienia", len(braki), ", ".join(braki[:10]) or "—", "stock"),
-            ("Rezerwacje aktywne (PV/REP)", len(rez), ", ".join(str(r[2]) for r in rez[:6]) or "—", "res"),
+            ("Rezerwacje aktywne (PV/REP)", len(rez), ", ".join(str(r.get("pv", "")) for r in rez[:6]) or "—", "res"),
             ("Proformy oczekujące na FV", len(prof), ", ".join(str(p.get("id", "")) for p in prof[:6]) or "—", "prof"),
             ("Błędy synchronizacji / konflikty", len(q_err) + len(conf),
              (str(q_err[0].get("error", "")) if q_err else (f"konflikty: {len(conf)}" if conf else "—")), "sync"),
@@ -4508,9 +4798,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not messagebox.askyesno("Rozlicz naprawę", f"Rozliczyć naprawę {rep}?\nZostanie zapisane: kto i kiedy.", parent=self):
             return
         who = self.current_user or self.get_operator_signature()
+        settled_at = datetime.now().strftime("%Y-%m-%d %H:%M")
         card["settled"] = True
         card["settled_by"] = who
-        card["settled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        card["settled_at"] = settled_at
+        self._mark_repair_change(card["rep"], ["settled", "settled_by", "settled_at"],
+                                 settlement={"settled": True, "settled_by": who, "settled_at": settled_at})
         self.save_repairs_local()
         if not self.push_repair_to_cloud(rep):
             self.show_toast("Zapis lokalny", f"{rep}: rozliczenie zostanie zsynchronizowane po połączeniu.", "warning")
@@ -5170,7 +5463,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def open_return_dialog(self, prefill: dict = None):
         """Zwrot od serwisanta — OSOBNY dokument (ZWROTY), powiązany z wydaniem (ID)
         i numerem PV/REP. To nie jest cofnięcie wydania: zwracana sztuka wraca na stan."""
-        if not self._require_write("wydania", "zwroty części"):
+        if not self._require_perm("receive", "zwroty części", tab_key="wydania"):
             return
         prefill = prefill or {}
         win = tb.Toplevel(self)
@@ -5380,8 +5673,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         val = self.search_combo_wyd.get().strip()
         if not val:
             return
-        code = val.split("|")[0].strip().replace(" ", "").upper()
-        info = self.products_db.get(code)
+        _raw, code, info = self.resolve_barcode(val)
         if info:
             st = info.get("stocks", {})
             locs = self._format_locations_display(info.get("locations", {}))
@@ -5492,7 +5784,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return bool(self.db.get("settings", {}).get("remanent_w_toku"))
 
     def _execute_issue(self, raw_code, clean_code, part_info, part_name, mag_name, qty, pv_val, fv_val, is_proforma, return_required=None, is_rep_override=False):
-        if not self._require_write("wydania", "wydania części"):
+        if not self._require_perm("issue", "wydania części", tab_key="wydania"):
             return False
         if self._remanent_in_progress():
             if not messagebox.askyesno("Remanent w toku",
@@ -5516,6 +5808,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             fv_val = "PROFORMA"
 
         expected_before = cur_local if part_info and mag_name in part_info["stocks"] else None
+        stocks_before = dict(part_info["stocks"]) if part_info else None
         if expected_before is not None and expected_before < qty:
             if not self.warn_low_stock(clean_code, part_name, mag_name, qty):
                 return False
@@ -5564,7 +5857,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "expected": expected_before,
         }
         self._queue_op_id(op)
-        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": dict(part_info["stocks"]) if part_info else None, "code": clean_code})
+        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": stocks_before, "code": clean_code, "pv": pv_val})
 
         if self.is_online and self.ws_wydania:
             def _cloud_issue():
@@ -6808,7 +7101,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 hay = f"{code} {name} {loc_disp} {alt_hay}".lower()
                 if not all(t in hay for t in query.split()):
                     continue
-            if only_def and not (req > 0 and stok < req):
+            s2_deficit = req_s2 > 0 and self.get_safe_int(s2) < req_s2
+            if only_def and not ((req > 0 and stok < req) or s2_deficit):
                 continue
 
             tag = "neutral"
@@ -6819,6 +7113,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     tag = "deficit"
                 else:
                     tag = "ok"
+            if s2_deficit and tag in ("neutral", "ok"):
+                tag = "s2i3_deficit"
 
             dem = self.demobil_stock.get(code)
             dem_txt = (str(dem) if dem else "0") if self.ws_demobil_czesci else "-"
@@ -7057,6 +7353,21 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         var_tmpl = tk.StringVar(value=(templates[0].get("name", "") if templates else ""))
         var_mode = tk.StringVar(value=(templates[0].get("number_mode", "numer") if templates else "numer"))
+        initial_template = dict(_default_label_layout())
+        if templates:
+            initial_template.update(templates[0])
+
+        def _layout_int(template, key, default=0):
+            try:
+                return int(float(template.get(key, default) or default))
+            except Exception:
+                return default
+
+        var_content_rotation = tk.IntVar(value=_layout_int(initial_template, "content_rotation"))
+        var_center_h = tk.BooleanVar(value=bool(initial_template.get("center_h", False)))
+        var_center_v = tk.BooleanVar(value=bool(initial_template.get("center_v", False)))
+        var_line_spacing = tk.IntVar(value=_layout_int(initial_template, "line_spacing"))
+        var_manual_length = tk.IntVar(value=_layout_int(initial_template, "manual_length_mm"))
 
         var_mag = tk.StringVar(value="MAGAZYN")
         var_part = tk.StringVar(value=nazwa)
@@ -7085,17 +7396,30 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             combo_tmpl.config(values=new_names)
             if var_tmpl.get() not in new_names and new_names:
                 var_tmpl.set(new_names[0])
-                update_preview()
+            current = next((x for x in self.get_label_templates()
+                            if x.get("name") == var_tmpl.get()), None)
+            if current:
+                load_layout_vars(current)
+            update_preview()
         tb.Button(top_bar, text="Kreator szablonów...", command=open_kreator,
+                  bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
+        tb.Button(top_bar, text="Drukarka...", command=self.open_label_printer_settings,
                   bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
         tb.Label(top_bar, text="Treść:").pack(side=tk.LEFT, padx=(16, 0))
         for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(top_bar, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=4)
 
-        preview_frame = tb.LabelFrame(win, text="Podgląd na żywo (Taśma DK-22212 62 mm)", padding=8)
+        preview_frame = tb.LabelFrame(win, text="Podgląd wydruku na żywo (Taśma DK-22212 62 mm)", padding=8)
         preview_frame.pack(fill=tk.X, padx=15, pady=8)
         canvas = tk.Canvas(preview_frame, width=860, height=320, bg="#333333", highlightthickness=1)
         canvas.pack()
+
+        def load_layout_vars(template):
+            var_content_rotation.set(_label_content_rotation(template.get("content_rotation", 0)))
+            var_center_h.set(bool(template.get("center_h", False)))
+            var_center_v.set(bool(template.get("center_v", False)))
+            var_line_spacing.set(max(0, _layout_int(template, "line_spacing")))
+            var_manual_length.set(max(0, _layout_int(template, "manual_length_mm")))
 
         def _build_template():
             t = next((x for x in self.get_label_templates() if x.get("name") == var_tmpl.get()), None) or {}
@@ -7126,6 +7450,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         pass
                 pos[key] = [bx, by_]
             t["pos"] = pos
+            t["content_rotation"] = _label_content_rotation(var_content_rotation.get())
+            t["center_h"] = bool(var_center_h.get())
+            t["center_v"] = bool(var_center_v.get())
+            t["line_spacing"] = max(0, _var_int(var_line_spacing, 0))
+            t["manual_length_mm"] = max(0, _var_int(var_manual_length, 0))
             if var_part.get().strip():
                 t["show_name"] = True
             if var_loc.get().strip():
@@ -7138,15 +7467,41 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                             template=t, zamiennik=zam)
 
         def update_preview(*_):
-            pil_img = _render_img()
-            if pil_img is None:
-                return
-            state["pil_image"] = pil_img
-            scale = min(840 / pil_img.width, 300 / pil_img.height)
-            tk_img = ImageTk.PhotoImage(pil_img.resize((int(pil_img.width * scale), int(pil_img.height * scale))))
-            state["tk_image"] = tk_img
-            canvas.delete("all")
-            canvas.create_image(430, 160, image=tk_img, anchor="center")
+            try:
+                pil_img = _render_img()
+                if pil_img is None:
+                    canvas.delete("all")
+                    canvas.create_text(430, 160, text="Brak Pillow — podgląd niedostępny", fill="white")
+                    return
+                state["pil_image"] = pil_img
+                scale = min(840 / pil_img.width, 300 / pil_img.height)
+                tk_img = ImageTk.PhotoImage(
+                    pil_img.resize((max(1, int(pil_img.width * scale)), max(1, int(pil_img.height * scale)))))
+                state["tk_image"] = tk_img
+                canvas.delete("all")
+                canvas.create_image(430, 160, image=tk_img, anchor="center")
+            except Exception as exc:
+                self.log_error(f"Podgląd etykiety: {exc}")
+                canvas.delete("all")
+                canvas.create_text(430, 160, text=f"Podgląd niedostępny: {exc}", fill="white", width=800)
+
+        layout_bar = tb.Frame(win)
+        layout_bar.pack(fill=tk.X, padx=15, pady=(0, 6))
+        tb.Label(layout_bar, text="Obrót treści:").pack(side=tk.LEFT)
+        rotation_combo = tb.Combobox(layout_bar, textvariable=var_content_rotation,
+                                     values=[0, 90, 180, 270], state="readonly", width=6)
+        rotation_combo.pack(side=tk.LEFT, padx=4)
+        rotation_combo.bind("<<ComboboxSelected>>", update_preview)
+        tb.Label(layout_bar, text="Odstęp wierszy [px]:").pack(side=tk.LEFT, padx=(10, 4))
+        tb.Spinbox(layout_bar, from_=0, to=500, increment=5, textvariable=var_line_spacing,
+                   width=6, command=update_preview).pack(side=tk.LEFT, padx=4)
+        tb.Label(layout_bar, text="Długość [mm] (0=auto):").pack(side=tk.LEFT, padx=(10, 4))
+        tb.Spinbox(layout_bar, from_=0, to=1000, increment=5, textvariable=var_manual_length,
+                   width=7, command=update_preview).pack(side=tk.LEFT, padx=4)
+        tb.Checkbutton(layout_bar, text="Wyśrodkuj w poziomie", variable=var_center_h,
+                       command=update_preview).pack(side=tk.LEFT, padx=4)
+        tb.Checkbutton(layout_bar, text="Wyśrodkuj w pionie", variable=var_center_v,
+                       command=update_preview).pack(side=tk.LEFT, padx=4)
 
         ctrl = tb.Frame(win, padding=10)
         ctrl.pack(fill=tk.BOTH, expand=True, padx=15)
@@ -7159,13 +7514,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Entry(left_c, textvariable=var_part).pack(fill=tk.X, pady=3)
         tb.Label(left_c, text="Lokalizacja:").pack(anchor="w")
         tb.Entry(left_c, textvariable=var_loc).pack(fill=tk.X, pady=3)
-        for v in (var_mag, var_part, var_loc, var_mode):
+        for v in (var_mag, var_part, var_loc, var_mode, var_manual_length):
             v.trace_add("write", update_preview)
 
         def on_tmpl(evt=None):
             t = next((x for x in self.get_label_templates() if x.get("name") == var_tmpl.get()), None)
             if t:
                 var_mode.set(t.get("number_mode", "numer"))
+                load_layout_vars(t)
+                update_preview()
         combo_tmpl.bind("<<ComboboxSelected>>", on_tmpl)
 
         right_c = tb.LabelFrame(ctrl, text="Pozycjonowanie X / Y (px)", padding=8)
@@ -7177,16 +7534,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         def save_and_print():
             out_dir = os.path.join(os.getcwd(), "etykiety")
-            os.makedirs(out_dir, exist_ok=True)
             out_path = os.path.join(out_dir, f"etykieta_{re.sub(r'[^A-Za-z0-9_-]', '_', kod)}.png")
-            state["pil_image"].save(out_path, dpi=(300, 300))
             try:
-                os.startfile(out_path, "print")
-                self.show_toast("Drukowanie", f"Wysłano etykietę {kod} do drukarki.", "success")
-            except Exception:
-                messagebox.showinfo("Zapisano etykietę", f"Zapisano w:\n{out_path}", parent=win)
+                os.makedirs(out_dir, exist_ok=True)
+                pil_img = _render_img()
+                if pil_img is None:
+                    return messagebox.showwarning("Drukowanie", "Brak Pillow — nie można wygenerować etykiety.", parent=win)
+                state["pil_image"] = pil_img
+                pil_img.save(out_path, dpi=(300, 300))
+                self.print_label_images_direct([pil_img])
+                self.show_toast("Drukowanie", f"Wysłano etykietę {kod} bezpośrednio do drukarki.", "success")
+            except Exception as exc:
+                self.log_error(f"Bezpośredni druk etykiety {kod}: {exc}")
+                messagebox.showerror(
+                    "Bezpośredni druk",
+                    f"Nie udało się przygotować lub wysłać etykiety:\n{exc}\n\nPNG: {out_path}",
+                    parent=win)
 
-        tb.Button(win, text="Drukuj na Brother QL-600 / Zapisz PNG (./etykiety/)", command=save_and_print, bootstyle="success").pack(pady=10)
+        tb.Button(win, text="Drukuj bezpośrednio na Brother QL-600 / Zapisz PNG (./etykiety/)", command=save_and_print, bootstyle="success").pack(pady=10)
         update_preview()
 
     # =========================================================================
@@ -8988,6 +9353,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     pass
 
     def _network_watch_tick(self):
+        self.net_watch_job = None
         if self.closing:
             return
 
@@ -9063,6 +9429,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             pass  # okno zniszczone
 
     def _backup_tick(self):
+        self.backup_job = None
         if not self.closing:
             self.backup_now(False)
             self.setup_backup_scheduler()
@@ -9070,11 +9437,38 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # =========================================================================
     # OBSŁUGA ZAMKNIĘCIA (on close): sesja, kopia, bezpieczne wątki
     # =========================================================================
+    def _cancel_periodic_jobs(self):
+        jobs = [self.auto_refresh_job, self.net_watch_job, self.backup_job,
+                getattr(self, "_drain_ui_job", None)]
+        panel = getattr(self, "fgaz_panel", None)
+        if panel is not None:
+            jobs.append(getattr(panel, "_periodic_sync_job", None))
+        for job in jobs:
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+        timers = list(getattr(self, "_ui_timers", set()))
+        for timer in timers:
+            timer.cancel()
+        timers_lock = getattr(self, "_ui_timers_lock", None)
+        if timers_lock is not None:
+            with timers_lock:
+                self._ui_timers.clear()
+        self.auto_refresh_job = None
+        self.net_watch_job = None
+        self.backup_job = None
+        self._drain_ui_job = None
+        if panel is not None:
+            panel._periodic_sync_job = None
+
     def on_close(self):
         if self.closing:
             self.destroy()
             return
         self.closing = True
+        self._cancel_periodic_jobs()
         try:
             self.update_status("Zamykanie: zapis sesji, buforów i kopia zapasowa...")
             if self.session_id:
@@ -9109,12 +9503,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             create_full_backup(save_as=False, sheets_dump={}, reason="on_close")
         except Exception as e:
             self.log_error(f"on_close: kopia zapasowa: {e}")
-        for job in (self.auto_refresh_job, self.net_watch_job, self.backup_job):
-            if job:
-                try:
-                    self.after_cancel(job)
-                except Exception:
-                    pass
         deadline = time.time() + 3
         for t in threading.enumerate():
             if t is not threading.current_thread() and not t.daemon and t.is_alive():
@@ -9145,6 +9533,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         op = entry.get("op", {})
         code = entry.get("code", "")
         local = entry.get("local")
+        if etype == "WYDANIE":
+            issue_data = op.get("issue_data") or []
+            pv_val = op.get("pv") or (issue_data[4] if len(issue_data) > 4 else "")
+            if pv_val:
+                self._undo_repair_position(pv_val, code, op.get("qty", 1))
 
         def _revert_cloud():
             try:
@@ -9351,8 +9744,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 col_idx = op.get("col_idx", -1)
                 if row_idx > 0 and col_idx > 0:
                     cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                    if op.get("expected") is not None and cur != op["expected"]:
-                        self._record_conflict(op, op["expected"], cur)
                     new_val = cur + qty
                     self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
                     self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
@@ -9388,8 +9779,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 col_idx = op.get("col_idx", -1)
                 if row_idx > 0 and col_idx > 0:
                     cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                    if op.get("expected") is not None and cur != op["expected"]:
-                        self._record_conflict(op, op["expected"], cur)
                     self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
                     self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
                     op["row_idx"] = row_idx
@@ -10202,6 +10591,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
     def _drain_ui_queue(self):
         """Odbiera zadania UI wrzucone z watkow tla i wykonuje je w watku glownym."""
+        self._drain_ui_job = None
         if getattr(self, "closing", False):
             return
         try:
@@ -10215,9 +10605,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             pass
         try:
             if not getattr(self, "closing", False) and self.winfo_exists():
-                self.after(150, self._drain_ui_queue)
+                self._drain_ui_job = self.after(150, self._drain_ui_queue)
         except Exception:
-            pass  # okno zniszczone — koniec pętli UI
+            self._drain_ui_job = None
 
     def _queue_offline(self, op: dict):
         """Thread-safe dopisanie operacji do kolejki offline (mutacja + zapis pod blokada)."""
@@ -10238,7 +10628,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if getattr(self, "closing", False):
             return
         if delay_ms and delay_ms > 0:
-            threading.Timer(delay_ms / 1000.0, lambda: self._ui_queue.put(fn)).start()
+            def _enqueue():
+                try:
+                    if not getattr(self, "closing", False):
+                        self._ui_queue.put(fn)
+                finally:
+                    with self._ui_timers_lock:
+                        self._ui_timers.discard(timer)
+
+            timer = threading.Timer(delay_ms / 1000.0, _enqueue)
+            timer.daemon = True
+            with self._ui_timers_lock:
+                self._ui_timers.add(timer)
+            try:
+                timer.start()
+            except Exception:
+                with self._ui_timers_lock:
+                    self._ui_timers.discard(timer)
+                raise
         else:
             self._ui_queue.put(fn)
 
@@ -10988,11 +11395,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         raw = (self.search_combo_prz.get() or "").strip()
         if not raw:
             return
-        clean = raw.split("|")[0].strip().replace(" ", "").upper()
-        info = self.products_db.get(clean)
+        raw_code, clean, info = self.resolve_barcode(raw)
         if self.continuous_scan_var.get():
             wh = self.prz_mag_var.get() if hasattr(self, "prz_mag_var") else list(WAREHOUSES.keys())[0]
-            ok = self._execute_receipt(raw, clean, info, wh, _var_int(self.prz_qty_var, 1))
+            ok = self._execute_receipt(raw_code, clean, info, wh, _var_int(self.prz_qty_var, 1))
             if ok:
                 self.search_combo_prz.set("")
                 self._ui_after(150, lambda: self.search_combo_prz.focus_set())
@@ -11001,19 +11407,18 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showwarning(
                 "Nieznana część",
                 "Części nie ma w bazie — dodaj ją najpierw przyciskiem '+ Dodaj zupełnie nową kartotekę części'.")
-        self.show_warehouse_selection_prz(raw, clean, info)
+        self.show_warehouse_selection_prz(raw_code, clean, info)
 
     def open_prz_kreator(self):
         raw = (self.search_combo_prz.get() or "").strip()
         if not raw:
             return messagebox.showwarning("Brak części", "Wybierz lub zeskanuj część do przyjęcia.")
-        clean = raw.split("|")[0].strip().replace(" ", "").upper()
-        info = self.products_db.get(clean)
+        raw_code, clean, info = self.resolve_barcode(raw)
         if not info:
             return messagebox.showwarning(
                 "Nieznana część",
                 "Części nie ma w bazie — dodaj ją najpierw przyciskiem '+ Dodaj zupełnie nową kartotekę części'.")
-        self.show_warehouse_selection_prz(raw, clean, info)
+        self.show_warehouse_selection_prz(raw_code, clean, info)
 
     # =========================================================================
     # v9.0: SNAPSHOT OFFLINE, AUTO-KONTROLA SPÓJNOŚCI, KOPIE PRZED REMANENTEM,
@@ -11478,6 +11883,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         stocks = info.get("stocks", {})
         stok_req = self.get_safe_int(self.stok_wymagane_dict.get(clean_code, 0))
         stok_cur = self.get_safe_int(stocks.get("ILOŚĆ_STOK", 0))
+        s2_req = self.get_safe_int(self.stok_wymagane_s2i3_dict.get(clean_code, 0))
+        s2_cur = self.get_safe_int(stocks.get("ILOŚĆ_S2I3", 0))
         win = tb.Toplevel(title="Przyjęcie do Magazynu")
         win.geometry("480x560+260+140")
         win.grab_set()
@@ -11503,6 +11910,26 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 text=f"STOK w normie ({stok_cur}/{stok_req}) — można przyjąć na MAGAZYN.",
                 bootstyle="success", font=("Segoe UI", 9),
             ).pack()
+
+        if s2_req > 0:
+            if s2_req > s2_cur:
+                warn2 = tb.Labelframe(win, text=" Brak na S2I3 ", padding=8, bootstyle="warning")
+                warn2.pack(fill=tk.X, padx=12, pady=4)
+                tb.Label(
+                    warn2,
+                    text=("⚠ NALEŻY PRZYJĄĆ NA 'S2I3'!\n"
+                          f"Wymagane na S2I3: {s2_req} szt. | Obecnie: {s2_cur} szt. | "
+                          f"Brak: {s2_req - s2_cur} szt."),
+                    bootstyle="warning", font=("Segoe UI", 9, "bold"), justify=tk.LEFT,
+                ).pack()
+            else:
+                okf2 = tb.Labelframe(win, text=" Stan S2I3 ", padding=8, bootstyle="success")
+                okf2.pack(fill=tk.X, padx=12, pady=4)
+                tb.Label(
+                    okf2,
+                    text=f"S2I3 w normie ({s2_cur}/{s2_req}).",
+                    bootstyle="success", font=("Segoe UI", 9),
+                ).pack()
 
         qf = tb.Frame(win)
         qf.pack(fill=tk.X, padx=12, pady=4)
@@ -12334,18 +12761,336 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # ETYKIETY — DRUK WIELU NARAZ
     # =========================================================================
 
+    def _label_qt_modules(self):
+        try:
+            from PySide6 import QtCore, QtGui, QtWidgets
+            from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
+        except ImportError as exc:
+            raise RuntimeError(
+                "Bezpośredni druk wymaga PySide6. Zainstaluj: pip install PySide6"
+            ) from exc
+        if QtWidgets.QApplication.instance() is None:
+            self._label_qt_app = QtWidgets.QApplication([])
+        return QtCore, QtGui, QPrinter, QPrinterInfo
+
+    def _label_printer_info(self, QPrinterInfo):
+        names = list(QPrinterInfo.availablePrinterNames())
+        configured = str(self.db.get("settings", {}).get("label_printer", "") or "").strip()
+        printer_name = configured or next(
+            (name for name in names if "QL-600" in name.upper() or "BROTHER" in name.upper()), "")
+        if not printer_name:
+            raise RuntimeError(
+                "Nie wykryto Brother QL-600. Wybierz drukarkę w Ustawienia → Drukarka etykiet.")
+        info = QPrinterInfo.printerInfo(printer_name)
+        if info.isNull():
+            raise RuntimeError(f"Drukarka „{printer_name}” jest niedostępna na tym stanowisku.")
+        return printer_name, info
+
+    def _label_page_size(self, info, QtCore, QtGui, image_width_mm, image_height_mm):
+        candidates = []
+        for page_size in info.supportedPageSizes():
+            try:
+                size_mm = page_size.size(QtGui.QPageSize.Unit.Millimeter)
+            except Exception:
+                continue
+            if not (58.0 <= min(size_mm.width(), size_mm.height()) <= 64.0):
+                continue
+            candidates.append((page_size, size_mm))
+        named = [item for item in candidates
+                 if "62" in item[0].name() and "100" not in item[0].name()
+                 and "29" not in item[0].name()]
+        pool = named or candidates
+        if pool:
+            chosen = min(
+                pool,
+                key=lambda item: abs(item[1].width() - image_width_mm)
+                + abs(item[1].height() - image_height_mm),
+            )
+            size_mm = chosen[1]
+            tolerance_mm = 2 * 25.4 / 300.0
+            if (abs(size_mm.width() - image_width_mm) <= tolerance_mm
+                    and abs(size_mm.height() - image_height_mm) <= tolerance_mm):
+                return chosen[0]
+        return QtGui.QPageSize(
+            QtCore.QSizeF(image_width_mm, image_height_mm),
+            QtGui.QPageSize.Unit.Millimeter, "Brother QL-600 — dynamiczna etykieta 62 mm",
+            QtGui.QPageSize.SizeMatchPolicy.ExactMatch)
+
+    def _label_raster_image(self, image):
+        if image is None:
+            raise RuntimeError("Etykieta ma pusty obraz.")
+        normalized = image
+        if normalized.width > LABEL_PRINT_HEIGHT_PX:
+            if normalized.width != LABEL_TAPE_WIDTH_PX:
+                raise RuntimeError(
+                    f"Obraz etykiety ma nieobsługiwaną szerokość {normalized.width} px; "
+                    "nie będę go pomniejszał ani przycinał.")
+            extra = normalized.width - LABEL_PRINT_HEIGHT_PX
+            left = extra // 2
+            normalized = normalized.crop((left, 0, left + LABEL_PRINT_HEIGHT_PX, normalized.height))
+        elif normalized.width < LABEL_PRINT_HEIGHT_PX:
+            canvas = Image.new("RGB", (LABEL_PRINT_HEIGHT_PX, normalized.height), "white")
+            canvas.paste(normalized, ((LABEL_PRINT_HEIGHT_PX - normalized.width) // 2, 0))
+            normalized = canvas
+        if normalized.height < LABEL_QL_MIN_HEIGHT_PX:
+            canvas = Image.new("RGB", (LABEL_PRINT_HEIGHT_PX, LABEL_QL_MIN_HEIGHT_PX), "white")
+            canvas.paste(normalized, (0, 0))
+            normalized = canvas
+        if normalized.height > LABEL_QL_MAX_HEIGHT_PX:
+            raise RuntimeError(
+                f"Długość etykiety {normalized.height} px przekracza limit QL-600 "
+                f"({LABEL_QL_MAX_HEIGHT_PX} px).")
+        device = Image.new("RGB", (LABEL_QL_DEVICE_WIDTH_PX, normalized.height), "white")
+        device.paste(normalized, ((LABEL_QL_DEVICE_WIDTH_PX - LABEL_PRINT_HEIGHT_PX) // 2, 0))
+        inverted = ImageChops.invert(device.convert("L"))
+        binary = inverted.point(lambda value: 0 if value < 76 else 255, mode="1")
+        transpose = getattr(Image, "Transpose", Image).FLIP_LEFT_RIGHT
+        return binary.transpose(transpose)
+
+    def _label_raster_job(self, image):
+        raster = self._label_raster_image(image)
+        height = raster.height
+        row_size = LABEL_QL_DEVICE_WIDTH_PX // 8
+        data = bytearray(b"\x1b\x69\x61\x01")
+        data += b"\x00" * 200
+        data += b"\x1b\x40"
+        data += b"\x1b\x69\x61\x01"
+        data += b"\x1b\x69\x53"
+        data += b"\x1b\x69\x7a"
+        data += bytes([0xCE, 0x0A, 62, 0x00])
+        data += struct.pack("<L", height)
+        data += b"\x00\x00"
+        data += b"\x1b\x69\x4d\x40"
+        data += b"\x1b\x69\x41\x01"
+        data += b"\x1b\x69\x4b\x08"
+        data += b"\x1b\x69\x64\x23\x00"
+        pixels = raster.tobytes("raw")
+        for row_no in range(height):
+            row = pixels[row_no * row_size:(row_no + 1) * row_size]
+            data += b"\x67\x00" + bytes([len(row)]) + row
+        data += b"\x1a"
+        return bytes(data)
+
+    def _label_raw_write(self, printer_name, data):
+        if os.name != "nt":
+            raise RuntimeError("Natywny raster QL-600 jest dostępny tylko w Windows.")
+        import ctypes
+        from ctypes import wintypes
+
+        class DocInfo(ctypes.Structure):
+            _fields_ = [
+                ("pDocName", wintypes.LPWSTR),
+                ("pOutputFile", wintypes.LPWSTR),
+                ("pDataType", wintypes.LPWSTR),
+            ]
+
+        spooler = ctypes.WinDLL("winspool.drv", use_last_error=True)
+        handle_type = wintypes.HANDLE
+        spooler.OpenPrinterW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(handle_type), ctypes.c_void_p]
+        spooler.OpenPrinterW.restype = wintypes.BOOL
+        spooler.StartDocPrinterW.argtypes = [handle_type, wintypes.DWORD, ctypes.POINTER(DocInfo)]
+        spooler.StartDocPrinterW.restype = wintypes.DWORD
+        spooler.StartPagePrinter.argtypes = [handle_type]
+        spooler.StartPagePrinter.restype = wintypes.BOOL
+        spooler.WritePrinter.argtypes = [handle_type, ctypes.c_void_p, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.DWORD)]
+        spooler.WritePrinter.restype = wintypes.BOOL
+        spooler.EndPagePrinter.argtypes = [handle_type]
+        spooler.EndPagePrinter.restype = wintypes.BOOL
+        spooler.EndDocPrinter.argtypes = [handle_type]
+        spooler.EndDocPrinter.restype = wintypes.BOOL
+        spooler.AbortPrinter.argtypes = [handle_type]
+        spooler.AbortPrinter.restype = wintypes.BOOL
+        spooler.ClosePrinter.argtypes = [handle_type]
+        spooler.ClosePrinter.restype = wintypes.BOOL
+
+        def error(operation):
+            return RuntimeError(
+                f"{operation} nie powiodło się dla „{printer_name}” "
+                f"(kod Windows {ctypes.get_last_error()}).")
+
+        handle = handle_type()
+        if not spooler.OpenPrinterW(printer_name, ctypes.byref(handle), None):
+            raise error("OpenPrinterW")
+        doc = DocInfo()
+        doc.pDocName = "Magazyn — etykieta QL-600"
+        doc.pOutputFile = None
+        doc.pDataType = "RAW"
+        doc_started = False
+        page_started = False
+        completed = False
+        try:
+            if not spooler.StartDocPrinterW(handle, 1, ctypes.byref(doc)):
+                raise error("StartDocPrinterW")
+            doc_started = True
+            if not spooler.StartPagePrinter(handle):
+                raise error("StartPagePrinter")
+            page_started = True
+            buffer = ctypes.create_string_buffer(data)
+            written = wintypes.DWORD()
+            if not spooler.WritePrinter(handle, ctypes.cast(buffer, ctypes.c_void_p),
+                                        len(data), ctypes.byref(written)):
+                raise error("WritePrinter")
+            if written.value != len(data):
+                raise RuntimeError(
+                    f"Zapisano tylko {written.value} z {len(data)} bajtów rasteru QL-600.")
+            if not spooler.EndPagePrinter(handle):
+                raise error("EndPagePrinter")
+            page_started = False
+            if not spooler.EndDocPrinter(handle):
+                raise error("EndDocPrinter")
+            doc_started = False
+            completed = True
+        finally:
+            if not completed and doc_started:
+                spooler.AbortPrinter(handle)
+            if page_started:
+                spooler.EndPagePrinter(handle)
+            if doc_started:
+                spooler.EndDocPrinter(handle)
+            spooler.ClosePrinter(handle)
+
+    def _print_label_images_raw(self, printer_name, images):
+        jobs = [self._label_raster_job(image) for image in images]
+        for job in jobs:
+            self._label_raw_write(printer_name, job)
+        return len(jobs)
+
+    def _pil_to_label_qimage(self, QtGui, image):
+        rgb = image.convert("RGB")
+        width, height = rgb.size
+        data = rgb.tobytes("raw", "RGB")
+        qimage = QtGui.QImage(data, width, height, width * 3,
+                              QtGui.QImage.Format.Format_RGB888)
+        return qimage.copy()
+
+    def print_label_images_direct(self, images):
+        """Drukuje obraz 1:1; kreator, podgląd i druk używają tego samego obrazu."""
+        if not images:
+            return 0
+        QtCore, QtGui, QPrinter, QPrinterInfo = self._label_qt_modules()
+        printer_name, info = self._label_printer_info(QPrinterInfo)
+        printer_key = re.sub(r"[^A-Z0-9]", "", printer_name.upper())
+        if os.name == "nt" and "QL600" in printer_key:
+            return self._print_label_images_raw(printer_name, images)
+        printed = 0
+        for image in images:
+            if image is None or image.width < 1 or image.height < 1:
+                raise RuntimeError("Etykieta ma pusty obraz.")
+            image_width_mm = image.width * 25.4 / 300.0
+            image_height_mm = image.height * 25.4 / 300.0
+            printer = QPrinter(info, QPrinter.PrinterMode.ScreenResolution)
+            printer.setPrinterName(printer_name)
+            printer.setResolution(300)
+            page_size = self._label_page_size(
+                info, QtCore, QtGui, image_width_mm, image_height_mm)
+            layout = QtGui.QPageLayout(
+                page_size,
+                QtGui.QPageLayout.Orientation.Portrait,
+                QtCore.QMarginsF(0.0, 0.0, 0.0, 0.0),
+                QtGui.QPageLayout.Unit.Millimeter)
+            printer.setPageLayout(layout)
+            try:
+                printer.setFullPage(True)
+            except Exception:
+                pass
+            painter = QtGui.QPainter()
+            if not painter.begin(printer):
+                raise RuntimeError(f"Nie można otworzyć zadania drukowania dla „{printer_name}”.")
+            try:
+                rect = printer.pageLayout().paintRectPixels(printer.resolution())
+                if rect.width() <= 0 or rect.height() <= 0:
+                    raise RuntimeError("Sterownik drukarki zwrócił pusty obszar druku.")
+                qimage = self._pil_to_label_qimage(QtGui, image)
+                expected_width, expected_height = qimage.width(), qimage.height()
+                if (abs(rect.width() - expected_width) > 2
+                        or abs(rect.height() - expected_height) > 2):
+                    raise RuntimeError(
+                        "Sterownik drukarki nie obsługuje dynamicznej długości etykiety "
+                        f"({image_width_mm:.1f} × {image_height_mm:.1f} mm). "
+                        "Nie drukuję pomniejszonej lub obciętej etykiety. "
+                        "Wybierz w sterowniku Brother taśmę ciągłą 62 mm i format niestandardowy."
+                    )
+                x = int(rect.x() + (rect.width() - qimage.width()) / 2)
+                y = int(rect.y() + (rect.height() - qimage.height()) / 2)
+                painter.fillRect(rect, QtGui.QColor("white"))
+                painter.drawImage(x, y, qimage)
+            finally:
+                painter.end()
+            printed += 1
+        return printed
+
+    def open_label_printer_settings(self):
+        settings = self.db.setdefault("settings", {})
+        discovery_error = ""
+        try:
+            _QtCore, _QtGui, _QPrinter, QPrinterInfo = self._label_qt_modules()
+            names = list(QPrinterInfo.availablePrinterNames())
+        except Exception as exc:
+            names = []
+            discovery_error = str(exc)
+        current = str(settings.get("label_printer", "") or "").strip()
+        if current and current not in names:
+            names.insert(0, current)
+
+        win = tb.Toplevel(self)
+        win.title("Drukarka etykiet Brother — druk bez okna Windows")
+        win.geometry("620x300")
+        win.grab_set()
+        tb.Label(win, text=discovery_error or
+                 "Wybierz drukarkę Brother QL-600 zainstalowaną w systemie.",
+                 bootstyle="secondary", wraplength=580, justify=tk.LEFT).pack(
+                     anchor="w", padx=14, pady=(14, 6))
+        tb.Label(win, text="Nazwa drukarki:").pack(anchor="w", padx=14)
+        var_name = tk.StringVar(value=current)
+        tb.Combobox(win, textvariable=var_name, values=names, state="normal", width=52).pack(
+            fill=tk.X, padx=14, pady=6)
+        tb.Label(win, text="Druk bezpośredni bez QPrintDialog i bez okna „Dopasuj do rozmiaru”.",
+                 bootstyle="info", wraplength=580, justify=tk.LEFT).pack(
+                     anchor="w", padx=14, pady=6)
+
+        def _save():
+            settings["label_printer"] = var_name.get().strip()
+            save_local_db(self.db)
+            win.destroy()
+            self.show_toast("Drukarka etykiet", "Ustawienia zapisane lokalnie na tym stanowisku.", "success")
+
+        def _test():
+            try:
+                image = self._render_label_image(
+                    "TEST-001", "Test drukarki", "STOK", "A-01", zamiennik="")
+                if image is None:
+                    raise RuntimeError("Brak Pillow — nie można wygenerować etykiety testowej.")
+                self.print_label_images_direct([image])
+                messagebox.showinfo("Test druku", "Zadanie wysłane bezpośrednio do drukarki.", parent=win)
+            except Exception as exc:
+                self.log_error(f"Test drukarki etykiet: {exc}")
+                messagebox.showerror("Test druku", str(exc), parent=win)
+
+        buttons = tb.Frame(win)
+        buttons.pack(pady=12)
+        tb.Button(buttons, text="Zapisz", command=_save, bootstyle="success").pack(side=tk.LEFT, padx=6)
+        tb.Button(buttons, text="Test druku", command=_test, bootstyle="info-outline").pack(side=tk.LEFT, padx=6)
+        tb.Button(buttons, text="Anuluj", command=win.destroy, bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
+
     def _render_label_image(self, kod, nazwa, mag_txt, loc_txt, template=None, zamiennik=""):
         if Image is None:
             return None
         t = dict(template) if template else _default_label_templates()[0]
-        height = LABEL_PRINT_HEIGHT_PX  # stała: szerokość taśmy 62 mm @ 300 dpi
+        rotation = _label_content_rotation(t.get("content_rotation", 0))
         zamiennik = str(zamiennik or "").strip()
         number_mode = t.get("number_mode", "numer")
         barcode_mode = t.get("barcode_mode", "numer")
         align = t.get("text_align", "center")
         if align not in ("left", "center", "right"):
             align = "center"
+        try:
+            line_spacing = max(0, int(float(t.get("line_spacing", 0) or 0)))
+        except Exception:
+            line_spacing = 0
         margin = 40
+        printable_width = LABEL_PRINT_HEIGHT_PX
+        content_width = printable_width - 2 * margin
 
         def _pos(key):
             p = t.get("pos") or {}
@@ -12366,7 +13111,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         def _font_px(base_sz, key):
             return max(8, int(base_sz * _scale(key)))
 
-        # --- elementy tekstowe (kolejność = pionowy układ na etykiecie) ---
         badge_txt = str(t.get("badge_text", "") or "").strip()
         if not badge_txt and t.get("show_warehouse", True):
             badge_txt = mag_txt or ""
@@ -12376,54 +13120,86 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             main_code = zamiennik or kod
             if not zamiennik:
                 zam_line = "(brak zamiennika — numer części)"
-        elif number_mode == "oba" and zamiennik:
+        if zamiennik and zamiennik != main_code:
             zam_line = f"ZAMIENNIK: {zamiennik}"
         name_txt = str(nazwa or "") if t.get("show_name", True) else ""
         loc_text = str(loc_txt or "") if t.get("show_location", True) else ""
-
-        elements = []
+        text_elements = []
         if badge_txt:
-            elements.append((badge_txt, int(t.get("font_badge", 52)), True, "badge"))
-        elements.append((main_code, int(t.get("font_part", 42)), True, "part"))
-        if zam_line:
-            elements.append((zam_line, int(t.get("font_info", 38)), False, "zam"))
+            text_elements.append((badge_txt, int(t.get("font_badge", 52)), True, "badge"))
         if name_txt:
-            elements.append((name_txt, int(t.get("font_info", 38)), False, "name"))
+            text_elements.append((name_txt, int(t.get("font_info", 38)), False, "name"))
+        text_elements.append((main_code, int(t.get("font_part", 42)), True, "part"))
+        if zam_line:
+            text_elements.append((zam_line, int(t.get("font_info", 38)), False, "zam"))
         if loc_text:
-            elements.append((loc_text, int(t.get("font_info", 38)), False, "loc"))
+            text_elements.append((loc_text, int(t.get("font_info", 38)), False, "loc"))
 
-        # --- QR (po prawej stronie, od góry) ---
-        show_qr = bool(t.get("show_qr", True)) and qrcode is not None
-        qr_side_cfg = 0
-        try:
-            qr_side_cfg = int(t.get("qr_size", 0) or 0)
-        except Exception:
-            qr_side_cfg = 0
-        qr_w = 0
-        if show_qr:
-            qr_w = qr_side_cfg if qr_side_cfg > 0 else 230
-            qr_w = max(120, min(240, qr_w))
-        qr_block = (qr_w + 24) if show_qr else 0
-
-        # --- pomiar szerokości tekstu przy zadanych rozmiarach fontów ---
         meas_img = Image.new("RGB", (8, 8), "white")
         meas_draw = ImageDraw.Draw(meas_img)
 
-        def _text_w(txt, fnt):
+        def _text_width(draw, txt, font):
+            value = str(txt)
             try:
-                return meas_draw.textlength(txt, font=fnt)
+                advance = draw.textlength(value, font=font)
             except Exception:
-                bb = meas_draw.textbbox((0, 0), txt, font=fnt)
-                return bb[2] - bb[0]
+                advance = 0
+            try:
+                bb = draw.textbbox((0, 0), value, font=font)
+                return max(advance, bb[2] - bb[0]) + 4
+            except Exception:
+                return advance + 4
 
-        max_text_w = 0
-        for txt, base_sz, bold, pkey in elements:
-            if not txt:
-                continue
-            fnt = _label_font(_font_px(base_sz, pkey), bold)
-            max_text_w = max(max_text_w, _text_w(str(txt), fnt))
+        def _wrap_text(draw, txt, font, max_width):
+            lines = []
+            for paragraph in str(txt).split("\n"):
+                if paragraph == "":
+                    lines.append("")
+                    continue
+                current = ""
+                for word in paragraph.split(" "):
+                    candidate = word if not current else current + " " + word
+                    if _text_width(draw, candidate, font) <= max_width:
+                        current = candidate
+                        continue
+                    if current:
+                        lines.append(current)
+                        current = ""
+                    while word and _text_width(draw, word, font) > max_width:
+                        fit = 1
+                        for idx in range(1, len(word) + 1):
+                            if _text_width(draw, word[:idx], font) <= max_width:
+                                fit = idx
+                            else:
+                                break
+                        lines.append(word[:fit])
+                        word = word[fit:]
+                    current = word
+                if current:
+                    lines.append(current)
+            return lines or [""]
 
-        # --- minimalna szerokość obszaru kodu kreskowego ---
+        elements = []
+        for txt, base_sz, bold, pkey in text_elements:
+            font = _label_font(_font_px(base_sz, pkey), bold)
+            for line in _wrap_text(meas_draw, txt, font, content_width):
+                if not line:
+                    element = Image.new("RGB", (1, max(8, _font_px(base_sz, pkey))), "white")
+                else:
+                    bb = meas_draw.textbbox((0, 0), line, font=font)
+                    w = max(1, int(math.ceil(bb[2] - bb[0])) + 4)
+                    h = max(1, int(math.ceil(bb[3] - bb[1])) + 4)
+                    element = Image.new("RGB", (w, h), "white")
+                    element_draw = ImageDraw.Draw(element)
+                    element_draw.text((2 - bb[0], 2 - bb[1]), line, font=font, fill="black")
+                if rotation:
+                    element = element.rotate(-rotation, expand=True)
+                if element.width > content_width:
+                    raise RuntimeError(
+                        "Znak lub element tekstu jest szerszy niż obszar druku taśmy 62 mm. "
+                        "Zmniejsz rozmiar fontu; nie obcinam treści.")
+                elements.append((element, pkey))
+
         bc_codes = []
         if barcode and ImageWriter:
             if barcode_mode == "zamienny":
@@ -12432,107 +13208,98 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 bc_codes = [kod, zamiennik]
             else:
                 bc_codes = [kod]
-        min_bc_w = 0
-        if bc_codes:
-            min_bc_w = 420 if len(bc_codes) == 1 else 820
-
-        # --- dynamiczna szerokość etykiety z treści (length_mm zignorowane) ---
-        content_w = max(max_text_w, min_bc_w)
-        width = int(content_w + qr_block + margin * 2)
-        width = max(300, width)
-
-        img = Image.new("RGB", (width, height), "white")
-        draw = ImageDraw.Draw(img)
-
-        text_left = margin
-        text_right = width - margin - qr_block
-        text_area_w = max(50, text_right - text_left)
-
-        def _draw_element(txt, by, fnt_sz, bold=True, key=None):
-            dx, dy = _pos(key) if key else (0, 0)
-            if not txt:
-                return by
-            fnt = _label_font(max(8, int(fnt_sz)), bold)
-            txt = str(txt)
-            try:
-                w_px = draw.textlength(txt, font=fnt)
-            except Exception:
-                bb0 = draw.textbbox((0, 0), txt, font=fnt)
-                w_px = bb0[2] - bb0[0]
-            if w_px > text_area_w:  # bezpiecznik — szerokość już dopasowana do treści
-                while txt and draw.textlength(txt + "…", font=fnt) > text_area_w:
-                    txt = txt[:-1]
-                txt += "…"
-                w_px = draw.textlength(txt, font=fnt)
-            bb = draw.textbbox((0, 0), txt, font=fnt)
-            h_px = bb[3] - bb[1]
-            if align == "left":
-                x = text_left + dx
-            elif align == "right":
-                x = text_right - w_px + dx
-            else:
-                x = text_left + (text_area_w - w_px) // 2 + dx
-            draw.text((x, by + dy), txt, fill="black", font=fnt)
-            return by + h_px + max(6, int(h_px * 0.28))
-
-        y = 30
-        is_badge = True
-        for txt, base_sz, bold, pkey in elements:
-            if not txt:
-                continue
-            y = _draw_element(txt, y, _font_px(base_sz, pkey), bold=bold, key=pkey)
-            if is_badge and pkey == "badge":
-                draw.line([(margin, y + 2), (text_right, y + 2)], fill="black", width=3)
-                y += 14
-            is_badge = False
-
-        # --- kod kreskowy (dół etykiety) ---
-        if bc_codes:
-            bdx, bdy = _pos("barcode")
-            b2dx, b2dy = _pos("barcode2")
-            zone_top = min(y + 12, height - 130)
-            zone_bottom = height - 26
+        for idx, code in enumerate(bc_codes):
+            pkey = "barcode" if idx == 0 else "barcode2"
+            max_w = content_width if len(bc_codes) == 1 else (content_width - 20) // 2
+            sc = _scale(pkey)
+            bw = max(40, min(max_w, int(min(max_w, 640) * sc)))
             try:
                 bh_cfg = int(t.get("barcode_h", 0) or 0)
             except Exception:
                 bh_cfg = 0
-            n_bc = len(bc_codes)
-            if n_bc == 1:
-                bc_sc = _scale("barcode")
-                each_w = max(80, min(width - 100, int(min(width - 100, 640) * bc_sc)))
-                each_h = max(60, min(330, zone_bottom - zone_top))
-                if bh_cfg > 0:
-                    each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
-                each_h = max(40, min(int(each_h * bc_sc), zone_bottom - zone_top))
-                self._paste_barcode(img, bc_codes[0],
-                                    ((width - each_w) // 2 + bdx, zone_top + bdy, each_w, each_h))
-            else:
-                total_w = width - 2 * margin
-                each_slot = total_w // 2
-                bc_sc = _scale("barcode")
-                bc2_sc = _scale("barcode2")
-                base_w = min(each_slot - 20, 520)
-                each_h = max(80, min(300, zone_bottom - zone_top))
-                if bh_cfg > 0:
-                    each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
-                for i, c in enumerate(bc_codes):
-                    ddx, ddy = (bdx, bdy) if i == 0 else (b2dx, b2dy)
-                    sc_i = bc_sc if i == 0 else bc2_sc
-                    slot_x = margin + i * each_slot
-                    ew = max(60, min(each_slot - 20, int(base_w * sc_i)))
-                    eh = max(40, min(int(each_h * sc_i), zone_bottom - zone_top))
-                    x0 = slot_x + (each_slot - ew) // 2
-                    self._paste_barcode(img, c, (x0 + ddx, zone_top + ddy, ew, eh))
+            bh = max(40, min(content_width, bh_cfg or 180))
+            bh = max(40, min(content_width, int(bh * sc)))
+            bc_img = Image.new("RGB", (bw, bh), "white")
+            self._paste_barcode(bc_img, code, (0, 0, bw, bh))
+            if rotation:
+                bc_img = bc_img.rotate(-rotation, expand=True)
+            elements.append((bc_img, pkey))
 
-        # --- QR ---
+        show_qr = bool(t.get("show_qr", True)) and qrcode is not None
         if show_qr:
-            qdx, qdy = _pos("qr")
-            qr_sc = _scale("qr")
-            qr_side = int(qr_w * qr_sc)
-            qr_side = max(60, min(width - 80, qr_side))
-            self._paste_qr_on_label(img, kod, loc_txt, zamiennik=zamiennik,
-                                    size=qr_side, ox=qdx, oy=qdy)
-        return img
+            try:
+                qr_side_cfg = int(t.get("qr_size", 0) or 0)
+            except Exception:
+                qr_side_cfg = 0
+            qr_w = qr_side_cfg if qr_side_cfg > 0 else 230
+            qr_w = max(120, min(240, qr_w))
+            qr_side = max(120, min(240, int(qr_w * _scale("qr"))))
+            qr_img = Image.new("RGB", (qr_side + 40, qr_side + 40), "white")
+            self._paste_qr_on_label(qr_img, kod, loc_text, zamiennik=zamiennik,
+                                    size=qr_side, ox=-20, oy=-30)
+            if rotation:
+                qr_img = qr_img.rotate(-rotation, expand=True)
+            elements.append((qr_img, "qr"))
+
+        gap = line_spacing if line_spacing > 0 else 8
+        section_gap = max(20, gap + 12)
+        packed = []
+        row = []
+        row_width = 0
+        row_height = 0
+        y = margin
+
+        def flush_row(extra_gap=0):
+            nonlocal row, row_width, row_height, y
+            if not row:
+                return
+            if align == "left":
+                x = margin
+            elif align == "right":
+                x = margin + content_width - row_width
+            else:
+                x = margin + (content_width - row_width) // 2
+            for element, pkey in row:
+                dx, dy = _pos(pkey)
+                max_x = max(margin, printable_width - margin - element.width)
+                px = max(margin, min(max_x, x + dx))
+                py = max(0, y + dy)
+                packed.append((element, px, py))
+                x += element.width + gap
+            y += row_height + gap + extra_gap
+            row = []
+            row_width = 0
+            row_height = 0
+
+        previous_pkey = None
+        for element, pkey in elements:
+            if row:
+                flush_row()
+            row.append((element, pkey))
+            row_width = element.width
+            row_height = element.height
+            flush_row(extra_gap=section_gap if previous_pkey is not None and pkey != previous_pkey else 0)
+            previous_pkey = pkey
+        bottom = max((py + element.height for element, _px, py in packed), default=margin)
+        pack_height = max(300, int(math.ceil(bottom + margin)))
+        try:
+            manual_length_mm = float(str(t.get("manual_length_mm", 0) or 0).replace(",", "."))
+        except Exception:
+            manual_length_mm = 0
+        if manual_length_mm > 0:
+            pack_height = max(pack_height, int(math.ceil(manual_length_mm * 300 / 25.4)))
+        if pack_height > LABEL_QL_MAX_HEIGHT_PX:
+            raise RuntimeError(
+                f"Długość etykiety przekracza limit QL-600 ({LABEL_QL_MAX_HEIGHT_PX} px). "
+                "Skróć treść lub ręcznie wpisaną długość.")
+        pack = Image.new("RGB", (printable_width, pack_height), "white")
+        for element, px, py in packed:
+            pack.paste(element, (int(px), int(py)))
+        pack = _postprocess_label_image(pack, t)
+        pack = _pad_label_to_tape(pack, rotation)
+        pack.info["label_content_rotation"] = rotation
+        return pack
+
     def _paste_barcode(self, img, code, box):
         x0, y0, tw, th = box
         try:
@@ -12578,18 +13345,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         row_m.pack(fill=tk.X, padx=14, pady=2)
         tb.Label(row_m, text="Treść na etykiecie:").pack(side=tk.LEFT)
         var_mode = tk.StringVar(value="numer")
+        var_manual_length = tk.IntVar(value=(templates[0].get("manual_length_mm", 0) if templates else 0))
         for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(row_m, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=6)
+        tb.Label(row_m, text="Długość [mm] (0=auto):").pack(side=tk.LEFT, padx=(12, 4))
+        tb.Spinbox(row_m, from_=0, to=1000, increment=5, textvariable=var_manual_length,
+                   width=7).pack(side=tk.LEFT, padx=4)
 
         def on_tmpl(evt=None):
             t = next((x for x in templates if x.get("name") == var_tmpl.get()), None)
             if t:
                 var_mode.set(t.get("number_mode", "numer"))
+                var_manual_length.set(t.get("manual_length_mm", 0) or 0)
         combo_tmpl.bind("<<ComboboxSelected>>", on_tmpl)
         on_tmpl()
 
-        tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Wysokość taśmy stała (62 mm), "
-                            "szerokość etykiety dynamiczna — dopasowana do treści. "
+        tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Druk bezpośredni — bez okna Windows. "
+                            "Taśma 62 mm; wymiary etykiety są dynamiczne i zależą od treści oraz obrotu. "
                             "Kod kreskowy podąża za wybraną treścią "
                             "(Oba = kod części + mniejszy kod zamiennika). QR zawiera zamiennik."),
                  bootstyle="secondary", wraplength=730, justify=tk.LEFT).pack(anchor="w", padx=14, pady=(2, 4))
@@ -12612,7 +13384,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 t["barcode_mode"] = "zamienny"
             elif mode == "numer":
                 t["barcode_mode"] = "numer"
-            done = 0
+            t["manual_length_mm"] = max(0, _var_int(var_manual_length, 0))
+            images = []
             for idx in lst.curselection() or range(lst.size()):
                 kod, nazwa, _loc = items[idx]
                 clean = kod.replace(" ", "").upper()
@@ -12623,21 +13396,19 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                                template=t, zamiennik=info.get("zamiennik", ""))
                 if img is None:
                     break
+                images.append(img)
                 safe = re.sub(r'[^A-Za-z0-9_-]', '_', kod)
                 out_path = os.path.join(out_dir, f"etykieta_{safe}_{short}.png")
                 img.save(out_path, dpi=(300, 300))
-                try:
-                    win32_print = os.startfile
-                except AttributeError:
-                    win32_print = None
-                if win32_print:
-                    try:
-                        win32_print(out_path, "print")
-                        done += 1
-                    except Exception as e:
-                        self.log_error(f"Etykieta print {kod}: {e}")
-                else:
-                    done += 1
+            if not images:
+                return messagebox.showwarning(
+                    tr("labels.multi"), "Nie wygenerowano etykiet do druku.", parent=win)
+
+            try:
+                done = self.print_label_images_direct(images)
+            except Exception as exc:
+                self.log_error(f"Bezpośredni druk wielu etykiet: {exc}")
+                return messagebox.showerror("Bezpośredni druk", str(exc), parent=win)
             self.show_toast(tr("labels.multi"), tr("labels.done", n=done))
             win.destroy()
 
@@ -12755,6 +13526,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "show_location": tk.BooleanVar(value=True), "show_qr": tk.BooleanVar(value=True),
             "badge_text": tk.StringVar(),
             "text_align": tk.StringVar(value="center"),
+            "content_rotation": tk.IntVar(value=0),
+            "center_h": tk.BooleanVar(value=False),
+            "center_v": tk.BooleanVar(value=False),
+            "line_spacing": tk.IntVar(value=0),
+            "manual_length_mm": tk.IntVar(value=0),
             "barcode_h": tk.IntVar(value=0), "qr_size": tk.IntVar(value=0),
         }
         for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
@@ -12779,6 +13555,17 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             vars_["show_qr"].set(bool(t.get("show_qr", True)))
             vars_["badge_text"].set(t.get("badge_text", "") or "")
             vars_["text_align"].set(t.get("text_align", "center"))
+            vars_["content_rotation"].set(_label_content_rotation(t.get("content_rotation", 0)))
+            vars_["center_h"].set(bool(t.get("center_h", False)))
+            vars_["center_v"].set(bool(t.get("center_v", False)))
+            try:
+                vars_["line_spacing"].set(max(0, int(float(t.get("line_spacing", 0) or 0))))
+            except Exception:
+                vars_["line_spacing"].set(0)
+            try:
+                vars_["manual_length_mm"].set(max(0, int(float(t.get("manual_length_mm", 0) or 0))))
+            except Exception:
+                vars_["manual_length_mm"].set(0)
             try:
                 vars_["barcode_h"].set(int(float(t.get("barcode_h", 0) or 0)))
                 vars_["qr_size"].set(int(float(t.get("qr_size", 0) or 0)))
@@ -12814,6 +13601,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "show_qr": vars_["show_qr"].get(),
                 "badge_text": vars_["badge_text"].get().strip(),
                 "text_align": vars_["text_align"].get(),
+                "content_rotation": _label_content_rotation(vars_["content_rotation"].get()),
+                "center_h": bool(vars_["center_h"].get()),
+                "center_v": bool(vars_["center_v"].get()),
+                "line_spacing": max(0, min(500, _var_int(vars_["line_spacing"], 0))),
+                "manual_length_mm": max(0, min(1000, _var_int(vars_["manual_length_mm"], 0))),
                 "barcode_h": max(0, min(400, _var_int(vars_["barcode_h"], 0))),
                 "qr_size": max(0, min(400, _var_int(vars_["qr_size"], 0))),
                 "pos": {k: [max(-250, min(250, _var_int(vars_[f"pos_{k}_x"], 0))),
@@ -12831,8 +13623,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             widget.grid(row=r, column=1, sticky="w", padx=4, pady=2)
 
         grid_row(0, "Nazwa szablonu:", tb.Entry(f, textvariable=vars_["name"], width=28))
-        tb.Label(f, text="Szerokość etykiety jest dynamiczna — dopasowuje się do treści.\n"
-                         "Wysokość stała: taśma 62 mm (696 px).",
+        tb.Label(f, text="Wymiary etykiety zależą od treści i obrotu.\n"
+                         "Taśma 62 mm; długość jest dynamiczna, bez dopasowywania obrazu.",
                  bootstyle="info", wraplength=440, justify=tk.LEFT).grid(row=1, column=0, columnspan=2,
                                                                          sticky="w", padx=4, pady=2)
         grid_row(2, "Font nagłówka (magazyn/napis):", tb.Spinbox(f, from_=16, to=110,
@@ -12860,10 +13652,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         for txt, val in (("Do lewej", "left"), ("Do środka", "center"), ("Do prawej", "right")):
             tb.Radiobutton(row9, text=txt, value=val, variable=vars_["text_align"]).pack(side=tk.LEFT, padx=4)
         grid_row(9, "Wyrównanie tekstu:", row9)
-        grid_row(10, "Wysokość kodu kresk. [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
+        grid_row(10, "Obrót treści [°]:", tb.Combobox(
+            f, textvariable=vars_["content_rotation"], values=[0, 90, 180, 270],
+            state="readonly", width=8))
+        grid_row(11, "Odstęp między wierszami [px] (0 = auto):", tb.Spinbox(
+            f, from_=0, to=500, increment=5, textvariable=vars_["line_spacing"], width=8))
+        center_row = tb.Frame(f)
+        tb.Checkbutton(center_row, text="Wyśrodkuj w poziomie",
+                       variable=vars_["center_h"]).pack(side=tk.LEFT, padx=4)
+        tb.Checkbutton(center_row, text="Wyśrodkuj w pionie",
+                       variable=vars_["center_v"]).pack(side=tk.LEFT, padx=4)
+        grid_row(12, "Wyśrodkowanie treści:", center_row)
+        grid_row(13, "Wysokość kodu kresk. [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
                                                                           textvariable=vars_["barcode_h"], width=8))
-        grid_row(11, "Rozmiar QR [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
+        grid_row(14, "Rozmiar QR [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
                                                                 textvariable=vars_["qr_size"], width=8))
+        grid_row(15, "Minimalna długość [mm] (0 = auto):", tb.Spinbox(
+            f, from_=0, to=1000, increment=5, textvariable=vars_["manual_length_mm"], width=8))
 
         pos_frame = tb.Labelframe(ed_inner, text=" Przesuwanie elementów (px: X = w bok, Y = w dół) ", padding=6)
         pos_frame.pack(fill=tk.X, pady=(6, 0))
@@ -12897,15 +13702,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                   command=reset_scales, bootstyle="secondary-outline").grid(row=len(elems) + 1, column=3,
                                                                             sticky="we", pady=4)
 
-        prev_frame = tb.Labelframe(vpan, text=" Podgląd (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
+        prev_frame = tb.Labelframe(vpan, text=" Podgląd wydruku (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
         vpan.add(prev_frame, weight=2)
         prev_lbl = tb.Label(prev_frame, text="(brak podglądu)", anchor="center")
         prev_lbl.pack(fill=tk.BOTH, expand=True)
         self._lbl_preview_photo = None
 
         def render_preview():
-            t = current_edited()
             try:
+                t = current_edited()
                 img = self._render_label_image("PRT-001", "Część testowa — łożysko 6204", "STOK",
                                                "R2-04 | PÓŁKA 3", template=t, zamiennik="ALT-777")
                 if img is None:
@@ -12950,14 +13755,18 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 pass
 
         def on_select(evt=None):
-            sel = lb.curselection()
-            if not sel:
-                return
-            t = templates[sel[0]]
-            cur["name"] = None
-            load_editor(t)
-            cur["name"] = t.get("name")
-            render_preview()
+            try:
+                sel = lb.curselection()
+                if not sel:
+                    return
+                t = templates[sel[0]]
+                cur["name"] = None
+                load_editor(t)
+                cur["name"] = t.get("name")
+                render_preview()
+            except Exception as exc:
+                self.log_error(f"Kreator etykiet (wybór szablonu): {exc}")
+                messagebox.showerror("Szablony", f"Nie udało się otworzyć szablonu:\n{exc}", parent=win)
         lb.bind("<<ListboxSelect>>", on_select)
 
         def new_template():
@@ -12987,38 +13796,44 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             on_select()
 
         def save_all():
-            if cur["name"] is not None:
-                edited = current_edited()
-                for i, t in enumerate(templates):
-                    if t.get("name") == cur["name"]:
-                        templates[i] = edited
-                        break
-            names = [t.get("name", "") for t in templates]
-            if len(set(names)) != len(names):
-                return messagebox.showerror("Szablony", "Nazwy szablonów muszą być unikalne.")
-            self.save_label_templates(templates, reason="zapis kreatora szablonów etykiet")
-            refresh_listbox(cur["name"])
-            messagebox.showinfo("Szablony", f"Zapisano {len(templates)} szablonów.\n"
-                                            "Dane trafiły do USTAWIENIA — będą widoczne na każdym stanowisku.")
+            try:
+                if cur["name"] is not None:
+                    edited = current_edited()
+                    for i, t in enumerate(templates):
+                        if t.get("name") == cur["name"]:
+                            templates[i] = edited
+                            break
+                names = [t.get("name", "") for t in templates]
+                if len(set(names)) != len(names):
+                    return messagebox.showerror("Szablony", "Nazwy szablonów muszą być unikalne.")
+                self.save_label_templates(templates, reason="zapis kreatora szablonów etykiet")
+                refresh_listbox(cur["name"])
+                messagebox.showinfo("Szablony", f"Zapisano {len(templates)} szablonów.\n"
+                                                "Dane trafiły do USTAWIENIA — będą widoczne na każdym stanowisku.")
+            except Exception as exc:
+                self.log_error(f"Kreator etykiet (zapis): {exc}")
+                messagebox.showerror("Szablony", f"Nie udało się zapisać szablonów:\n{exc}", parent=win)
 
         def print_sample():
-            t = current_edited()
-            out_dir = os.path.join(os.getcwd(), "etykiety")
-            os.makedirs(out_dir, exist_ok=True)
-            img = self._render_label_image("PRT-001", "Część testowa — łożysko 6204", "STOK",
-                                           "R2-04 | PÓŁKA 3", template=t, zamiennik="ALT-777")
-            if img is None:
-                return messagebox.showinfo("Wydruk próbny", "Silnik graficzny niedostępny (brak Pillow).")
-            path = os.path.join(out_dir, "etykieta_probna.png")
-            img.save(path, dpi=(300, 300))
+            path = os.path.join(os.getcwd(), "etykiety", "etykieta_probna.png")
             try:
-                os.startfile(path, "print")
-            except Exception:
-                try:
-                    os.startfile(path)
-                except Exception as e:
-                    self.log_error(f"Wydruk próbny etykiety: {e}")
-            self.log_operation("ETYKIETA_PROBNA", f"szablon: {t.get('name', '')}")
+                t = current_edited()
+                out_dir = os.path.dirname(path)
+                os.makedirs(out_dir, exist_ok=True)
+                img = self._render_label_image("PRT-001", "Część testowa — łożysko 6204", "STOK",
+                                               "R2-04 | PÓŁKA 3", template=t, zamiennik="ALT-777")
+                if img is None:
+                    return messagebox.showinfo("Wydruk próbny", "Silnik graficzny niedostępny (brak Pillow).")
+                img.save(path, dpi=(300, 300))
+                self.print_label_images_direct([img])
+            except Exception as exc:
+                self.log_error(f"Wydruk próbny etykiety: {exc}")
+                messagebox.showerror(
+                    "Wydruk próbny",
+                    f"Nie udało się przygotować lub wysłać etykiety:\n{exc}\n\nPNG: {path}",
+                    parent=win)
+            else:
+                self.log_operation("ETYKIETA_PROBNA", f"szablon: {t.get('name', '')}")
 
         btns = tb.Frame(left)
         btns.pack(fill=tk.X, pady=4)
@@ -14173,6 +14988,7 @@ class FGazPanel:
         self.sync_enabled = True
         self.last_sync_status = "Oczekiwanie..."
         self._sync_lock = threading.Lock()
+        self._periodic_sync_job = None
 
         self.init_database()
         self.seed_database()
@@ -14439,14 +15255,17 @@ class FGazPanel:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _schedule_periodic_sync(self):
+        self._periodic_sync_job = None
         if self.app.closing or getattr(self.parent, "closing", False):
             return
         if self.sync_enabled:
             self.trigger_background_sync()
         try:
-            self.parent.after(self.AUTO_SYNC_MS, self._schedule_periodic_sync)
+            if not self.app.closing and not getattr(self.parent, "closing", False):
+                self._periodic_sync_job = self.parent.after(
+                    self.AUTO_SYNC_MS, self._schedule_periodic_sync)
         except Exception:
-            pass  # okno zniszczone — koniec harmonogramu
+            self._periodic_sync_job = None
 
     # ------------------------------------------------------------- UI
     def _build_ui(self):

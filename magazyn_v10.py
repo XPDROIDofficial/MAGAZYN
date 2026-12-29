@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-APP_VERSION = "10.7"
+APP_VERSION = "10.8"
 
 """
 ZINTEGROWANY SYSTEM MAGAZYNOWO-REMANENTOWY & WYCENIARKA
@@ -15,6 +15,7 @@ from contextlib import closing
 import glob
 import io
 import json
+import math
 import os
 import queue
 import random
@@ -23,6 +24,7 @@ import shutil
 import smtplib
 import socket
 import sqlite3
+import struct
 import threading
 import time
 import zipfile
@@ -135,6 +137,9 @@ except ImportError:
 # =============================================================================
 LABEL_PRINT_HEIGHT_PX = 696          # wysokość druku dla taśmy 62 mm przy 300 dpi
 LABEL_TAPE_WIDTH_PX = round(62 * 300 / 25.4)
+LABEL_QL_DEVICE_WIDTH_PX = 720
+LABEL_QL_MIN_HEIGHT_PX = 150
+LABEL_QL_MAX_HEIGHT_PX = 11811
 LABEL_PRINTER_INFO = "Brother QL-600 — taśma DK-22212 (62 mm), 300 dpi"
 
 _LABEL_FONT_CANDIDATES = (
@@ -205,15 +210,11 @@ def _postprocess_label_image(img, template):
 def _pad_label_to_tape(img, content_rotation):
     if img is None:
         return None
-    horizontal_tape = content_rotation in (0, 180)
     target = LABEL_TAPE_WIDTH_PX
-    current = img.width if horizontal_tape else img.height
-    if current >= target:
+    if img.width >= target:
         return img
-    size = (target, img.height) if horizontal_tape else (img.width, target)
-    output = Image.new("RGB", size, "white")
-    offset = ((target - img.width) // 2, 0) if horizontal_tape else (0, (target - img.height) // 2)
-    output.paste(img, offset)
+    output = Image.new("RGB", (target, img.height), "white")
+    output.paste(img, ((target - img.width) // 2, 0))
     return output
 
 
@@ -517,7 +518,7 @@ def _label_content_rotation(value):
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.7",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.8",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -12556,6 +12557,146 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             QtGui.QPageSize.Unit.Millimeter, "Brother QL-600 — dynamiczna etykieta 62 mm",
             QtGui.QPageSize.SizeMatchPolicy.ExactMatch)
 
+    def _label_raster_image(self, image):
+        if image is None:
+            raise RuntimeError("Etykieta ma pusty obraz.")
+        normalized = image
+        if normalized.width > LABEL_PRINT_HEIGHT_PX:
+            if normalized.width != LABEL_TAPE_WIDTH_PX:
+                raise RuntimeError(
+                    f"Obraz etykiety ma nieobsługiwaną szerokość {normalized.width} px; "
+                    "nie będę go pomniejszał ani przycinał.")
+            extra = normalized.width - LABEL_PRINT_HEIGHT_PX
+            left = extra // 2
+            normalized = normalized.crop((left, 0, left + LABEL_PRINT_HEIGHT_PX, normalized.height))
+        elif normalized.width < LABEL_PRINT_HEIGHT_PX:
+            canvas = Image.new("RGB", (LABEL_PRINT_HEIGHT_PX, normalized.height), "white")
+            canvas.paste(normalized, ((LABEL_PRINT_HEIGHT_PX - normalized.width) // 2, 0))
+            normalized = canvas
+        if normalized.height < LABEL_QL_MIN_HEIGHT_PX:
+            canvas = Image.new("RGB", (LABEL_PRINT_HEIGHT_PX, LABEL_QL_MIN_HEIGHT_PX), "white")
+            canvas.paste(normalized, (0, 0))
+            normalized = canvas
+        if normalized.height > LABEL_QL_MAX_HEIGHT_PX:
+            raise RuntimeError(
+                f"Długość etykiety {normalized.height} px przekracza limit QL-600 "
+                f"({LABEL_QL_MAX_HEIGHT_PX} px).")
+        device = Image.new("RGB", (LABEL_QL_DEVICE_WIDTH_PX, normalized.height), "white")
+        device.paste(normalized, ((LABEL_QL_DEVICE_WIDTH_PX - LABEL_PRINT_HEIGHT_PX) // 2, 0))
+        inverted = ImageChops.invert(device.convert("L"))
+        binary = inverted.point(lambda value: 0 if value < 76 else 255, mode="1")
+        transpose = getattr(Image, "Transpose", Image).FLIP_LEFT_RIGHT
+        return binary.transpose(transpose)
+
+    def _label_raster_job(self, image):
+        raster = self._label_raster_image(image)
+        height = raster.height
+        row_size = LABEL_QL_DEVICE_WIDTH_PX // 8
+        data = bytearray(b"\x1b\x69\x61\x01")
+        data += b"\x00" * 200
+        data += b"\x1b\x40"
+        data += b"\x1b\x69\x61\x01"
+        data += b"\x1b\x69\x53"
+        data += b"\x1b\x69\x7a"
+        data += bytes([0xCE, 0x0A, 62, 0x00])
+        data += struct.pack("<L", height)
+        data += b"\x00\x00"
+        data += b"\x1b\x69\x4d\x40"
+        data += b"\x1b\x69\x41\x01"
+        data += b"\x1b\x69\x4b\x08"
+        data += b"\x1b\x69\x64\x23\x00"
+        pixels = raster.tobytes("raw")
+        for row_no in range(height):
+            row = pixels[row_no * row_size:(row_no + 1) * row_size]
+            data += b"\x67\x00" + bytes([len(row)]) + row
+        data += b"\x1a"
+        return bytes(data)
+
+    def _label_raw_write(self, printer_name, data):
+        if os.name != "nt":
+            raise RuntimeError("Natywny raster QL-600 jest dostępny tylko w Windows.")
+        import ctypes
+        from ctypes import wintypes
+
+        class DocInfo(ctypes.Structure):
+            _fields_ = [
+                ("pDocName", wintypes.LPWSTR),
+                ("pOutputFile", wintypes.LPWSTR),
+                ("pDataType", wintypes.LPWSTR),
+            ]
+
+        spooler = ctypes.WinDLL("winspool.drv", use_last_error=True)
+        handle_type = wintypes.HANDLE
+        spooler.OpenPrinterW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(handle_type), ctypes.c_void_p]
+        spooler.OpenPrinterW.restype = wintypes.BOOL
+        spooler.StartDocPrinterW.argtypes = [handle_type, wintypes.DWORD, ctypes.POINTER(DocInfo)]
+        spooler.StartDocPrinterW.restype = wintypes.DWORD
+        spooler.StartPagePrinter.argtypes = [handle_type]
+        spooler.StartPagePrinter.restype = wintypes.BOOL
+        spooler.WritePrinter.argtypes = [handle_type, ctypes.c_void_p, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.DWORD)]
+        spooler.WritePrinter.restype = wintypes.BOOL
+        spooler.EndPagePrinter.argtypes = [handle_type]
+        spooler.EndPagePrinter.restype = wintypes.BOOL
+        spooler.EndDocPrinter.argtypes = [handle_type]
+        spooler.EndDocPrinter.restype = wintypes.BOOL
+        spooler.AbortPrinter.argtypes = [handle_type]
+        spooler.AbortPrinter.restype = wintypes.BOOL
+        spooler.ClosePrinter.argtypes = [handle_type]
+        spooler.ClosePrinter.restype = wintypes.BOOL
+
+        def error(operation):
+            return RuntimeError(
+                f"{operation} nie powiodło się dla „{printer_name}” "
+                f"(kod Windows {ctypes.get_last_error()}).")
+
+        handle = handle_type()
+        if not spooler.OpenPrinterW(printer_name, ctypes.byref(handle), None):
+            raise error("OpenPrinterW")
+        doc = DocInfo()
+        doc.pDocName = "Magazyn — etykieta QL-600"
+        doc.pOutputFile = None
+        doc.pDataType = "RAW"
+        doc_started = False
+        page_started = False
+        completed = False
+        try:
+            if not spooler.StartDocPrinterW(handle, 1, ctypes.byref(doc)):
+                raise error("StartDocPrinterW")
+            doc_started = True
+            if not spooler.StartPagePrinter(handle):
+                raise error("StartPagePrinter")
+            page_started = True
+            buffer = ctypes.create_string_buffer(data)
+            written = wintypes.DWORD()
+            if not spooler.WritePrinter(handle, ctypes.cast(buffer, ctypes.c_void_p),
+                                        len(data), ctypes.byref(written)):
+                raise error("WritePrinter")
+            if written.value != len(data):
+                raise RuntimeError(
+                    f"Zapisano tylko {written.value} z {len(data)} bajtów rasteru QL-600.")
+            if not spooler.EndPagePrinter(handle):
+                raise error("EndPagePrinter")
+            page_started = False
+            if not spooler.EndDocPrinter(handle):
+                raise error("EndDocPrinter")
+            doc_started = False
+            completed = True
+        finally:
+            if not completed and doc_started:
+                spooler.AbortPrinter(handle)
+            if page_started:
+                spooler.EndPagePrinter(handle)
+            if doc_started:
+                spooler.EndDocPrinter(handle)
+            spooler.ClosePrinter(handle)
+
+    def _print_label_images_raw(self, printer_name, images):
+        jobs = [self._label_raster_job(image) for image in images]
+        for job in jobs:
+            self._label_raw_write(printer_name, job)
+        return len(jobs)
+
     def _pil_to_label_qimage(self, QtGui, image):
         rgb = image.convert("RGB")
         width, height = rgb.size
@@ -12570,6 +12711,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return 0
         QtCore, QtGui, QPrinter, QPrinterInfo = self._label_qt_modules()
         printer_name, info = self._label_printer_info(QPrinterInfo)
+        printer_key = re.sub(r"[^A-Z0-9]", "", printer_name.upper())
+        if os.name == "nt" and "QL600" in printer_key:
+            return self._print_label_images_raw(printer_name, images)
         printed = 0
         for image in images:
             if image is None or image.width < 1 or image.height < 1:
@@ -12642,7 +12786,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         var_name = tk.StringVar(value=current)
         tb.Combobox(win, textvariable=var_name, values=names, state="normal", width=52).pack(
             fill=tk.X, padx=14, pady=6)
-        tb.Label(win, text="Druk odbywa się przez QPrinter bez QPrintDialog — bez okna „Dopasuj do rozmiaru”.",
+        tb.Label(win, text="Druk bezpośredni bez QPrintDialog i bez okna „Dopasuj do rozmiaru”.",
                  bootstyle="info", wraplength=580, justify=tk.LEFT).pack(
                      anchor="w", padx=14, pady=6)
 
@@ -12674,7 +12818,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if Image is None:
             return None
         t = dict(template) if template else _default_label_templates()[0]
-        height = LABEL_PRINT_HEIGHT_PX  # stała: szerokość taśmy 62 mm @ 300 dpi
+        rotation = _label_content_rotation(t.get("content_rotation", 0))
         zamiennik = str(zamiennik or "").strip()
         number_mode = t.get("number_mode", "numer")
         barcode_mode = t.get("barcode_mode", "numer")
@@ -12686,6 +12830,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception:
             line_spacing = 0
         margin = 40
+        printable_width = LABEL_PRINT_HEIGHT_PX
+        content_width = printable_width - 2 * margin
 
         def _pos(key):
             p = t.get("pos") or {}
@@ -12706,7 +12852,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         def _font_px(base_sz, key):
             return max(8, int(base_sz * _scale(key)))
 
-        # --- elementy tekstowe (kolejność = pionowy układ na etykiecie) ---
         badge_txt = str(t.get("badge_text", "") or "").strip()
         if not badge_txt and t.get("show_warehouse", True):
             badge_txt = mag_txt or ""
@@ -12720,50 +12865,82 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             zam_line = f"ZAMIENNIK: {zamiennik}"
         name_txt = str(nazwa or "") if t.get("show_name", True) else ""
         loc_text = str(loc_txt or "") if t.get("show_location", True) else ""
-
-        elements = []
+        text_elements = []
         if badge_txt:
-            elements.append((badge_txt, int(t.get("font_badge", 52)), True, "badge"))
-        elements.append((main_code, int(t.get("font_part", 42)), True, "part"))
+            text_elements.append((badge_txt, int(t.get("font_badge", 52)), True, "badge"))
+        text_elements.append((main_code, int(t.get("font_part", 42)), True, "part"))
         if zam_line:
-            elements.append((zam_line, int(t.get("font_info", 38)), False, "zam"))
+            text_elements.append((zam_line, int(t.get("font_info", 38)), False, "zam"))
         if name_txt:
-            elements.append((name_txt, int(t.get("font_info", 38)), False, "name"))
+            text_elements.append((name_txt, int(t.get("font_info", 38)), False, "name"))
         if loc_text:
-            elements.append((loc_text, int(t.get("font_info", 38)), False, "loc"))
+            text_elements.append((loc_text, int(t.get("font_info", 38)), False, "loc"))
 
-        # --- QR (po prawej stronie, od góry) ---
-        show_qr = bool(t.get("show_qr", True)) and qrcode is not None
-        qr_side_cfg = 0
-        try:
-            qr_side_cfg = int(t.get("qr_size", 0) or 0)
-        except Exception:
-            qr_side_cfg = 0
-        qr_w = 0
-        if show_qr:
-            qr_w = qr_side_cfg if qr_side_cfg > 0 else 230
-            qr_w = max(120, min(240, qr_w))
-        qr_block = (qr_w + 24) if show_qr else 0
-
-        # --- pomiar szerokości tekstu przy zadanych rozmiarach fontów ---
         meas_img = Image.new("RGB", (8, 8), "white")
         meas_draw = ImageDraw.Draw(meas_img)
 
-        def _text_w(txt, fnt):
+        def _text_width(draw, txt, font):
+            value = str(txt)
             try:
-                return meas_draw.textlength(txt, font=fnt)
+                advance = draw.textlength(value, font=font)
             except Exception:
-                bb = meas_draw.textbbox((0, 0), txt, font=fnt)
-                return bb[2] - bb[0]
+                advance = 0
+            try:
+                bb = draw.textbbox((0, 0), value, font=font)
+                return max(advance, bb[2] - bb[0]) + 4
+            except Exception:
+                return advance + 4
 
-        max_text_w = 0
-        for txt, base_sz, bold, pkey in elements:
-            if not txt:
-                continue
-            fnt = _label_font(_font_px(base_sz, pkey), bold)
-            max_text_w = max(max_text_w, _text_w(str(txt), fnt))
+        def _wrap_text(draw, txt, font, max_width):
+            lines = []
+            for paragraph in str(txt).split("\n"):
+                if paragraph == "":
+                    lines.append("")
+                    continue
+                current = ""
+                for word in paragraph.split(" "):
+                    candidate = word if not current else current + " " + word
+                    if _text_width(draw, candidate, font) <= max_width:
+                        current = candidate
+                        continue
+                    if current:
+                        lines.append(current)
+                        current = ""
+                    while word and _text_width(draw, word, font) > max_width:
+                        fit = 1
+                        for idx in range(1, len(word) + 1):
+                            if _text_width(draw, word[:idx], font) <= max_width:
+                                fit = idx
+                            else:
+                                break
+                        lines.append(word[:fit])
+                        word = word[fit:]
+                    current = word
+                if current:
+                    lines.append(current)
+            return lines or [""]
 
-        # --- minimalna szerokość obszaru kodu kreskowego ---
+        elements = []
+        for txt, base_sz, bold, pkey in text_elements:
+            font = _label_font(_font_px(base_sz, pkey), bold)
+            for line in _wrap_text(meas_draw, txt, font, content_width):
+                if not line:
+                    element = Image.new("RGB", (1, max(8, _font_px(base_sz, pkey))), "white")
+                else:
+                    bb = meas_draw.textbbox((0, 0), line, font=font)
+                    w = max(1, int(math.ceil(bb[2] - bb[0])) + 4)
+                    h = max(1, int(math.ceil(bb[3] - bb[1])) + 4)
+                    element = Image.new("RGB", (w, h), "white")
+                    element_draw = ImageDraw.Draw(element)
+                    element_draw.text((2 - bb[0], 2 - bb[1]), line, font=font, fill="black")
+                if rotation:
+                    element = element.rotate(-rotation, expand=True)
+                if element.width > content_width:
+                    raise RuntimeError(
+                        "Znak lub element tekstu jest szerszy niż obszar druku taśmy 62 mm. "
+                        "Zmniejsz rozmiar fontu; nie obcinam treści.")
+                elements.append((element, pkey))
+
         bc_codes = []
         if barcode and ImageWriter:
             if barcode_mode == "zamienny":
@@ -12772,114 +12949,87 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 bc_codes = [kod, zamiennik]
             else:
                 bc_codes = [kod]
-        min_bc_w = 0
-        if bc_codes:
-            min_bc_w = 420 if len(bc_codes) == 1 else 820
-
-        # --- dynamiczna szerokość etykiety z treści (length_mm zignorowane) ---
-        content_w = max(max_text_w, min_bc_w)
-        width = int(content_w + qr_block + margin * 2)
-        width = max(300, width)
-
-        img = Image.new("RGB", (width, height), "white")
-        draw = ImageDraw.Draw(img)
-
-        text_left = margin
-        text_right = width - margin - qr_block
-        text_area_w = max(50, text_right - text_left)
-
-        def _draw_element(txt, by, fnt_sz, bold=True, key=None):
-            dx, dy = _pos(key) if key else (0, 0)
-            if not txt:
-                return by
-            fnt = _label_font(max(8, int(fnt_sz)), bold)
-            txt = str(txt)
-            try:
-                w_px = draw.textlength(txt, font=fnt)
-            except Exception:
-                bb0 = draw.textbbox((0, 0), txt, font=fnt)
-                w_px = bb0[2] - bb0[0]
-            if w_px > text_area_w:  # bezpiecznik — szerokość już dopasowana do treści
-                while txt and draw.textlength(txt + "…", font=fnt) > text_area_w:
-                    txt = txt[:-1]
-                txt += "…"
-                w_px = draw.textlength(txt, font=fnt)
-            bb = draw.textbbox((0, 0), txt, font=fnt)
-            h_px = bb[3] - bb[1]
-            if align == "left":
-                x = text_left + dx
-            elif align == "right":
-                x = text_right - w_px + dx
-            else:
-                x = text_left + (text_area_w - w_px) // 2 + dx
-            draw.text((x, by + dy), txt, fill="black", font=fnt)
-            spacing = line_spacing if line_spacing > 0 else max(6, int(h_px * 0.28))
-            return by + h_px + spacing
-
-        y = 30
-        is_badge = True
-        for txt, base_sz, bold, pkey in elements:
-            if not txt:
-                continue
-            y = _draw_element(txt, y, _font_px(base_sz, pkey), bold=bold, key=pkey)
-            if is_badge and pkey == "badge":
-                draw.line([(margin, y + 2), (text_right, y + 2)], fill="black", width=3)
-                y += 14
-            is_badge = False
-
-        # --- kod kreskowy (dół etykiety) ---
-        if bc_codes:
-            bdx, bdy = _pos("barcode")
-            b2dx, b2dy = _pos("barcode2")
-            zone_top = min(y + 12, height - 130)
-            zone_bottom = height - 26
+        for idx, code in enumerate(bc_codes):
+            pkey = "barcode" if idx == 0 else "barcode2"
+            max_w = content_width if len(bc_codes) == 1 else (content_width - 20) // 2
+            sc = _scale(pkey)
+            bw = max(40, min(max_w, int(min(max_w, 640) * sc)))
             try:
                 bh_cfg = int(t.get("barcode_h", 0) or 0)
             except Exception:
                 bh_cfg = 0
-            n_bc = len(bc_codes)
-            if n_bc == 1:
-                bc_sc = _scale("barcode")
-                each_w = max(80, min(width - 100, int(min(width - 100, 640) * bc_sc)))
-                each_h = max(60, min(330, zone_bottom - zone_top))
-                if bh_cfg > 0:
-                    each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
-                each_h = max(40, min(int(each_h * bc_sc), zone_bottom - zone_top))
-                self._paste_barcode(img, bc_codes[0],
-                                    ((width - each_w) // 2 + bdx, zone_top + bdy, each_w, each_h))
-            else:
-                total_w = width - 2 * margin
-                each_slot = total_w // 2
-                bc_sc = _scale("barcode")
-                bc2_sc = _scale("barcode2")
-                base_w = min(each_slot - 20, 520)
-                each_h = max(80, min(300, zone_bottom - zone_top))
-                if bh_cfg > 0:
-                    each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
-                for i, c in enumerate(bc_codes):
-                    ddx, ddy = (bdx, bdy) if i == 0 else (b2dx, b2dy)
-                    sc_i = bc_sc if i == 0 else bc2_sc
-                    slot_x = margin + i * each_slot
-                    ew = max(60, min(each_slot - 20, int(base_w * sc_i)))
-                    eh = max(40, min(int(each_h * sc_i), zone_bottom - zone_top))
-                    x0 = slot_x + (each_slot - ew) // 2
-                    self._paste_barcode(img, c, (x0 + ddx, zone_top + ddy, ew, eh))
+            bh = max(40, min(content_width, bh_cfg or 180))
+            bh = max(40, min(content_width, int(bh * sc)))
+            bc_img = Image.new("RGB", (bw, bh), "white")
+            self._paste_barcode(bc_img, code, (0, 0, bw, bh))
+            if rotation:
+                bc_img = bc_img.rotate(-rotation, expand=True)
+            elements.append((bc_img, pkey))
 
-        # --- QR ---
+        show_qr = bool(t.get("show_qr", True)) and qrcode is not None
         if show_qr:
-            qdx, qdy = _pos("qr")
-            qr_sc = _scale("qr")
-            qr_side = int(qr_w * qr_sc)
-            qr_side = max(60, min(width - 80, qr_side))
-            self._paste_qr_on_label(img, kod, loc_txt, zamiennik=zamiennik,
-                                    size=qr_side, ox=qdx, oy=qdy)
-        content_rotation = _label_content_rotation(t.get("content_rotation", 0))
-        total_rotation = (-90 - content_rotation) % 360
-        img = img.rotate(total_rotation, expand=True)
-        img = _postprocess_label_image(img, t)
-        img = _pad_label_to_tape(img, content_rotation)
-        img.info["label_content_rotation"] = content_rotation
-        return img
+            try:
+                qr_side_cfg = int(t.get("qr_size", 0) or 0)
+            except Exception:
+                qr_side_cfg = 0
+            qr_w = qr_side_cfg if qr_side_cfg > 0 else 230
+            qr_w = max(120, min(240, qr_w))
+            qr_side = max(120, min(240, int(qr_w * _scale("qr"))))
+            qr_img = Image.new("RGB", (qr_side + 40, qr_side + 40), "white")
+            self._paste_qr_on_label(qr_img, kod, loc_text, zamiennik=zamiennik,
+                                    size=qr_side, ox=-20, oy=-30)
+            if rotation:
+                qr_img = qr_img.rotate(-rotation, expand=True)
+            elements.append((qr_img, "qr"))
+
+        gap = line_spacing if line_spacing > 0 else 8
+        packed = []
+        row = []
+        row_width = 0
+        row_height = 0
+        y = margin
+
+        def flush_row():
+            nonlocal row, row_width, row_height, y
+            if not row:
+                return
+            if align == "left":
+                x = margin
+            elif align == "right":
+                x = margin + content_width - row_width
+            else:
+                x = margin + (content_width - row_width) // 2
+            for element, pkey in row:
+                dx, dy = _pos(pkey)
+                max_x = max(margin, printable_width - margin - element.width)
+                px = max(margin, min(max_x, x + dx))
+                py = max(0, y + dy)
+                packed.append((element, px, py))
+                x += element.width + gap
+            y += row_height + gap
+            row = []
+            row_width = 0
+            row_height = 0
+
+        for element, pkey in elements:
+            extra = element.width + (gap if row else 0)
+            if row and row_width + extra > content_width:
+                flush_row()
+                extra = element.width
+            row.append((element, pkey))
+            row_width += extra
+            row_height = max(row_height, element.height)
+        flush_row()
+        bottom = max((py + element.height for element, _px, py in packed), default=margin)
+        pack_height = max(300, int(math.ceil(bottom + margin)))
+        pack = Image.new("RGB", (printable_width, pack_height), "white")
+        for element, px, py in packed:
+            pack.paste(element, (int(px), int(py)))
+        pack = _postprocess_label_image(pack, t)
+        pack = _pad_label_to_tape(pack, rotation)
+        pack.info["label_content_rotation"] = rotation
+        return pack
+
     def _paste_barcode(self, img, code, box):
         x0, y0, tw, th = box
         try:
@@ -12935,7 +13085,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         combo_tmpl.bind("<<ComboboxSelected>>", on_tmpl)
         on_tmpl()
 
-        tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Druk bezpośredni przez QPrinter — bez okna Windows. "
+        tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Druk bezpośredni — bez okna Windows. "
                             "Taśma 62 mm; wymiary etykiety są dynamiczne i zależą od treści oraz obrotu. "
                             "Kod kreskowy podąża za wybraną treścią "
                             "(Oba = kod części + mniejszy kod zamiennika). QR zawiera zamiennik."),

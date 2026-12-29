@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-APP_VERSION = "10.5"
+APP_VERSION = "10.6"
 
 """
 ZINTEGROWANY SYSTEM MAGAZYNOWO-REMANENTOWY & WYCENIARKA
@@ -493,7 +493,7 @@ def _var_int(var, default=0):
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.5",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.6",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -1795,11 +1795,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.closing = False
         self.net_watch_job = None
         self.backup_job = None
+        self._drain_ui_job = None
 
         # Bezpieczny dispatcher UI: watki tla wrzucaja funkcje do kolejki,
         # petla glowna odbiera je w _drain_ui_queue (tkinter nie jest thread-safe).
         self._ui_queue = queue.Queue()
-        self.after(200, self._drain_ui_queue)
+        self._drain_ui_job = self.after(200, self._drain_ui_queue)
 
         self.client = None
         self.spreadsheet = None
@@ -2089,6 +2090,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 pass  # okno zniszczone
 
     def _hourly_refresh_tick(self):
+        self.auto_refresh_job = None
+        if self.closing:
+            return
         if self.is_online:
             self.update_status("Automatyczne odświeżanie godzinowe z Google Sheets...")
             self.start_refresh_data()
@@ -9075,6 +9079,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     pass
 
     def _network_watch_tick(self):
+        self.net_watch_job = None
         if self.closing:
             return
 
@@ -9150,6 +9155,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             pass  # okno zniszczone
 
     def _backup_tick(self):
+        self.backup_job = None
         if not self.closing:
             self.backup_now(False)
             self.setup_backup_scheduler()
@@ -9157,11 +9163,31 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # =========================================================================
     # OBSŁUGA ZAMKNIĘCIA (on close): sesja, kopia, bezpieczne wątki
     # =========================================================================
+    def _cancel_periodic_jobs(self):
+        jobs = [self.auto_refresh_job, self.net_watch_job, self.backup_job,
+                getattr(self, "_drain_ui_job", None)]
+        panel = getattr(self, "fgaz_panel", None)
+        if panel is not None:
+            jobs.append(getattr(panel, "_periodic_sync_job", None))
+        for job in jobs:
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+        self.auto_refresh_job = None
+        self.net_watch_job = None
+        self.backup_job = None
+        self._drain_ui_job = None
+        if panel is not None:
+            panel._periodic_sync_job = None
+
     def on_close(self):
         if self.closing:
             self.destroy()
             return
         self.closing = True
+        self._cancel_periodic_jobs()
         try:
             self.update_status("Zamykanie: zapis sesji, buforów i kopia zapasowa...")
             if self.session_id:
@@ -9196,12 +9222,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             create_full_backup(save_as=False, sheets_dump={}, reason="on_close")
         except Exception as e:
             self.log_error(f"on_close: kopia zapasowa: {e}")
-        for job in (self.auto_refresh_job, self.net_watch_job, self.backup_job):
-            if job:
-                try:
-                    self.after_cancel(job)
-                except Exception:
-                    pass
         deadline = time.time() + 3
         for t in threading.enumerate():
             if t is not threading.current_thread() and not t.daemon and t.is_alive():
@@ -10289,6 +10309,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
     def _drain_ui_queue(self):
         """Odbiera zadania UI wrzucone z watkow tla i wykonuje je w watku glownym."""
+        self._drain_ui_job = None
         if getattr(self, "closing", False):
             return
         try:
@@ -10302,9 +10323,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             pass
         try:
             if not getattr(self, "closing", False) and self.winfo_exists():
-                self.after(150, self._drain_ui_queue)
+                self._drain_ui_job = self.after(150, self._drain_ui_queue)
         except Exception:
-            pass  # okno zniszczone — koniec pętli UI
+            self._drain_ui_job = None
 
     def _queue_offline(self, op: dict):
         """Thread-safe dopisanie operacji do kolejki offline (mutacja + zapis pod blokada)."""
@@ -12446,38 +12467,33 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             raise RuntimeError(f"Drukarka „{printer_name}” jest niedostępna na tym stanowisku.")
         return printer_name, info
 
-    def _label_page_size(self, info, QtCore, QtGui, target_mm, landscape=False):
+    def _label_page_size(self, info, QtCore, QtGui, image_width_mm, image_height_mm):
         candidates = []
         for page_size in info.supportedPageSizes():
             try:
                 size_mm = page_size.size(QtGui.QPageSize.Unit.Millimeter)
-                if landscape and 58.0 <= size_mm.height() <= 64.0:
-                    candidates.append((page_size, size_mm))
-                elif not landscape and 58.0 <= size_mm.width() <= 64.0:
-                    candidates.append((page_size, size_mm))
             except Exception:
                 continue
-        if candidates:
-            named = [item for item in candidates
-                     if "62" in item[0].name() and "100" not in item[0].name()
-                     and "29" not in item[0].name()]
-            pool = named or candidates
-            if landscape:
-                chosen = min(pool, key=lambda item: abs(item[1].width() - target_mm))
-                if abs(chosen[1].width() - target_mm) <= 1.0:
-                    return chosen[0]
-            else:
-                chosen = min(pool, key=lambda item: abs(item[1].height() - target_mm))
-                if abs(chosen[1].height() - target_mm) <= 1.0:
-                    return chosen[0]
-        if landscape:
-            return QtGui.QPageSize(
-                QtCore.QSizeF(target_mm, 62.0),
-                QtGui.QPageSize.Unit.Millimeter, "",
-                QtGui.QPageSize.SizeMatchPolicy.ExactMatch)
+            if not (58.0 <= min(size_mm.width(), size_mm.height()) <= 64.0):
+                continue
+            candidates.append((page_size, size_mm))
+        named = [item for item in candidates
+                 if "62" in item[0].name() and "100" not in item[0].name()
+                 and "29" not in item[0].name()]
+        pool = named or candidates
+        if pool:
+            chosen = min(
+                pool,
+                key=lambda item: abs(item[1].width() - image_width_mm)
+                + abs(item[1].height() - image_height_mm),
+            )
+            size_mm = chosen[1]
+            if (abs(size_mm.width() - image_width_mm) <= 1.0
+                    and abs(size_mm.height() - image_height_mm) <= 1.0):
+                return chosen[0]
         return QtGui.QPageSize(
-            QtCore.QSizeF(62.0, target_mm),
-            QtGui.QPageSize.Unit.Millimeter, "",
+            QtCore.QSizeF(image_width_mm, image_height_mm),
+            QtGui.QPageSize.Unit.Millimeter, "Brother QL-600 — dynamiczna etykieta 62 mm",
             QtGui.QPageSize.SizeMatchPolicy.ExactMatch)
 
     def _pil_to_label_qimage(self, QtGui, image):
@@ -12489,26 +12505,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return qimage.copy()
 
     def print_label_images_direct(self, images):
-        """Drukuje bez QPrintDialog; wymiary i orientacja pochodzą z obrazu etykiety."""
+        """Drukuje obraz 1:1; kreator, podgląd i druk używają tego samego obrazu."""
         if not images:
             return 0
         QtCore, QtGui, QPrinter, QPrinterInfo = self._label_qt_modules()
         printer_name, info = self._label_printer_info(QPrinterInfo)
         printed = 0
         for image in images:
-            print_image = image
-            try:
-                content_rotation = int((getattr(print_image, "info", {}) or {}).get("label_content_rotation", 0) or 0)
-            except Exception:
-                content_rotation = 0
-            landscape = content_rotation in (90, 270)
-            target_mm = max(1.0, (print_image.width if landscape else print_image.height) * 25.4 / 300.0)
+            if image is None or image.width < 1 or image.height < 1:
+                raise RuntimeError("Etykieta ma pusty obraz.")
+            image_width_mm = image.width * 25.4 / 300.0
+            image_height_mm = image.height * 25.4 / 300.0
             printer = QPrinter(info, QPrinter.PrinterMode.ScreenResolution)
             printer.setPrinterName(printer_name)
             printer.setResolution(300)
-            printer.setPageSize(self._label_page_size(info, QtCore, QtGui, target_mm, landscape))
+            printer.setPageSize(self._label_page_size(
+                info, QtCore, QtGui, image_width_mm, image_height_mm))
             printer.setPageOrientation(
-                QtGui.QPageLayout.Orientation.Landscape if landscape
+                QtGui.QPageLayout.Orientation.Landscape
+                if image.width > image.height
                 else QtGui.QPageLayout.Orientation.Portrait)
             printer.setPageMargins(
                 QtCore.QMarginsF(0.0, 0.0, 0.0, 0.0),
@@ -12524,15 +12539,20 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 rect = printer.pageLayout().paintRectPixels(printer.resolution())
                 if rect.width() <= 0 or rect.height() <= 0:
                     raise RuntimeError("Sterownik drukarki zwrócił pusty obszar druku.")
-                qimage = self._pil_to_label_qimage(QtGui, print_image)
-                scaled = qimage.scaled(
-                    int(rect.width()), int(rect.height()),
-                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                    QtCore.Qt.TransformationMode.SmoothTransformation)
-                x = int(rect.x() + (rect.width() - scaled.width()) / 2)
-                y = int(rect.y() + (rect.height() - scaled.height()) / 2)
+                expected_width = round(image_width_mm * printer.resolution() / 25.4)
+                expected_height = round(image_height_mm * printer.resolution() / 25.4)
+                if abs(rect.width() - expected_width) > 2 or abs(rect.height() - expected_height) > 2:
+                    raise RuntimeError(
+                        "Sterownik drukarki nie obsługuje dynamicznej długości etykiety "
+                        f"({image_width_mm:.1f} × {image_height_mm:.1f} mm). "
+                        "Nie drukuję pomniejszonej lub obciętej etykiety. "
+                        "Wybierz w sterowniku Brother taśmę ciągłą 62 mm i format niestandardowy."
+                    )
+                qimage = self._pil_to_label_qimage(QtGui, image)
+                x = int(rect.x() + (rect.width() - qimage.width()) / 2)
+                y = int(rect.y() + (rect.height() - qimage.height()) / 2)
                 painter.fillRect(rect, QtGui.QColor("white"))
-                painter.drawImage(x, y, scaled)
+                painter.drawImage(x, y, qimage)
             finally:
                 painter.end()
             printed += 1
@@ -12800,8 +12820,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             content_rotation = 0
         if content_rotation not in (0, 90, 180, 270):
             content_rotation = 0
-        total_rotation = (-90 - content_rotation) % 360
-        img = img.rotate(total_rotation, expand=True)
+        img = img.rotate(-content_rotation, expand=True)
         img = _postprocess_label_image(img, t)
         img.info["label_content_rotation"] = content_rotation
         return img
@@ -13099,7 +13118,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "show_qr": vars_["show_qr"].get(),
                 "badge_text": vars_["badge_text"].get().strip(),
                 "text_align": vars_["text_align"].get(),
-                "content_rotation": int(vars_["content_rotation"].get()) % 360,
+                "content_rotation": max(0, min(270, _var_int(vars_["content_rotation"], 0))) % 360,
                 "center_h": bool(vars_["center_h"].get()),
                 "center_v": bool(vars_["center_v"].get()),
                 "line_spacing": max(0, min(500, _var_int(vars_["line_spacing"], 0))),
@@ -13204,8 +13223,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self._lbl_preview_photo = None
 
         def render_preview():
-            t = current_edited()
             try:
+                t = current_edited()
                 img = self._render_label_image("PRT-001", "Część testowa — łożysko 6204", "STOK",
                                                "R2-04 | PÓŁKA 3", template=t, zamiennik="ALT-777")
                 if img is None:
@@ -14475,6 +14494,7 @@ class FGazPanel:
         self.sync_enabled = True
         self.last_sync_status = "Oczekiwanie..."
         self._sync_lock = threading.Lock()
+        self._periodic_sync_job = None
 
         self.init_database()
         self.seed_database()
@@ -14741,14 +14761,17 @@ class FGazPanel:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _schedule_periodic_sync(self):
+        self._periodic_sync_job = None
         if self.app.closing or getattr(self.parent, "closing", False):
             return
         if self.sync_enabled:
             self.trigger_background_sync()
         try:
-            self.parent.after(self.AUTO_SYNC_MS, self._schedule_periodic_sync)
+            if not self.app.closing and not getattr(self.parent, "closing", False):
+                self._periodic_sync_job = self.parent.after(
+                    self.AUTO_SYNC_MS, self._schedule_periodic_sync)
         except Exception:
-            pass  # okno zniszczone — koniec harmonogramu
+            self._periodic_sync_job = None
 
     # ------------------------------------------------------------- UI
     def _build_ui(self):

@@ -12519,15 +12519,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             printer = QPrinter(info, QPrinter.PrinterMode.ScreenResolution)
             printer.setPrinterName(printer_name)
             printer.setResolution(300)
-            printer.setPageSize(self._label_page_size(
-                info, QtCore, QtGui, image_width_mm, image_height_mm))
-            printer.setPageOrientation(
-                QtGui.QPageLayout.Orientation.Landscape
-                if image.width > image.height
-                else QtGui.QPageLayout.Orientation.Portrait)
-            printer.setPageMargins(
+            landscape = image.width > image.height
+            page_size = self._label_page_size(
+                info, QtCore, QtGui, image_width_mm, image_height_mm)
+            layout = QtGui.QPageLayout(
+                page_size,
+                QtGui.QPageLayout.Orientation.Landscape if landscape
+                else QtGui.QPageLayout.Orientation.Portrait,
                 QtCore.QMarginsF(0.0, 0.0, 0.0, 0.0),
                 QtGui.QPageLayout.Unit.Millimeter)
+            printer.setPageLayout(layout)
             try:
                 printer.setFullPage(True)
             except Exception:
@@ -12539,16 +12540,19 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 rect = printer.pageLayout().paintRectPixels(printer.resolution())
                 if rect.width() <= 0 or rect.height() <= 0:
                     raise RuntimeError("Sterownik drukarki zwrócił pusty obszar druku.")
-                expected_width = round(image_width_mm * printer.resolution() / 25.4)
-                expected_height = round(image_height_mm * printer.resolution() / 25.4)
-                if abs(rect.width() - expected_width) > 2 or abs(rect.height() - expected_height) > 2:
+                qimage = self._pil_to_label_qimage(QtGui, image)
+                if landscape:
+                    expected_width, expected_height = qimage.height(), qimage.width()
+                else:
+                    expected_width, expected_height = qimage.width(), qimage.height()
+                if (abs(rect.width() - expected_width) > 2
+                        or abs(rect.height() - expected_height) > 2):
                     raise RuntimeError(
                         "Sterownik drukarki nie obsługuje dynamicznej długości etykiety "
                         f"({image_width_mm:.1f} × {image_height_mm:.1f} mm). "
                         "Nie drukuję pomniejszonej lub obciętej etykiety. "
                         "Wybierz w sterowniku Brother taśmę ciągłą 62 mm i format niestandardowy."
                     )
-                qimage = self._pil_to_label_qimage(QtGui, image)
                 x = int(rect.x() + (rect.width() - qimage.width()) / 2)
                 y = int(rect.y() + (rect.height() - qimage.height()) / 2)
                 painter.fillRect(rect, QtGui.QColor("white"))

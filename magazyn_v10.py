@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-APP_VERSION = "10.4"
+APP_VERSION = "10.5"
 
 """
 ZINTEGROWANY SYSTEM MAGAZYNOWO-REMANENTOWY & WYCENIARKA
@@ -186,41 +186,13 @@ def _label_content_bbox(img):
 def _postprocess_label_image(img, template):
     if img is None:
         return None
-    try:
-        rotation = int(template.get("content_rotation", 0) or 0) % 360
-    except Exception:
-        rotation = 0
-    if rotation not in (0, 90, 180, 270):
-        rotation = 0
     center_h = bool(template.get("center_h", False))
     center_v = bool(template.get("center_v", False))
-    if not rotation and not center_h and not center_v:
+    if not center_h and not center_v:
         return img
     bbox = _label_content_bbox(img)
     if not bbox:
         return img
-    canvas_w, canvas_h = img.size
-    if rotation:
-        content = img.crop(bbox).rotate(-rotation, expand=True)
-        scale = min(1.0, canvas_w / max(1, content.width), canvas_h / max(1, content.height))
-        if scale < 1.0:
-            resampling = getattr(Image, "Resampling", Image)
-            content = content.resize(
-                (max(1, int(content.width * scale)), max(1, int(content.height * scale))),
-                resampling.LANCZOS)
-        center_x = (bbox[0] + bbox[2]) // 2
-        center_y = (bbox[1] + bbox[3]) // 2
-        x = center_x - content.width // 2
-        y = center_y - content.height // 2
-        if center_h:
-            x = (canvas_w - content.width) // 2
-        if center_v:
-            y = (canvas_h - content.height) // 2
-        x = max(0, min(canvas_w - content.width, x))
-        y = max(0, min(canvas_h - content.height, y))
-        output = Image.new("RGB", img.size, "white")
-        output.paste(content, (x, y))
-        return output
     content = img.crop(bbox)
     dx = img.width // 2 - (bbox[0] + bbox[2]) // 2 if center_h else 0
     dy = img.height // 2 - (bbox[1] + bbox[3]) // 2 if center_v else 0
@@ -521,7 +493,7 @@ def _var_int(var, default=0):
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.4",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.5",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -12474,12 +12446,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             raise RuntimeError(f"Drukarka „{printer_name}” jest niedostępna na tym stanowisku.")
         return printer_name, info
 
-    def _label_page_size(self, info, QtCore, QtGui, target_h_mm):
+    def _label_page_size(self, info, QtCore, QtGui, target_mm, landscape=False):
         candidates = []
         for page_size in info.supportedPageSizes():
             try:
                 size_mm = page_size.size(QtGui.QPageSize.Unit.Millimeter)
-                if 58.0 <= size_mm.width() <= 64.0:
+                if landscape and 58.0 <= size_mm.height() <= 64.0:
+                    candidates.append((page_size, size_mm))
+                elif not landscape and 58.0 <= size_mm.width() <= 64.0:
                     candidates.append((page_size, size_mm))
             except Exception:
                 continue
@@ -12488,11 +12462,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                      if "62" in item[0].name() and "100" not in item[0].name()
                      and "29" not in item[0].name()]
             pool = named or candidates
-            return min(pool, key=lambda item: abs(item[1].height() - target_h_mm))[0]
+            if landscape:
+                chosen = min(pool, key=lambda item: abs(item[1].width() - target_mm))
+                if abs(chosen[1].width() - target_mm) <= 1.0:
+                    return chosen[0]
+            else:
+                chosen = min(pool, key=lambda item: abs(item[1].height() - target_mm))
+                if abs(chosen[1].height() - target_mm) <= 1.0:
+                    return chosen[0]
+        if landscape:
+            return QtGui.QPageSize(
+                QtCore.QSizeF(target_mm, 62.0),
+                QtGui.QPageSize.Unit.Millimeter, "",
+                QtGui.QPageSize.SizeMatchPolicy.ExactMatch)
         return QtGui.QPageSize(
-            QtCore.QSizeF(62.0, target_h_mm),
+            QtCore.QSizeF(62.0, target_mm),
             QtGui.QPageSize.Unit.Millimeter, "",
-            QtGui.QPageSize.SizeMatchPolicy.FuzzyMatch)
+            QtGui.QPageSize.SizeMatchPolicy.ExactMatch)
 
     def _pil_to_label_qimage(self, QtGui, image):
         rgb = image.convert("RGB")
@@ -12503,7 +12489,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return qimage.copy()
 
     def print_label_images_direct(self, images):
-        """Drukuje bez QPrintDialog; każda etykieta ma własny format taśby 62 mm."""
+        """Drukuje bez QPrintDialog; wymiary i orientacja pochodzą z obrazu etykiety."""
         if not images:
             return 0
         QtCore, QtGui, QPrinter, QPrinterInfo = self._label_qt_modules()
@@ -12511,12 +12497,19 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         printed = 0
         for image in images:
             print_image = image
-            target_h_mm = max(35.0, print_image.height * 25.4 / 300.0)
+            try:
+                content_rotation = int((getattr(print_image, "info", {}) or {}).get("label_content_rotation", 0) or 0)
+            except Exception:
+                content_rotation = 0
+            landscape = content_rotation in (90, 270)
+            target_mm = max(1.0, (print_image.width if landscape else print_image.height) * 25.4 / 300.0)
             printer = QPrinter(info, QPrinter.PrinterMode.ScreenResolution)
             printer.setPrinterName(printer_name)
             printer.setResolution(300)
-            printer.setPageSize(self._label_page_size(info, QtCore, QtGui, target_h_mm))
-            printer.setPageOrientation(QtGui.QPageLayout.Orientation.Portrait)
+            printer.setPageSize(self._label_page_size(info, QtCore, QtGui, target_mm, landscape))
+            printer.setPageOrientation(
+                QtGui.QPageLayout.Orientation.Landscape if landscape
+                else QtGui.QPageLayout.Orientation.Portrait)
             printer.setPageMargins(
                 QtCore.QMarginsF(0.0, 0.0, 0.0, 0.0),
                 QtGui.QPageLayout.Unit.Millimeter)
@@ -12801,8 +12794,17 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             qr_side = max(60, min(width - 80, qr_side))
             self._paste_qr_on_label(img, kod, loc_txt, zamiennik=zamiennik,
                                     size=qr_side, ox=qdx, oy=qdy)
-        img = img.rotate(-90, expand=True)
-        return _postprocess_label_image(img, t)
+        try:
+            content_rotation = int(t.get("content_rotation", 0) or 0) % 360
+        except Exception:
+            content_rotation = 0
+        if content_rotation not in (0, 90, 180, 270):
+            content_rotation = 0
+        total_rotation = (-90 - content_rotation) % 360
+        img = img.rotate(total_rotation, expand=True)
+        img = _postprocess_label_image(img, t)
+        img.info["label_content_rotation"] = content_rotation
+        return img
     def _paste_barcode(self, img, code, box):
         x0, y0, tw, th = box
         try:

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-APP_VERSION = "10.6"
+APP_VERSION = "10.7"
 
 """
 ZINTEGROWANY SYSTEM MAGAZYNOWO-REMANENTOWY & WYCENIARKA
@@ -134,6 +134,7 @@ except ImportError:
 # ETYKIETY — drukarka: Brother QL-600, taśma DK-22212 (62 mm, ciągła), 300 dpi
 # =============================================================================
 LABEL_PRINT_HEIGHT_PX = 696          # wysokość druku dla taśmy 62 mm przy 300 dpi
+LABEL_TAPE_WIDTH_PX = round(62 * 300 / 25.4)
 LABEL_PRINTER_INFO = "Brother QL-600 — taśma DK-22212 (62 mm), 300 dpi"
 
 _LABEL_FONT_CANDIDATES = (
@@ -198,6 +199,21 @@ def _postprocess_label_image(img, template):
     dy = img.height // 2 - (bbox[1] + bbox[3]) // 2 if center_v else 0
     output = Image.new("RGB", img.size, "white")
     output.paste(content, (bbox[0] + dx, bbox[1] + dy))
+    return output
+
+
+def _pad_label_to_tape(img, content_rotation):
+    if img is None:
+        return None
+    horizontal_tape = content_rotation in (0, 180)
+    target = LABEL_TAPE_WIDTH_PX
+    current = img.width if horizontal_tape else img.height
+    if current >= target:
+        return img
+    size = (target, img.height) if horizontal_tape else (img.width, target)
+    output = Image.new("RGB", size, "white")
+    offset = ((target - img.width) // 2, 0) if horizontal_tape else (0, (target - img.height) // 2)
+    output.paste(img, offset)
     return output
 
 
@@ -488,12 +504,20 @@ def _var_int(var, default=0):
         return int(default)
 
 
+def _label_content_rotation(value):
+    try:
+        rotation = int(float(value or 0)) % 360
+    except Exception:
+        return 0
+    return rotation if rotation in (0, 90, 180, 270) else 0
+
+
 # =============================================================================
 # I18N — TŁUMACZENIA PL / EN / ES
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.6",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.7",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -1800,6 +1824,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         # Bezpieczny dispatcher UI: watki tla wrzucaja funkcje do kolejki,
         # petla glowna odbiera je w _drain_ui_queue (tkinter nie jest thread-safe).
         self._ui_queue = queue.Queue()
+        self._ui_timers = set()
+        self._ui_timers_lock = threading.Lock()
         self._drain_ui_job = self.after(200, self._drain_ui_queue)
 
         self.client = None
@@ -7155,8 +7181,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         canvas.pack()
 
         def load_layout_vars(template):
-            rotation = _layout_int(template, "content_rotation")
-            var_content_rotation.set(rotation if rotation in (0, 90, 180, 270) else 0)
+            var_content_rotation.set(_label_content_rotation(template.get("content_rotation", 0)))
             var_center_h.set(bool(template.get("center_h", False)))
             var_center_v.set(bool(template.get("center_v", False)))
             var_line_spacing.set(max(0, _layout_int(template, "line_spacing")))
@@ -7190,7 +7215,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         pass
                 pos[key] = [bx, by_]
             t["pos"] = pos
-            t["content_rotation"] = int(var_content_rotation.get()) % 360
+            t["content_rotation"] = _label_content_rotation(var_content_rotation.get())
             t["center_h"] = bool(var_center_h.get())
             t["center_v"] = bool(var_center_v.get())
             t["line_spacing"] = max(0, _var_int(var_line_spacing, 0))
@@ -7206,15 +7231,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                             template=t, zamiennik=zam)
 
         def update_preview(*_):
-            pil_img = _render_img()
-            if pil_img is None:
-                return
-            state["pil_image"] = pil_img
-            scale = min(840 / pil_img.width, 300 / pil_img.height)
-            tk_img = ImageTk.PhotoImage(pil_img.resize((int(pil_img.width * scale), int(pil_img.height * scale))))
-            state["tk_image"] = tk_img
-            canvas.delete("all")
-            canvas.create_image(430, 160, image=tk_img, anchor="center")
+            try:
+                pil_img = _render_img()
+                if pil_img is None:
+                    canvas.delete("all")
+                    canvas.create_text(430, 160, text="Brak Pillow — podgląd niedostępny", fill="white")
+                    return
+                state["pil_image"] = pil_img
+                scale = min(840 / pil_img.width, 300 / pil_img.height)
+                tk_img = ImageTk.PhotoImage(
+                    pil_img.resize((max(1, int(pil_img.width * scale)), max(1, int(pil_img.height * scale)))))
+                state["tk_image"] = tk_img
+                canvas.delete("all")
+                canvas.create_image(430, 160, image=tk_img, anchor="center")
+            except Exception as exc:
+                self.log_error(f"Podgląd etykiety: {exc}")
+                canvas.delete("all")
+                canvas.create_text(430, 160, text=f"Podgląd niedostępny: {exc}", fill="white", width=800)
 
         layout_bar = tb.Frame(win)
         layout_bar.pack(fill=tk.X, padx=15, pady=(0, 6))
@@ -7261,20 +7294,22 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             tk.Scale(right_c, from_=-150, to=150, orient=tk.HORIZONTAL, variable=offsets[ky], length=110, command=update_preview).grid(row=idx, column=2, padx=4)
 
         def save_and_print():
-            if not state.get("pil_image"):
-                return messagebox.showwarning("Drukowanie", "Najpierw wygeneruj podgląd etykiety.", parent=win)
             out_dir = os.path.join(os.getcwd(), "etykiety")
-            os.makedirs(out_dir, exist_ok=True)
             out_path = os.path.join(out_dir, f"etykieta_{re.sub(r'[^A-Za-z0-9_-]', '_', kod)}.png")
-            state["pil_image"].save(out_path, dpi=(300, 300))
             try:
-                self.print_label_images_direct([state["pil_image"]])
+                os.makedirs(out_dir, exist_ok=True)
+                pil_img = _render_img()
+                if pil_img is None:
+                    return messagebox.showwarning("Drukowanie", "Brak Pillow — nie można wygenerować etykiety.", parent=win)
+                state["pil_image"] = pil_img
+                pil_img.save(out_path, dpi=(300, 300))
+                self.print_label_images_direct([pil_img])
                 self.show_toast("Drukowanie", f"Wysłano etykietę {kod} bezpośrednio do drukarki.", "success")
             except Exception as exc:
                 self.log_error(f"Bezpośredni druk etykiety {kod}: {exc}")
                 messagebox.showerror(
                     "Bezpośredni druk",
-                    f"Nie udało się wysłać etykiety do drukarki:\n{exc}\n\nPNG zapisano: {out_path}",
+                    f"Nie udało się przygotować lub wysłać etykiety:\n{exc}\n\nPNG: {out_path}",
                     parent=win)
 
         tb.Button(win, text="Drukuj bezpośrednio na Brother QL-600 / Zapisz PNG (./etykiety/)", command=save_and_print, bootstyle="success").pack(pady=10)
@@ -9175,6 +9210,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     self.after_cancel(job)
                 except Exception:
                     pass
+        timers = list(getattr(self, "_ui_timers", set()))
+        for timer in timers:
+            timer.cancel()
+        timers_lock = getattr(self, "_ui_timers_lock", None)
+        if timers_lock is not None:
+            with timers_lock:
+                self._ui_timers.clear()
         self.auto_refresh_job = None
         self.net_watch_job = None
         self.backup_job = None
@@ -10346,7 +10388,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if getattr(self, "closing", False):
             return
         if delay_ms and delay_ms > 0:
-            threading.Timer(delay_ms / 1000.0, lambda: self._ui_queue.put(fn)).start()
+            def _enqueue():
+                try:
+                    if not getattr(self, "closing", False):
+                        self._ui_queue.put(fn)
+                finally:
+                    with self._ui_timers_lock:
+                        self._ui_timers.discard(timer)
+
+            timer = threading.Timer(delay_ms / 1000.0, _enqueue)
+            timer.daemon = True
+            with self._ui_timers_lock:
+                self._ui_timers.add(timer)
+            try:
+                timer.start()
+            except Exception:
+                with self._ui_timers_lock:
+                    self._ui_timers.discard(timer)
+                raise
         else:
             self._ui_queue.put(fn)
 
@@ -12488,8 +12547,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 + abs(item[1].height() - image_height_mm),
             )
             size_mm = chosen[1]
-            if (abs(size_mm.width() - image_width_mm) <= 1.0
-                    and abs(size_mm.height() - image_height_mm) <= 1.0):
+            tolerance_mm = 2 * 25.4 / 300.0
+            if (abs(size_mm.width() - image_width_mm) <= tolerance_mm
+                    and abs(size_mm.height() - image_height_mm) <= tolerance_mm):
                 return chosen[0]
         return QtGui.QPageSize(
             QtCore.QSizeF(image_width_mm, image_height_mm),
@@ -12519,7 +12579,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             printer = QPrinter(info, QPrinter.PrinterMode.ScreenResolution)
             printer.setPrinterName(printer_name)
             printer.setResolution(300)
-            landscape = image.width > image.height
             page_size = self._label_page_size(
                 info, QtCore, QtGui, image_width_mm, image_height_mm)
             layout = QtGui.QPageLayout(
@@ -12814,15 +12873,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             qr_side = max(60, min(width - 80, qr_side))
             self._paste_qr_on_label(img, kod, loc_txt, zamiennik=zamiennik,
                                     size=qr_side, ox=qdx, oy=qdy)
-        try:
-            content_rotation = int(t.get("content_rotation", 0) or 0) % 360
-        except Exception:
-            content_rotation = 0
-        if content_rotation not in (0, 90, 180, 270):
-            content_rotation = 0
+        content_rotation = _label_content_rotation(t.get("content_rotation", 0))
         total_rotation = (-90 - content_rotation) % 360
         img = img.rotate(total_rotation, expand=True)
         img = _postprocess_label_image(img, t)
+        img = _pad_label_to_tape(img, content_rotation)
         img.info["label_content_rotation"] = content_rotation
         return img
     def _paste_barcode(self, img, code, box):
@@ -12881,7 +12936,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         on_tmpl()
 
         tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Druk bezpośredni przez QPrinter — bez okna Windows. "
-                            "Wysokość taśmy stała (62 mm), szerokość etykiety dynamiczna — dopasowana do treści. "
+                            "Taśma 62 mm; wymiary etykiety są dynamiczne i zależą od treści oraz obrotu. "
                             "Kod kreskowy podąża za wybraną treścią "
                             "(Oba = kod części + mniejszy kod zamiennika). QR zawiera zamiennik."),
                  bootstyle="secondary", wraplength=730, justify=tk.LEFT).pack(anchor="w", padx=14, pady=(2, 4))
@@ -13073,11 +13128,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             vars_["show_qr"].set(bool(t.get("show_qr", True)))
             vars_["badge_text"].set(t.get("badge_text", "") or "")
             vars_["text_align"].set(t.get("text_align", "center"))
-            try:
-                rotation = int(t.get("content_rotation", 0) or 0)
-                vars_["content_rotation"].set(rotation if rotation in (0, 90, 180, 270) else 0)
-            except Exception:
-                vars_["content_rotation"].set(0)
+            vars_["content_rotation"].set(_label_content_rotation(t.get("content_rotation", 0)))
             vars_["center_h"].set(bool(t.get("center_h", False)))
             vars_["center_v"].set(bool(t.get("center_v", False)))
             try:
@@ -13119,7 +13170,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "show_qr": vars_["show_qr"].get(),
                 "badge_text": vars_["badge_text"].get().strip(),
                 "text_align": vars_["text_align"].get(),
-                "content_rotation": max(0, min(270, _var_int(vars_["content_rotation"], 0))) % 360,
+                "content_rotation": _label_content_rotation(vars_["content_rotation"].get()),
                 "center_h": bool(vars_["center_h"].get()),
                 "center_v": bool(vars_["center_v"].get()),
                 "line_spacing": max(0, min(500, _var_int(vars_["line_spacing"], 0))),
@@ -13140,8 +13191,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             widget.grid(row=r, column=1, sticky="w", padx=4, pady=2)
 
         grid_row(0, "Nazwa szablonu:", tb.Entry(f, textvariable=vars_["name"], width=28))
-        tb.Label(f, text="Szerokość etykiety jest dynamiczna — dopasowuje się do treści.\n"
-                         "Wysokość stała: taśma 62 mm (696 px).",
+        tb.Label(f, text="Wymiary etykiety zależą od treści i obrotu.\n"
+                         "Taśma 62 mm; długość jest dynamiczna, bez dopasowywania obrazu.",
                  bootstyle="info", wraplength=440, justify=tk.LEFT).grid(row=1, column=0, columnspan=2,
                                                                          sticky="w", padx=4, pady=2)
         grid_row(2, "Font nagłówka (magazyn/napis):", tb.Spinbox(f, from_=16, to=110,
@@ -13270,14 +13321,18 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 pass
 
         def on_select(evt=None):
-            sel = lb.curselection()
-            if not sel:
-                return
-            t = templates[sel[0]]
-            cur["name"] = None
-            load_editor(t)
-            cur["name"] = t.get("name")
-            render_preview()
+            try:
+                sel = lb.curselection()
+                if not sel:
+                    return
+                t = templates[sel[0]]
+                cur["name"] = None
+                load_editor(t)
+                cur["name"] = t.get("name")
+                render_preview()
+            except Exception as exc:
+                self.log_error(f"Kreator etykiet (wybór szablonu): {exc}")
+                messagebox.showerror("Szablony", f"Nie udało się otworzyć szablonu:\n{exc}", parent=win)
         lb.bind("<<ListboxSelect>>", on_select)
 
         def new_template():
@@ -13307,37 +13362,41 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             on_select()
 
         def save_all():
-            if cur["name"] is not None:
-                edited = current_edited()
-                for i, t in enumerate(templates):
-                    if t.get("name") == cur["name"]:
-                        templates[i] = edited
-                        break
-            names = [t.get("name", "") for t in templates]
-            if len(set(names)) != len(names):
-                return messagebox.showerror("Szablony", "Nazwy szablonów muszą być unikalne.")
-            self.save_label_templates(templates, reason="zapis kreatora szablonów etykiet")
-            refresh_listbox(cur["name"])
-            messagebox.showinfo("Szablony", f"Zapisano {len(templates)} szablonów.\n"
-                                            "Dane trafiły do USTAWIENIA — będą widoczne na każdym stanowisku.")
+            try:
+                if cur["name"] is not None:
+                    edited = current_edited()
+                    for i, t in enumerate(templates):
+                        if t.get("name") == cur["name"]:
+                            templates[i] = edited
+                            break
+                names = [t.get("name", "") for t in templates]
+                if len(set(names)) != len(names):
+                    return messagebox.showerror("Szablony", "Nazwy szablonów muszą być unikalne.")
+                self.save_label_templates(templates, reason="zapis kreatora szablonów etykiet")
+                refresh_listbox(cur["name"])
+                messagebox.showinfo("Szablony", f"Zapisano {len(templates)} szablonów.\n"
+                                                "Dane trafiły do USTAWIENIA — będą widoczne na każdym stanowisku.")
+            except Exception as exc:
+                self.log_error(f"Kreator etykiet (zapis): {exc}")
+                messagebox.showerror("Szablony", f"Nie udało się zapisać szablonów:\n{exc}", parent=win)
 
         def print_sample():
-            t = current_edited()
-            out_dir = os.path.join(os.getcwd(), "etykiety")
-            os.makedirs(out_dir, exist_ok=True)
-            img = self._render_label_image("PRT-001", "Część testowa — łożysko 6204", "STOK",
-                                           "R2-04 | PÓŁKA 3", template=t, zamiennik="ALT-777")
-            if img is None:
-                return messagebox.showinfo("Wydruk próbny", "Silnik graficzny niedostępny (brak Pillow).")
-            path = os.path.join(out_dir, "etykieta_probna.png")
-            img.save(path, dpi=(300, 300))
+            path = os.path.join(os.getcwd(), "etykiety", "etykieta_probna.png")
             try:
+                t = current_edited()
+                out_dir = os.path.dirname(path)
+                os.makedirs(out_dir, exist_ok=True)
+                img = self._render_label_image("PRT-001", "Część testowa — łożysko 6204", "STOK",
+                                               "R2-04 | PÓŁKA 3", template=t, zamiennik="ALT-777")
+                if img is None:
+                    return messagebox.showinfo("Wydruk próbny", "Silnik graficzny niedostępny (brak Pillow).")
+                img.save(path, dpi=(300, 300))
                 self.print_label_images_direct([img])
             except Exception as exc:
                 self.log_error(f"Wydruk próbny etykiety: {exc}")
                 messagebox.showerror(
                     "Wydruk próbny",
-                    f"Nie udało się wysłać etykiety do drukarki:\n{exc}\n\nPNG zapisano: {path}",
+                    f"Nie udało się przygotować lub wysłać etykiety:\n{exc}\n\nPNG: {path}",
                     parent=win)
             else:
                 self.log_operation("ETYKIETA_PROBNA", f"szablon: {t.get('name', '')}")

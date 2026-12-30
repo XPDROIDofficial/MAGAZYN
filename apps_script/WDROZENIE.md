@@ -87,7 +87,9 @@ Oczekiwane odpowiedzi:
 - Wydanie, przyjęcie i zwrot zapisują dokument we własnym arkuszu oraz jeden wpis w `HISTORIA_OPERACJI`.
 - Przesunięcie zapisuje dwie delty przed jednym zapisem wiersza i jeden wpis historii.
 - KOREKTA zapisuje jeden wpis z powodem; nie tworzy drugiego wpisu w Pythonie.
-- `NIEWPISANE` może mieć pustą listę `changes`, ale dokument i historia nadal są zapisywane.
+- `NIEWPISANE` wysyła `niewpisane: true` i pustą listę `changes`; skrypt nie wymaga
+  wówczas części w `Arkusz1` i nie zmienia żadnego stanu. Dokument i historia nadal są zapisywane.
+  Dla takiej operacji wysyłany jest `history_col: null`.
 
 ## 8. Zgodność pól `history_row` i `history_col`
 `AppsScriptClient` wysyła w akcji `apply` również:

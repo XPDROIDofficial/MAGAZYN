@@ -280,6 +280,24 @@ WAREHOUSES = {
     "ILOŚĆ_SPR": {"col_idx": 5, "sheet_col": 6, "short": "SPR"},
 }
 
+
+def is_unwritten_warehouse(value) -> bool:
+    return str(value or "").strip().lower() in {"niewpisana", "niewpisane"}
+
+
+def default_receipt_warehouse(info: dict) -> str:
+    stocks = (info or {}).get("stocks", {}) or {}
+    def positive(key):
+        try:
+            return float(stocks.get(key, 0) or 0) > 0
+        except (TypeError, ValueError):
+            return False
+    if positive("ILOŚĆ_STOK"):
+        return "ILOŚĆ_STOK"
+    if positive("ILOŚĆ_S2I3"):
+        return "ILOŚĆ_S2I3"
+    return "ILOŚĆ_MAGAZYN"
+
 PRACOWNICY = ["Oliwia", "Igor", "Jakub", "Grzegorz"]
 
 ARKUSZ1_HEADERS = {
@@ -1535,6 +1553,7 @@ def get_default_db_structure():
         "offline_logs": [],
         "offline_queue": [],
         "offline_buffers": [],
+        "undo_cloud_progress": {},
         "conflicts": [],
         "settings": {
             "auto_accept_undo": False,
@@ -1954,6 +1973,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.products_db = {}  # {barcode: {"name": str, "stocks": dict, "locations": dict, "row_index": int, "cost": float, "net": float, "gross": float}}
         self.activity_feed_items = []
         self.stan_sort_state = {}
+        self.stan_sort_column = None
+        self.stan_sort_reverse = False
 
         # Połączenie Google Sheets (gspread)
         set_language(self.db.get("settings", {}).get("language", "pl"))
@@ -2634,7 +2655,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.show_toast("Zamówienie utworzone", f"{order['id']}: {code} x{qty} (W DRODZE)", "success")
         return order
 
-    def register_delivery(self, order: dict, qty: int, mag_name: str):
+    def register_delivery(self, order: dict, qty: int, mag_name: str, print_labels=False, label_count=1):
         """Przyjęcie dostawy do zamówienia: dokument PRZYJĘCIA (stan + chmura/kolejka)
         + aktualizacja statusu. Częściowa dostawa → CZĘŚCIOWO, pełna → PRZYJETE."""
         code = order.get("code", "")
@@ -2646,7 +2667,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         qty = min(int(qty), left)
         if qty <= 0 or left <= 0:
             return False
-        mag_name = mag_name if mag_name in WAREHOUSES else "ILOŚĆ_STOK"
+        mag_name = mag_name if mag_name in WAREHOUSES else default_receipt_warehouse(info)
         name = info.get("name", order.get("name", ""))
         doc_id = self.generate_next_id("PRZ")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -2676,6 +2697,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.refresh_required_stock_table()
         self.refresh_dashboard()
         self.refresh_orders_dialog_if_open()
+        if print_labels:
+            self._print_receipt_labels(code, info, mag_name, label_count)
         self.show_toast("Dostawa przyjęta", f"{order['id']}: +{qty} {code} → {order['status']}", "success")
         return True
 
@@ -4014,11 +4037,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             stocks = info.setdefault("stocks", {})
             qty = self.get_safe_int(op.get("qty", 0))
             if op_type == "WYDANIE":
-                if str(op.get("mag_name", "")).lower() == "niewpisana":
+                if is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane")):
                     continue
                 wh = op.get("mag_name")
                 stocks[wh] = self.get_safe_int(stocks.get(wh, 0)) - qty
             elif op_type in ("PRZYJECIE", "ZWROT", "KOREKTA"):
+                if op_type == "ZWROT" and (is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))):
+                    continue
                 wh = op.get("mag_name")
                 stocks[wh] = self.get_safe_int(stocks.get(wh, 0)) + qty
             elif op_type == "PRZESUNIECIE":
@@ -4859,7 +4884,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Spinbox(ctrl, from_=1, to=9999, textvariable=self.mag_qty_var, width=7).pack(side=tk.LEFT, padx=(0, 14))
         tb.Label(ctrl, text="Magazyn:").pack(side=tk.LEFT, padx=(0, 4))
         self.mag_wh_var = tk.StringVar(value="ILOŚĆ_STOK")
-        tb.Combobox(ctrl, textvariable=self.mag_wh_var, values=list(WAREHOUSES.keys()), state="readonly", width=16).pack(side=tk.LEFT, padx=(0, 14))
+        tb.Combobox(ctrl, textvariable=self.mag_wh_var, values=list(WAREHOUSES.keys()) + ["niewpisana"], state="readonly", width=16).pack(side=tk.LEFT, padx=(0, 14))
         tb.Label(ctrl, text="Przesuń do:").pack(side=tk.LEFT, padx=(0, 4))
         self.mag_to_var = tk.StringVar(value="ILOŚĆ_MAGAZYN")
         tb.Combobox(ctrl, textvariable=self.mag_to_var, values=list(WAREHOUSES.keys()), state="readonly", width=16).pack(side=tk.LEFT)
@@ -4877,6 +4902,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Checkbutton(pv_row, text="Wymaga zwrotu", variable=self.mag_return_var,
                        bootstyle="info-round-toggle").pack(side=tk.LEFT, padx=4)
         mag_pv_ent.bind("<KeyRelease>", self._mag_on_pv_changed)
+
+        label_row = tb.Frame(top)
+        label_row.pack(fill=tk.X, pady=4)
+        self.mag_print_label_var = tk.BooleanVar(value=False)
+        tb.Checkbutton(label_row, text="Drukuj etykietę po przyjęciu", variable=self.mag_print_label_var,
+                       bootstyle="info-round-toggle").pack(side=tk.LEFT, padx=4)
+        self.mag_label_qty_var = tk.IntVar(value=1)
+        tb.Label(label_row, text="Liczba etykiet:").pack(side=tk.LEFT, padx=(8, 4))
+        tb.Spinbox(label_row, from_=1, to=999, textvariable=self.mag_label_qty_var, width=6).pack(side=tk.LEFT)
 
         actions = tb.Frame(top)
         actions.pack(fill=tk.X, pady=8)
@@ -4917,6 +4951,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not info:
             self.mag_info_lbl.config(text=f"{clean}: nie znaleziono w kartotece — sprawdź kod.", bootstyle="danger")
             return
+        self.mag_wh_var.set(default_receipt_warehouse(info))
         st = info.get("stocks", {})
         summ = " | ".join(f"{WAREHOUSES[w]['short']}: {self.get_safe_int(st.get(w, 0))}" for w in WAREHOUSES)
         self.mag_info_lbl.config(text=f"{code} — {info.get('name', '')}   [{summ}]", bootstyle="success")
@@ -4932,6 +4967,28 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return None, None
         return code, info
 
+    def _validate_issue_stock(self, part_info, mag_name, qty: int, show_warning: bool = True) -> bool:
+        error = ""
+        try:
+            qty = int(qty)
+        except (TypeError, ValueError):
+            error = "Ilość musi być liczbą całkowitą."
+        else:
+            if qty < 1:
+                error = "Ilość musi być większa od zera."
+        if not error and not is_unwritten_warehouse(mag_name):
+            if not part_info or mag_name not in WAREHOUSES:
+                error = "Wybierz część i prawidłowy magazyn źródłowy."
+            else:
+                cur = self.get_safe_int(part_info.get("stocks", {}).get(mag_name, 0))
+                if cur <= 0:
+                    error = f"Na magazynie {mag_name} nie ma towaru (stan: {cur})."
+                elif qty > cur:
+                    error = f"Za mały stan na {mag_name}: {cur} szt., próba wydania {qty}."
+        if error and show_warning:
+            messagebox.showwarning("Wydaj", error, parent=self)
+        return not error
+
     def _mag_after_action(self, code: str):
         self.mag_scan_var.set("")
         self.mag_pv_var.set("")
@@ -4943,6 +5000,27 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.mag_scan_ent.focus_set()
         except Exception:
             pass
+
+    def _print_receipt_labels(self, code: str, info: dict, wh: str, count: int = 1):
+        try:
+            count = max(1, int(count or 1))
+            if Image is None:
+                raise RuntimeError("Brak Pillow — nie można wygenerować etykiety.")
+            templates = self.get_label_templates()
+            template = dict(templates[0]) if templates else _default_label_templates()[0]
+            mag_txt = "MAGAZYN" if wh == "ILOŚĆ_MAGAZYN" else WAREHOUSES.get(wh, {}).get("short", str(wh))
+            loc_txt = self._format_locations_display(info.get("locations", {}))
+            image = self._render_label_image(
+                code, info.get("name", ""), mag_txt, loc_txt,
+                template=template, zamiennik=info.get("zamiennik", ""),
+            )
+            if image is None:
+                raise RuntimeError("Nie udało się wyrenderować etykiety.")
+            self.print_label_images_direct([image for _ in range(count)])
+            self.show_toast("Drukowanie etykiet", f"Wysłano {count} szt. dla {code}.", "success")
+        except Exception as exc:
+            self.log_error(f"Druk etykiety po przyjęciu {code}: {exc}")
+            messagebox.showerror("Drukowanie etykiet", str(exc), parent=self)
 
     def _mag_execute(self, op: dict, done_msg: str):
         fn_map = {"WYDANIE": self._apply_cloud_issue, "PRZYJECIE": self._apply_cloud_receipt,
@@ -4970,30 +5048,31 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return
         qty = _var_int(self.mag_qty_var, 1)
         mag = self.mag_wh_var.get()
-        name = info.get("name", "")
-        if not self._confirm_reservation_availability(code, name, mag, qty):
+        unwritten = is_unwritten_warehouse(mag)
+        if not unwritten and not self._confirm_reservation_availability(code, info.get("name", ""), mag, qty):
             return
-        cur = self.get_safe_int(info["stocks"].get(mag, 0))
-        if qty <= 0 or cur < qty:
-            return messagebox.showwarning("Wydaj", f"Za mały stan na {mag}: {cur} szt., próba wydania {qty}.", parent=self)
-        if not self._confirm_large_qty("Wydanie", code, qty, cur):
+        if not self._validate_issue_stock(info, mag, qty):
+            return
+        cur = 0 if unwritten else self.get_safe_int(info["stocks"].get(mag, 0))
+        if not unwritten and not self._confirm_large_qty("Wydanie", code, qty, cur):
             return
         stocks_before = dict(info["stocks"])
         pv_val = self.mag_pv_var.get().strip()
         is_rep = pv_val.upper().startswith("REP") or self.mag_is_rep_var.get()
         req_return = bool(self.mag_return_var.get()) if is_rep else False
-        info["stocks"][mag] = cur - qty
+        if not unwritten:
+            info["stocks"][mag] = cur - qty
         doc_id = self.generate_next_id("WYD")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        op = {"type": "WYDANIE", "row_idx": info.get("row_index", -1), "col_idx": WAREHOUSES[mag]["sheet_col"],
-              "mag_name": mag, "qty": qty, "code": code,
-              "issue_data": [doc_id, now_str, code, name, pv_val, "", qty, mag],
-              "stanowisko": self.get_operator_signature(), "expected": cur}
+        op = {"type": "WYDANIE", "row_idx": info.get("row_index", -1), "col_idx": WAREHOUSES.get(mag, {}).get("sheet_col", -1),
+              "mag_name": mag, "qty": qty, "code": code, "niewpisane": unwritten,
+              "issue_data": [doc_id, now_str, code, info.get("name", ""), pv_val, "", qty, mag],
+              "stanowisko": self.get_operator_signature(), "expected": None if unwritten else cur}
         self._queue_op_id(op)
         self.push_undo({"type": "WYDANIE", "op": dict(op), "local": stocks_before, "code": code, "pv": pv_val})
         if is_rep:
             cost = self.get_safe_float(info.get("cost", 0.0))
-            self._upsert_repair_position(pv_val.upper(), code, name, qty, req_return, cost, now_str)
+            self._upsert_repair_position(pv_val.upper(), code, info.get("name", ""), qty, req_return, cost, now_str)
         self._mag_execute(op, f"{doc_id}: {code} x{qty} z {mag}")
         self._mag_after_action(code)
 
@@ -5005,6 +5084,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return
         qty = _var_int(self.mag_qty_var, 1)
         mag = self.mag_wh_var.get()
+        if mag not in WAREHOUSES:
+            return messagebox.showwarning("Przyjmij", "Wybierz prawidłowy magazyn docelowy.", parent=self)
         if qty <= 0:
             return
         cur = self.get_safe_int(info["stocks"].get(mag, 0))
@@ -5019,6 +5100,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self._queue_op_id(op)
         self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": stocks_before, "code": code})
         self._mag_execute(op, f"{doc_id}: {code} +{qty} na {mag}")
+        if self.mag_print_label_var.get():
+            self._print_receipt_labels(code, info, mag, _var_int(self.mag_label_qty_var, 1))
         self._mag_after_action(code)
 
     def mag_action_transfer(self):
@@ -5031,6 +5114,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return
         qty = _var_int(self.mag_qty_var, 1)
         src, dst = self.mag_wh_var.get(), self.mag_to_var.get()
+        if src not in WAREHOUSES or dst not in WAREHOUSES:
+            return messagebox.showwarning("Przesuń", "Wybierz prawidłowe magazyny źródłowy i docelowy.", parent=self)
         if src == dst:
             return messagebox.showwarning("Przesuń", "Magazyn źródłowy i docelowy muszą się różnić.", parent=self)
         if not self._confirm_reservation_availability(code, info.get("name", ""), src, qty):
@@ -5905,7 +5990,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         row(0, "Kod części:", tb.Entry(grid, textvariable=code_var, width=28))
         row(1, "Ilość:", tb.Spinbox(grid, from_=1, to=999, textvariable=qty_var, width=8))
-        row(2, "Magazyn przyjęcia zwrotu:", tb.Combobox(grid, textvariable=mag_var, values=list(WAREHOUSES.keys()), state="readonly", width=20))
+        row(2, "Magazyn przyjęcia zwrotu:", tb.Combobox(grid, textvariable=mag_var, values=list(WAREHOUSES.keys()) + ["niewpisana"], state="readonly", width=20))
         row(3, "Wydanie (ID, opcjonalnie):", tb.Entry(grid, textvariable=issue_var, width=28))
         row(4, "PV/REP (naprawa):", tb.Entry(grid, textvariable=pv_var, width=28))
         row(5, "Stan części:", tb.Combobox(grid, textvariable=cond_var,
@@ -5927,17 +6012,20 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             doc_id = self.generate_next_id("ZWR")
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             mag = mag_var.get()
+            unwritten = is_unwritten_warehouse(mag) or is_unwritten_warehouse(prefill.get("mag"))
+            if mag not in WAREHOUSES and not is_unwritten_warehouse(mag):
+                return messagebox.showwarning("Zwrot", "Wybierz prawidłowy magazyn zwrotu.", parent=win)
             ret_row = [doc_id, now_str, code, name, qty, mag, issue_var.get().strip(), pv_var.get().strip(),
                        cond_var.get(), loc_var.get().strip(), self.current_user or self.get_operator_signature(), note_var.get().strip()]
-            cur_local = self.get_safe_int(info["stocks"].get(mag, 0)) if info else 0
-            if info:
+            cur_local = self.get_safe_int(info["stocks"].get(mag, 0)) if info and mag in WAREHOUSES else 0
+            if info and not unwritten and mag in WAREHOUSES:
                 info["stocks"][mag] = cur_local + qty
             op = {
                 "type": "ZWROT", "row_idx": info.get("row_index", -1) if info else -1,
-                "col_idx": WAREHOUSES[mag]["sheet_col"], "mag_name": mag,
-                "qty": qty, "code": code, "issue_data": ret_row,
+                "col_idx": WAREHOUSES.get(mag, {}).get("sheet_col", -1), "mag_name": mag,
+                "qty": qty, "code": code, "issue_data": ret_row, "niewpisane": unwritten,
                 "stanowisko": self.get_operator_signature(),
-                "expected": cur_local if info else None,
+                "expected": None if unwritten or not info else cur_local,
             }
             # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle.
             self._run_cloud_op(
@@ -6194,27 +6282,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showwarning("Błędna ilość", "Ilość musi być liczbą całkowitą większą od zera.")
         if qty < 1:
             return messagebox.showwarning("Błędna ilość", "Ilość musi być liczbą całkowitą większą od zera.")
-        if not self._confirm_reservation_availability(clean_code, part_name, mag_name, qty):
+        unwritten = is_unwritten_warehouse(mag_name)
+        if not self._validate_issue_stock(part_info, mag_name, qty):
+            return False
+        if not unwritten and not self._confirm_reservation_availability(clean_code, part_name, mag_name, qty):
             return False
 
-        cur_local = part_info["stocks"].get(mag_name, 0) if part_info else 0
-        if not self._confirm_large_qty("Wydanie", clean_code, qty, cur_local):
+        cur_local = 0 if unwritten or not part_info else self.get_safe_int(part_info.get("stocks", {}).get(mag_name, 0))
+        if not unwritten and not self._confirm_large_qty("Wydanie", clean_code, qty, cur_local):
             return False
 
         if is_proforma and not fv_val:
             fv_val = "PROFORMA"
 
-        expected_before = cur_local if part_info and mag_name in part_info["stocks"] else None
+        expected_before = None if unwritten or not part_info or mag_name not in part_info.get("stocks", {}) else cur_local
         stocks_before = dict(part_info["stocks"]) if part_info else None
-        if expected_before is not None and expected_before < qty:
-            if not self.warn_low_stock(clean_code, part_name, mag_name, qty):
-                return False
 
         doc_id = self.generate_next_id("WYD")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        ponad_stan = expected_before is not None and expected_before < qty
-        pv_out = f"{pv_val} [PONAD STAN: stan {expected_before}, wydano {qty}]" if ponad_stan else pv_val
-        issue_row = [doc_id, now_str, raw_code, part_name, pv_out, fv_val, qty, mag_name]
+        issue_row = [doc_id, now_str, raw_code, part_name, pv_val, fv_val, qty, mag_name]
 
         if is_proforma:
             self.db.setdefault("proformas", {})[doc_id] = {
@@ -6227,9 +6313,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             }
             save_local_db(self.db)
 
-        # REP = naprawa: karta + domyślny wymóg zwrotu. Numer z przedrostkiem „REP”
-        # rozpoznaje się automatycznie; ręczny przełącznik obejmuje też numery bez przedrostka.
-        # Pozycje bez zwrotu (odznaczone) nie trafiają do rozliczeń — nie wiszą jako zaległe.
         if str(pv_val or "").strip().upper().startswith("REP") or is_rep_override:
             req_return = True if return_required is None else bool(return_required)
             cost = self.get_safe_float(part_info.get("cost", 0.0)) if part_info else 0.0
@@ -6239,7 +6322,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         row_idx = part_info["row_index"] if part_info else -1
         col_idx = WAREHOUSES.get(mag_name, {}).get("sheet_col", -1)
 
-        if part_info and mag_name in part_info["stocks"]:
+        if part_info and not unwritten and mag_name in part_info["stocks"]:
             part_info["stocks"][mag_name] = cur_local - qty
 
         op = {
@@ -6249,14 +6332,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "mag_name": mag_name,
             "qty": qty,
             "code": clean_code,
+            "niewpisane": unwritten,
             "issue_data": issue_row,
             "stanowisko": self.get_operator_signature(),
             "expected": expected_before,
         }
+        self._queue_op_id(op)
         self.push_undo({"type": "WYDANIE", "op": dict(op), "local": stocks_before, "code": clean_code, "pv": pv_val})
 
-        # ETAP 1 pkt 5: operacja najpierw w trwałej kolejce offline, wysyłka w tle;
-        # „Wydanie zapisane” tylko po potwierdzeniu z chmury, wcześniej „Oczekuje”.
         self._run_cloud_op(
             op, self._apply_cloud_issue,
             on_success=lambda: (self.load_recent_wydania_tree(), self.show_toast(
@@ -6357,7 +6440,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Button(
             win,
             text="Wydaj bez pobierania (niewpisana)",
-            command=lambda: self._after_wh_choice_wyd(win, raw_code, clean_code, None, part_name, "niewpisana"),
+            command=lambda: self._after_wh_choice_wyd(win, raw_code, clean_code, part_info, part_name, "niewpisana"),
             bootstyle="secondary-outline",
         ).pack(pady=(2, 10))
 
@@ -6547,10 +6630,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             mag_name = str(r[7]).strip() if len(r) > 7 and str(r[7]).strip() else "ILOŚĆ_STOK"
                             pv_val = str(r[4]).strip() if len(r) > 4 else ""
                             break
-                    col_idx = WAREHOUSES.get(mag_name, {}).get("sheet_col", 3)
-                    row_idx = self._find_row_by_code(clean_c)
-                    new_val = "-"
-                    if row_idx > 0:
+                    unwritten = is_unwritten_warehouse(mag_name)
+                    col_idx = WAREHOUSES.get(mag_name, {}).get("sheet_col", -1)
+                    row_idx = -1 if unwritten else self._find_row_by_code(clean_c)
+                    new_val = "niewpisana" if unwritten else "-"
+                    if unwritten:
+                        state["msg"] = f"Wydanie {doc_id} było NIEWPISANE — storno nie zmienia stanu."
+                    elif row_idx > 0:
                         cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
                         new_val = cur + qty
                         self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
@@ -6561,7 +6647,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         doc_id, clean_c, mag_name, col_idx, "STORNO_WYDANIA",
                         f"+{qty} przez {self.get_operator_signature()} {stamp}",
                     ])
-                self.record_historia_operacji("COFNIĘCIE", doc_id, clean_c, part_name, mag_name, f"+{qty} (storno)", str(new_val))
+                history_qty = f"+{qty} (storno bez zmiany stanu)" if unwritten else f"+{qty} (storno)"
+                self.record_historia_operacji("COFNIĘCIE", doc_id, clean_c, part_name, mag_name, history_qty, str(new_val))
                 if pv_val:
                     self._ui_after(0, lambda: self._undo_repair_position(pv_val, clean_c, qty))
                 if not state["msg"]:
@@ -7032,9 +7119,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         tb.Label(r1, text="Magazyn docelowy:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(5, 6))
         self.prz_mag_var = tk.StringVar(value="ILOŚĆ_MAGAZYN")
-        tb.Combobox(
+        self._prz_auto_code = None
+        self.prz_mag_combo = tb.Combobox(
             r1, textvariable=self.prz_mag_var, values=list(WAREHOUSES.keys()), width=18, state="readonly"
-        ).pack(side=tk.LEFT, padx=(0, 10))
+        )
+        self.prz_mag_combo.pack(side=tk.LEFT, padx=(0, 10))
+        self.search_combo_prz.bind("<<ComboboxSelected>>", self.on_prz_part_selected)
 
         tb.Label(r1, text="Ilość (+):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(5, 4))
         self.prz_qty_var = tk.IntVar(value=1)
@@ -7048,6 +7138,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         r2.pack(fill=tk.X, pady=6)
 
         tb.Button(r2, text="+ Dodaj zupełnie nową kartotekę części do Arkusz1", command=self.open_add_new_part_dialog, bootstyle="info-outline").pack(side=tk.LEFT)
+        self.prz_print_label_var = tk.BooleanVar(value=False)
+        tb.Checkbutton(r2, text="Drukuj etykietę", variable=self.prz_print_label_var,
+                       bootstyle="info-round-toggle").pack(side=tk.LEFT, padx=(12, 4))
+        self.prz_label_qty_var = tk.IntVar(value=1)
+        tb.Label(r2, text="Liczba:").pack(side=tk.LEFT, padx=(0, 4))
+        tb.Spinbox(r2, from_=1, to=999, textvariable=self.prz_label_qty_var, width=5).pack(side=tk.LEFT)
 
         self.btn_refresh_prz = tb.Button(r2, text="Odśwież", command=self.start_refresh_data, bootstyle="secondary-outline")
         self.btn_refresh_prz.pack(side=tk.RIGHT, padx=4)
@@ -7095,6 +7191,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         ).pack(side=tk.LEFT, padx=4)
         tb.Button(t_btn_bar, text="Szybkie przesunięcie między magazynami (X → Y)", command=self.open_quick_transfer, bootstyle="success-outline").pack(side=tk.LEFT, padx=10)
 
+    def _sync_prz_warehouse_auto(self, clean_code: str, info: dict):
+        if not hasattr(self, "prz_mag_var") or not info:
+            return
+        if getattr(self, "_prz_auto_code", None) == clean_code:
+            return
+        self.prz_mag_var.set(default_receipt_warehouse(info))
+        self._prz_auto_code = clean_code
+
+    def on_prz_part_selected(self, event=None):
+        raw = (self.search_combo_prz.get() or "").strip()
+        if not raw:
+            return
+        _raw, clean, info = self.resolve_barcode(raw)
+        if info:
+            self._prz_auto_code = None
+            self._sync_prz_warehouse_auto(clean, info)
+
     def submit_przyjecie(self):
         if not self._require_write("przyjecia", "przyjęcia towaru"):
             return
@@ -7106,7 +7219,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not part_info:
             return messagebox.showwarning("Nieznana część", "Część nie istnieje w bazie. Dodaj ją najpierw przyciskiem '+ Dodaj nową kartotekę'.")
 
+        self._sync_prz_warehouse_auto(clean_code, part_info)
         mag_name = self.prz_mag_var.get()
+        if mag_name not in WAREHOUSES:
+            return messagebox.showwarning("Przyjęcie", "Wybierz prawidłowy magazyn docelowy.")
         qty = max(1, _var_int(self.prz_qty_var, 1))
         doc_id = self.generate_next_id("PRZ")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -7130,6 +7246,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "expected": expected_before,
             "stocks_before": stocks_before,
         }
+        self._queue_op_id(op)
         self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": dict(stocks_before), "code": clean_code})
 
         # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle;
@@ -7146,6 +7263,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "Oczekuje na synchronizację", f"{doc_id} zapisane lokalnie; wysyłka do chmury w tle.",
                 "warning", duration=4000),
         )
+
+        if self.prz_print_label_var.get():
+            self._print_receipt_labels(clean_code, part_info, mag_name, _var_int(self.prz_label_qty_var, 1))
 
         pv_repair = (self.prz_repair_var.get() or "").strip() if hasattr(self, "prz_repair_var") else ""
         if pv_repair:
@@ -7297,6 +7417,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         info = self.products_db.get(code)
         if not info:
             return
+        current_av = self.get_safe_int(info.get("stocks", {}).get(src_wh, 0))
+        if move_qty > current_av:
+            return messagebox.showwarning("Brak towaru", f"Na {src_wh} jest tylko {current_av} szt.", parent=self)
         info["stocks"][src_wh] -= move_qty
         info["stocks"]["ILOŚĆ_STOK"] += move_qty
 
@@ -7315,6 +7438,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "expected": (mag_av if src_wh == "ILOŚĆ_MAGAZYN" else s2_av) + self.get_safe_int(info["stocks"].get("ILOŚĆ_STOK", 0)) - move_qty,
             "stanowisko": self.get_operator_signature(),
         }
+        self._queue_op_id(op)
         self.push_undo({"type": "PRZESUNIECIE", "op": op, "code": code})
 
         # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle
@@ -7428,16 +7552,20 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         items = [(self.tree_stan.set(k, col), k) for k in self.tree_stan.get_children("")]
         try:
             items.sort(key=lambda t: float(t[0]), reverse=reverse)
-        except ValueError:
-            items.sort(key=lambda t: t[0].lower(), reverse=reverse)
+        except (ValueError, TypeError):
+            items.sort(key=lambda t: str(t[0]).lower(), reverse=reverse)
         for idx, (_, k) in enumerate(items):
             self.tree_stan.move(k, "", idx)
         self.stan_sort_state[col] = not reverse
+        self.stan_sort_column = col
+        self.stan_sort_reverse = reverse
 
     def _sync_tree_rows(self, tree, rows):
-        existing = set(tree.get_children())
+        existing = {str(iid) for iid in tree.get_children()}
+        desired = []
         for iid, values, tags in rows:
             iid = str(iid)
+            desired.append(iid)
             if iid in existing:
                 tree.item(iid, values=values, tags=tags)
                 existing.discard(iid)
@@ -7445,6 +7573,18 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 tree.insert("", tk.END, iid=iid, values=values, tags=tags)
         for iid in existing:
             tree.delete(iid)
+
+        sort_col = getattr(self, "stan_sort_column", None)
+        if tree is getattr(self, "tree_stan", None) and sort_col:
+            reverse = getattr(self, "stan_sort_reverse", False)
+            try:
+                desired.sort(key=lambda iid: float(tree.set(iid, sort_col)), reverse=reverse)
+            except (ValueError, TypeError):
+                desired.sort(key=lambda iid: str(tree.set(iid, sort_col)).lower(), reverse=reverse)
+        move = getattr(tree, "move", None)
+        if move:
+            for idx, iid in enumerate(desired):
+                move(iid, "", idx)
 
     def refresh_stan_magazynowy(self):
         if not hasattr(self, "tree_stan"):
@@ -8831,11 +8971,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showinfo("Dostawa", "To zamówienie jest już w pełni przyjęte.", parent=self)
         win = tb.Toplevel(self)
         win.title(f"Dostawa do {order['id']}")
-        win.geometry("460x280")
+        win.geometry("560x340")
         win.grab_set()
         tb.Label(win, text=f"{order['code']} — {order.get('name', '')}", font=("Segoe UI", 10, "bold")).pack(pady=(12, 2))
         tb.Label(win, text=f"Do przyjęcia: {left} szt. (zamówiono {order['qty_ordered']}, już przyjęto {order['qty_received']})").pack()
-        wh_var = tk.StringVar(value="ILOŚĆ_STOK")
+        order_info = self.products_db.get(norm_code(order.get("code", "")), {})
+        wh_var = tk.StringVar(value=default_receipt_warehouse(order_info))
         qty_var = tk.IntVar(value=left)
         row = tb.Frame(win)
         row.pack(pady=8)
@@ -8845,9 +8986,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         row2.pack(pady=4)
         tb.Label(row2, text="Ilość dostawy:").pack(side=tk.LEFT)
         tb.Spinbox(row2, from_=1, to=max(1, left), textvariable=qty_var, width=8).pack(side=tk.LEFT, padx=4)
+        print_var = tk.BooleanVar(value=False)
+        tb.Checkbutton(row2, text="Drukuj etykietę", variable=print_var, bootstyle="info-round-toggle").pack(side=tk.LEFT, padx=(12, 4))
+        label_qty_var = tk.IntVar(value=1)
+        tb.Label(row2, text="Liczba:").pack(side=tk.LEFT)
+        tb.Spinbox(row2, from_=1, to=999, textvariable=label_qty_var, width=5).pack(side=tk.LEFT, padx=4)
 
         def _ok():
-            if self.register_delivery(order, _var_int(qty_var, left), wh_var.get()):
+            if self.register_delivery(order, _var_int(qty_var, left), wh_var.get(),
+                                      print_labels=print_var.get(), label_count=_var_int(label_qty_var, 1)):
                 win.destroy()
         tb.Button(win, text="Przyjmij dostawę", command=_ok, bootstyle="success").pack(pady=8)
 
@@ -9497,7 +9644,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         qty_entry.insert(0, "1")
 
         tb.Label(row_frame, text="Magazyn:").pack(side="left", padx=(5, 0))
-        wh_combo = tb.Combobox(row_frame, values=["STOK", "MAGAZYN", "S2I3", "SPR"], width=11, state="readonly")
+        wh_combo = tb.Combobox(row_frame, values=["STOK", "MAGAZYN", "S2I3", "SPR", "NIEWPISANA"], width=11, state="readonly")
         wh_combo.pack(side="left", padx=5)
         wh_combo.set("STOK")
 
@@ -9563,60 +9710,54 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return
 
         if self.panasonic_wz_var.get():
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+            requested = {}
             for code, qty, wh_short in parts_list:
                 clean_code = norm_code(code)
-                wh_full = f"ILOŚĆ_{wh_short}"
+                unwritten = wh_short.strip().lower() in {"niewpisana", "niewpisane"}
+                wh_full = "niewpisana" if unwritten else (
+                    wh_short.strip().upper() if wh_short.strip().upper().startswith("ILOŚĆ_")
+                    else f"ILOŚĆ_{wh_short.strip().upper()}"
+                )
+                part_info = self.products_db.get(clean_code)
+                if not unwritten:
+                    key = (clean_code, wh_full)
+                    requested[key] = requested.get(key, 0) + qty
+                    total = requested[key]
+                    if not self._validate_issue_stock(part_info, wh_full, total, show_warning=False):
+                        cur = self.get_safe_int((part_info or {}).get("stocks", {}).get(wh_full, 0))
+                        return messagebox.showerror(
+                            "WZ Panasonic",
+                            f"Nie można wydać {code} z {wh_full}: stan {cur} szt., łączna żądana ilość {total} szt.",
+                            parent=self,
+                        )
+
+            for code, qty, wh_short in parts_list:
+                clean_code = norm_code(code)
+                unwritten = wh_short.strip().lower() in {"niewpisana", "niewpisane"}
+                wh_full = "niewpisana" if unwritten else (
+                    wh_short.strip().upper() if wh_short.strip().upper().startswith("ILOŚĆ_")
+                    else f"ILOŚĆ_{wh_short.strip().upper()}"
+                )
                 part_info = self.products_db.get(clean_code)
                 part_name = part_info["name"] if part_info else f"CZĘŚĆ PANASONIC {code}"
                 doc_id = self.generate_next_id("WYD")
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
                 issue_row = [doc_id, now_str, code, part_name, repair_no, "", qty, wh_full]
-
                 row_idx = part_info["row_index"] if part_info else -1
                 col_idx = WAREHOUSES.get(wh_full, {}).get("sheet_col", -1)
-
-                if part_info and wh_full in part_info["stocks"]:
-                    part_info["stocks"][wh_full] = max(0, part_info["stocks"][wh_full] - qty)
-
-                if self.is_online and self.ws_wydania:
-                    def _cloud_pan_wz(r_idx=row_idx, c_idx=col_idx, w_full=wh_full, q=qty, i_row=issue_row, d_id=doc_id, c_str=code, p_nm=part_name):
-                        try:
-                            new_stock_str = "niewpisana"
-                            if r_idx > 0 and c_idx > 0:
-                                cur_val = self.get_safe_int(self.ws_arkusz1.cell(r_idx, c_idx).value)
-                                new_val = max(0, cur_val - q)
-                                self.ws_arkusz1.update_cell(r_idx, c_idx, new_val)
-                                self.ws_arkusz1.update_cell(r_idx, 7, now_str)
-                                new_stock_str = str(new_val)
-                            self.ws_wydania.append_row(i_row)
-                            self.record_historia_operacji("WYDANIE", d_id, c_str, p_nm, w_full, f"-{q}", new_stock_str)
-                        except Exception as e:
-                            self._queue_offline({
-                                "type": "WYDANIE",
-                                "row_idx": r_idx,
-                                "col_idx": c_idx,
-                                "mag_name": w_full,
-                                "qty": q,
-                                "code": c_str,
-                                "issue_data": i_row,
-                                "stanowisko": self.get_clean_hostname(),
-                            })
-                            save_local_db(self.db)
-                            self.log_error(f"Kolejka offline WZ Panasonic: {e}")
-
-                    threading.Thread(target=_cloud_pan_wz, daemon=True).start()
-                else:
-                    self._queue_offline({
-                        "type": "WYDANIE",
-                        "row_idx": row_idx,
-                        "col_idx": col_idx,
-                        "mag_name": wh_full,
-                        "qty": qty,
-                        "code": clean_code,
-                        "issue_data": issue_row,
-                        "stanowisko": self.get_clean_hostname(),
-                    })
-                    save_local_db(self.db)
+                expected = None if unwritten or not part_info else self.get_safe_int(part_info.get("stocks", {}).get(wh_full, 0))
+                if part_info and not unwritten and wh_full in part_info["stocks"]:
+                    part_info["stocks"][wh_full] = expected - qty
+                op = {
+                    "type": "WYDANIE", "row_idx": row_idx, "col_idx": col_idx,
+                    "mag_name": wh_full, "qty": qty, "code": clean_code, "name": part_name,
+                    "issue_data": issue_row, "stanowisko": self.get_operator_signature(),
+                    "expected": expected, "niewpisane": unwritten,
+                }
+                self._run_cloud_op(
+                    op, self._apply_cloud_issue,
+                    on_error=lambda e, d=doc_id: self.log_error(f"WZ Panasonic {d}: {e or 'tryb offline'} — operacja w kolejce"),
+                )
 
             self.refresh_stan_magazynowy()
             self.refresh_dashboard()
@@ -9973,18 +10114,36 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if len(self.undo_stack) > 25:
             self.undo_stack.pop(0)
 
+    def _undo_progress(self, op: dict) -> dict:
+        op_id = self._queue_op_id(op)
+        store = self.db.setdefault("undo_cloud_progress", {})
+        saved = store.get(op_id)
+        flags = op.setdefault("_undo_cloud", {})
+        if saved is not None:
+            flags.update(saved)
+        else:
+            store[op_id] = flags
+        return flags
+
+    def _save_undo_progress(self, op: dict):
+        op_id = self._queue_op_id(op)
+        self.db.setdefault("undo_cloud_progress", {})[op_id] = op.setdefault("_undo_cloud", {})
+        with _DB_LOCK:
+            save_local_db(self.db, force=True)
+
     def _revert_cloud_operation(self, entry: dict, raise_errors: bool = False):
         etype = entry.get("type")
         op = entry.get("op", {})
         code = entry.get("code", "")
         try:
-            flags = op.get("_cloud", {}) or {}
+            cloud_flags = op.get("_cloud", {}) or {}
+            undo_flags = self._undo_progress(op)
             doc_id = str((op.get("issue_data") or [op.get("doc_id", "")])[0])
             doc_exists = False
             if etype in ("WYDANIE", "PRZYJECIE"):
                 ws_doc = self.ws_wydania if etype == "WYDANIE" else self.ws_przyjecia
-                doc_exists = self._sheet_has_doc(ws_doc, doc_id)
-                if not doc_exists and not flags.get("stock"):
+                doc_exists = False if undo_flags.get("doc_deleted") else self._sheet_has_doc(ws_doc, doc_id)
+                if not doc_exists and not cloud_flags.get("stock") and not undo_flags.get("stock"):
                     self._ui_after(0, lambda: self.show_toast(
                         "Cofanie", "Operacja nie dotarła jeszcze do chmury — nic nie cofnięto.", "info"))
                     return
@@ -9992,41 +10151,78 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 if etype == "WYDANIE":
                     row_idx, col_idx = op.get("row_idx", -1), op.get("col_idx", -1)
                     qty = op.get("qty", 1)
-                    unwritten = str(op.get("mag_name", "")).lower() == "niewpisana"
-                    if row_idx > 0 and col_idx > 0 and not unwritten and (doc_exists or flags.get("stock")):
+                    unwritten = is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
+                    can_change_stock = row_idx > 0 and col_idx > 0 and not unwritten and (
+                        doc_exists or cloud_flags.get("stock") or undo_flags.get("stock")
+                    )
+                    if can_change_stock and not undo_flags.get("stock"):
                         cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
                         self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
-                    if doc_exists:
+                        undo_flags["stock"] = True
+                        self._save_undo_progress(op)
+                    if doc_exists and not undo_flags.get("doc_deleted"):
                         self._delete_row_by_first_cell(self.ws_wydania, doc_id)
-                    self.record_historia_operacji("COFNIĘCIE", doc_id, code, "", op.get("mag_name", ""), f"+{qty} (undo)", "-")
+                        undo_flags["doc_deleted"] = True
+                        self._save_undo_progress(op)
+                    elif not doc_exists and not undo_flags.get("doc_deleted"):
+                        undo_flags["doc_deleted"] = True
+                        self._save_undo_progress(op)
+                    if not undo_flags.get("history"):
+                        self.record_historia_operacji("COFNIĘCIE", doc_id, code, "", op.get("mag_name", ""), f"+{qty} (undo)", "-")
+                        undo_flags["history"] = True
+                        self._save_undo_progress(op)
                 elif etype == "PRZYJECIE":
                     row_idx, col_idx = op.get("row_idx", -1), op.get("col_idx", -1)
                     qty = op.get("qty", 1)
-                    if row_idx > 0 and col_idx > 0 and (doc_exists or flags.get("stock")):
+                    can_change_stock = row_idx > 0 and col_idx > 0 and (
+                        doc_exists or cloud_flags.get("stock") or undo_flags.get("stock")
+                    )
+                    if can_change_stock and not undo_flags.get("stock"):
                         cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
                         self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, max(0, cur - qty))
-                    if doc_exists:
+                        undo_flags["stock"] = True
+                        self._save_undo_progress(op)
+                    if doc_exists and not undo_flags.get("doc_deleted"):
                         self._delete_row_by_first_cell(self.ws_przyjecia, doc_id)
-                    self.record_historia_operacji("COFNIĘCIE", doc_id, code, "", op.get("mag_name", ""), f"-{qty} (undo)", "-")
-                elif etype == "PRZESUNIECIE" and (flags.get("stock") or flags.get("done")):
-                    row_idx = op.get("row_idx", -1)
-                    qty = op.get("qty", 0)
-                    col_from, col_to = op.get("col_from"), op.get("col_to")
-                    if row_idx > 0 and col_from and col_to:
-                        cf = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_from).value)
-                        ct = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_to).value)
-                        self.gw.update_ranges(self.ws_arkusz1, [
-                            {"range": f"{self.gspread_a1(col_from, row_idx)}:{self.gspread_a1(col_from, row_idx)}", "values": [[cf + qty]]},
-                            {"range": f"{self.gspread_a1(col_to, row_idx)}:{self.gspread_a1(col_to, row_idx)}", "values": [[max(0, ct - qty)]]},
-                        ], value_input_option="USER_ENTERED")
-                    self.record_historia_operacji("COFNIĘCIE", op.get("doc_id", "-"), code, "", "PRZESUNIĘCIE", f"undo {qty}", "-")
+                        undo_flags["doc_deleted"] = True
+                        self._save_undo_progress(op)
+                    elif not doc_exists and not undo_flags.get("doc_deleted"):
+                        undo_flags["doc_deleted"] = True
+                        self._save_undo_progress(op)
+                    if not undo_flags.get("history"):
+                        self.record_historia_operacji("COFNIĘCIE", doc_id, code, "", op.get("mag_name", ""), f"-{qty} (undo)", "-")
+                        undo_flags["history"] = True
+                        self._save_undo_progress(op)
+                elif etype == "PRZESUNIECIE" and (cloud_flags.get("stock") or cloud_flags.get("done") or undo_flags.get("stock")):
+                    if not undo_flags.get("stock"):
+                        row_idx = op.get("row_idx", -1)
+                        qty = op.get("qty", 0)
+                        col_from, col_to = op.get("col_from"), op.get("col_to")
+                        if row_idx > 0 and col_from and col_to:
+                            cf = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_from).value)
+                            ct = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_to).value)
+                            self.gw.update_ranges(self.ws_arkusz1, [
+                                {"range": f"{self.gspread_a1(col_from, row_idx)}:{self.gspread_a1(col_from, row_idx)}", "values": [[cf + qty]]},
+                                {"range": f"{self.gspread_a1(col_to, row_idx)}:{self.gspread_a1(col_to, row_idx)}", "values": [[max(0, ct - qty)]]},
+                            ], value_input_option="USER_ENTERED")
+                        undo_flags["stock"] = True
+                        self._save_undo_progress(op)
+                    if not undo_flags.get("history"):
+                        self.record_historia_operacji("COFNIĘCIE", op.get("doc_id", "-"), code, "", "PRZESUNIĘCIE", f"undo {op.get('qty', 0)}", "-")
+                        undo_flags["history"] = True
+                        self._save_undo_progress(op)
             self._ui_after(0, lambda: self.show_toast("Cofnięto", f"Cofnięto operację: {etype}", "warning"))
             self._ui_after(0, self.start_refresh_data)
         except Exception as e:
             self.log_error(f"Cofanie operacji: {e}")
             if raise_errors:
                 raise
-            self._ui_after(0, lambda e=e: self.show_toast("Błąd cofania", str(e), "danger"))
+            try:
+                self._queue_offline({"type": "UNDO", "entry": entry, "cloud": True})
+            except Exception as queue_error:
+                self.log_error(f"Kolejka ponowienia cofania: {queue_error}")
+            self._ui_after(0, lambda e=e: self.show_toast(
+                "Błąd cofania", f"{e} Operacja cofania zostanie ponowiona.", "danger"))
 
     def undo_last_operation(self, event=None):
         if not self._require_perm("undo", "cofania operacji (Ctrl+Z)"):
@@ -10067,7 +10263,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 with _DB_LOCK:
                     self.db["offline_queue"] = [q for q in self.db.get("offline_queue", []) if q is not queued]
                     save_local_db(self.db, force=True)
-                if local is not None and code in self.products_db:
+                if local is not None and code in self.products_db and not (
+                    is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
+                ):
                     self.products_db[code]["stocks"] = dict(local)
                 self.show_toast(
                     "Cofnięto",
@@ -10106,7 +10304,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             if pv_val:
                 self._undo_repair_position(pv_val, code, op.get("qty", 1))
 
-        if local is not None and code in self.products_db:
+        if local is not None and code in self.products_db and not (
+            is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
+        ):
             self.products_db[code]["stocks"] = dict(local)
         if self.is_online:
             threading.Thread(target=self._revert_cloud_operation, args=(entry,), daemon=True).start()
@@ -10140,17 +10340,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 self.show_toast("Tryb offline", "Operacja do cofnięcia zapisana w kolejce.", "warning")
         self.refresh_stan_magazynowy()
 
-    def _delete_row_by_first_cell(self, ws, doc_id: str):
-        if not ws or not doc_id:
+    def _delete_row_by_first_cell(self, worksheet, first_cell_value: str):
+        if not str(first_cell_value or "").strip():
             return
-        try:
-            rows = self.gw.get_all_values(ws)
-            for i, r in enumerate(rows):
-                if r and str(r[0]).strip() == str(doc_id).strip():
-                    self.gw.retry(ws.delete_rows, i + 1)
-                    break
-        except Exception as e:
-            self.log_error(f"Usuwanie wiersza {doc_id}: {e}")
+        rows = self.gw.get_all_values(worksheet)
+        for idx, row in enumerate(rows, start=1):
+            if row and str(row[0]).strip() == str(first_cell_value).strip():
+                self.gw.retry(worksheet.delete_rows, idx)
+                return
+        raise RuntimeError(f"Nie udało się usunąć dokumentu {first_cell_value}: wiersza nie znaleziono.")
 
     # =========================================================================
     # APLIKATORY OPERACJI CHMUROWYCH (uzywane online i przez kolejke offline)
@@ -10250,37 +10448,36 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             doc_id = str(issue_data[0]) if issue_data else ""
             flags = op.setdefault("_cloud", {})
             if flags.get("doc") or self._sheet_has_doc(self.ws_wydania, doc_id):
-                # Dokument w chmurze => cała operacja wykonana (kolejność kroków:
-                # stan -> dokument), więc nic nie powtarzamy.
                 flags["stock"] = True
                 flags["doc"] = True
                 return True
             qty = op.get("qty", 1)
             code = op.get("code") or (str(issue_data[2]) if len(issue_data) > 2 else "")
+            unwritten = is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
             new_stock_str = "niewpisana"
             if not flags.get("stock"):
-                # strict=True: błąd sieci przerywa operację — dokument NIE zostanie
-                # dopisany bez zmiany stanu, a op zostanie w kolejce do retry.
-                row_idx = self._find_row_by_code(code, strict=True) if code else -1
+                row_idx = -1
                 col_idx = op.get("col_idx", -1)
-                if row_idx <= 0 and str(op.get("mag_name", "")).lower() != "niewpisana":
-                    # Brak części w Arkusz1 (także przy niedostępnym arkuszu) NIE może
-                    # skończyć się dokumentem bez odjęcia stanu — kierujemy do konfliktów.
-                    self._record_conflict(op, op.get("expected"), f"brak części {code} w Arkusz1")
-                if row_idx > 0 and col_idx > 0 and str(op.get("mag_name", "")).lower() != "niewpisana":
-                    cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                    if op.get("expected") is not None and cur != op["expected"]:
-                        self._record_conflict(op, op["expected"], cur)
-                    new_val = cur - qty
-                    self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
-                    self.gw.update_cell(self.ws_arkusz1, row_idx, 7, datetime.now().strftime("%Y-%m-%d %H:%M"))
-                    new_stock_str = str(new_val)
-                    op["row_idx"] = row_idx
+                if not unwritten:
+                    row_idx = self._find_row_by_code(code, strict=True) if code else -1
+                    if row_idx <= 0:
+                        self._record_conflict(op, op.get("expected"), f"brak części {code} w Arkusz1")
+                    if row_idx > 0 and col_idx > 0:
+                        cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                        if cur < qty:
+                            self._record_conflict(op, op.get("expected"), f"za mały stan: {cur} < {qty}")
+                        if op.get("expected") is not None and cur != op["expected"]:
+                            self._record_conflict(op, op["expected"], cur)
+                        new_val = cur - qty
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, 7, datetime.now().strftime("%Y-%m-%d %H:%M"))
+                        new_stock_str = str(new_val)
+                        op["row_idx"] = row_idx
                 flags["stock"] = True
                 flags["stock_value"] = new_stock_str
                 self._save_cloud_progress(op)
             else:
-                new_stock_str = flags.get("stock_value", "niewpisana")
+                new_stock_str = flags.get("stock_value", new_stock_str)
             if not flags.get("doc"):
                 self.gw.append_row(self.ws_wydania, issue_data)
                 flags["doc"] = True
@@ -10329,8 +10526,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return True
 
     def _apply_cloud_return(self, op: dict) -> bool:
-        """Zwrot od serwisanta: osobny dokument w ZWROTY + powrót sztuki na stan.
-        Powiązany z wydaniem (ID) i numerem PV/REP — to NIE jest cofnięcie operacji."""
         with self.gsheets_lock:
             ret_data = op["issue_data"]
             doc_id = str(ret_data[0]) if ret_data else ""
@@ -10341,18 +10536,20 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 return True
             qty = op.get("qty", 1)
             code = op.get("code", "")
+            unwritten = is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
             if not flags.get("stock"):
-                row_idx = self._find_row_by_code(code, strict=True) if code else -1
-                col_idx = op.get("col_idx", -1)
-                if row_idx <= 0:
-                    # Brak części w Arkusz1 NIE może skończyć się zwrotem bez powrotu stanu.
-                    self._record_conflict(op, op.get("expected"), f"brak części {code} w Arkusz1")
-                if row_idx > 0 and col_idx > 0:
-                    cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                    self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
-                    self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
-                    op["row_idx"] = row_idx
+                if not unwritten:
+                    row_idx = self._find_row_by_code(code, strict=True) if code else -1
+                    col_idx = op.get("col_idx", -1)
+                    if row_idx <= 0:
+                        self._record_conflict(op, op.get("expected"), f"brak części {code} w Arkusz1")
+                    if row_idx > 0 and col_idx > 0:
+                        cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
+                        op["row_idx"] = row_idx
                 flags["stock"] = True
+                flags["stock_value"] = "niewpisana" if unwritten else flags.get("stock_value", "-")
                 self._save_cloud_progress(op)
             if not flags.get("doc"):
                 self.gw.append_row(self.ws_zwroty, ret_data)
@@ -10360,7 +10557,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 self._save_cloud_progress(op)
                 d = ret_data
                 if not op.get("history_recorded"):
-                    self.record_historia_operacji("ZWROT", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", "-")
+                    self.record_historia_operacji("ZWROT", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", flags.get("stock_value", "-"))
         return True
 
     def _apply_cloud_transfer(self, op: dict) -> bool:
@@ -10436,7 +10633,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self._revert_cloud_operation(entry, raise_errors=True)
             local = entry.get("local")
             code = entry.get("code", "")
-            if local is not None and code in self.products_db:
+            if local is not None and code in self.products_db and not (
+                is_unwritten_warehouse(orig.get("mag_name")) or bool(orig.get("niewpisane"))
+            ):
                 self.products_db[code]["stocks"] = dict(local)
             self._ui_after(0, self.refresh_stan_magazynowy)
             return
@@ -11388,13 +11587,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         op_id = self._queue_op_id(op)
         qty = self.get_safe_int(op.get("qty", 0))
         code = norm_code(op.get("code", ""))
+        unwritten = is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
         changes = []
         doc_sheet = None
         doc_row = None
         history_row = None if op.get("history_recorded") else op.get("historia_row")
         history_col = op.get("col_idx")
+        if unwritten and op_type in {"WYDANIE", "ZWROT"}:
+            history_col = None
         if op_type == "WYDANIE":
-            if str(op.get("mag_name", "")).lower() != "niewpisana":
+            if not unwritten:
                 changes.append({"col": op.get("col_idx"), "delta": -qty})
             doc_sheet = self.ws_wydania.title if self.ws_wydania else None
             doc_row = op.get("issue_data")
@@ -11407,7 +11609,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             history_type = "PRZYJĘCIE"
             history_qty = str(qty)
         elif op_type == "ZWROT":
-            changes.append({"col": op.get("col_idx"), "delta": qty})
+            if not unwritten:
+                changes.append({"col": op.get("col_idx"), "delta": qty})
             doc_sheet = self.ws_zwroty.title if self.ws_zwroty else None
             doc_row = op.get("issue_data")
             history_type = "ZWROT"
@@ -11460,6 +11663,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 doc_row=doc_row,
                 history_row=history_row,
                 history_col=history_col,
+                niewpisane=unwritten,
             )
         except AppsScriptRejected as rej:
             if rej.code in {"BRAK_CZESCI", "ZA_MALY_STAN"}:
@@ -12031,7 +12235,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         combo_part.pack(side=tk.LEFT, padx=4)
         combo_part.bind("<KeyRelease>", lambda e: self._combo_filter(combo_part, self.parts_list))
         tb.Label(add, text=tr("basket.wh")).pack(side=tk.LEFT, padx=(8, 4))
-        combo_wh = tb.Combobox(add, values=list(WAREHOUSES.keys()), state="readonly", width=14)
+        combo_wh = tb.Combobox(add, values=list(WAREHOUSES.keys()) + ["niewpisana"], state="readonly", width=14)
         combo_wh.set(list(WAREHOUSES.keys())[0])
         combo_wh.pack(side=tk.LEFT, padx=4)
         tb.Label(add, text=tr("basket.qty")).pack(side=tk.LEFT, padx=(8, 4))
@@ -12047,18 +12251,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         def _add_item():
             raw, clean, info = self.resolve_barcode(combo_part.get().split("|")[0].strip())
-            if not info:
-                return messagebox.showwarning(tr("basket.title"), tr("qtrans.unknown_part"), parent=win)
             wh = combo_wh.get()
+            if not info and not is_unwritten_warehouse(wh):
+                return messagebox.showwarning(tr("basket.title"), tr("qtrans.unknown_part"), parent=win)
             qty = max(1, int(var_qty.get() or 1))
-            stan = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
+            if info:
+                clean = norm_code(clean or raw)
+                part_name = info.get("name", "")
+                stan = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
+            else:
+                clean = norm_code(raw)
+                part_name = "CZĘŚĆ SPOZA BAZY"
+                stan = 0
             iid = f"{clean}|{wh}"
             if tree.exists(iid):
                 cur = tree.item(iid, "values")
                 tree.item(iid, values=(cur[0], cur[1], wh, self.get_safe_int(cur[3]) + qty, stan))
             else:
                 tree.insert("", tk.END, iid=iid,
-                            values=(raw, info.get("name", ""), wh, qty, stan))
+                            values=(raw, part_name, wh, qty, stan))
             combo_part.set("")
             combo_part.focus_set()
 
@@ -12079,51 +12290,82 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             if kind == "WYDANIE" and not pv:
                 if not messagebox.askyesno(tr("basket.title"), tr("basket.no_pv"), parent=win):
                     return
+
+            if kind == "WYDANIE":
+                requested = {}
+                for _iid, vals in items:
+                    raw_code = str(vals[0])
+                    wh = str(vals[2])
+                    qty_s = self.get_safe_int(vals[3])
+                    _raw, clean, info = self.resolve_barcode(raw_code)
+                    if not info and not is_unwritten_warehouse(wh):
+                        return messagebox.showwarning(tr("basket.title"), tr("qtrans.unknown_part"), parent=win)
+                    if info and not is_unwritten_warehouse(wh):
+                        requested[(clean, wh)] = requested.get((clean, wh), 0) + qty_s
+                for (clean, wh), total in requested.items():
+                    info = self.products_db.get(clean)
+                    if not self._validate_issue_stock(info, wh, total, show_warning=False):
+                        cur = self.get_safe_int((info or {}).get("stocks", {}).get(wh, 0))
+                        return messagebox.showwarning(
+                            tr("basket.title"),
+                            f"Za mały stan na {wh} dla {clean}: {cur} szt., łącznie w koszu {total} szt.",
+                            parent=win,
+                        )
+
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             doc_id = self.generate_next_id("WYD" if kind == "WYDANIE" else "PRZ")
             applied = 0
             cloud_ops = []
             for iid, vals in items:
-                raw_code, name, wh, qty_s, _stan = str(vals[0]), str(vals[1]), str(vals[2]), self.get_safe_int(vals[3]), 0
+                raw_code, name, wh, qty_s = str(vals[0]), str(vals[1]), str(vals[2]), self.get_safe_int(vals[3])
                 raw_code, clean, info = self.resolve_barcode(raw_code)
-                if not info:
+                unwritten = kind == "WYDANIE" and is_unwritten_warehouse(wh)
+                if not info and not unwritten:
                     continue
-                row_idx = info.get("row_index", -1)
+                if info:
+                    part_name = info.get("name", name)
+                    row_idx = info.get("row_index", -1)
+                    expected = None if unwritten else self.get_safe_int(info.get("stocks", {}).get(wh, 0))
+                else:
+                    part_name = name or clean
+                    row_idx = -1
+                    expected = None
                 col_idx = WAREHOUSES.get(wh, {}).get("sheet_col", -1)
-                expected = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
                 if kind == "WYDANIE":
-                    row = [doc_id, now_str, raw_code, info.get("name", ""), pv, fv, qty_s, wh]
+                    row = [doc_id, now_str, raw_code, part_name, pv, fv, qty_s, wh]
                     op = {"type": "WYDANIE", "row_idx": row_idx, "col_idx": col_idx, "mag_name": wh,
                           "qty": qty_s, "code": clean, "issue_data": row, "stanowisko": self.get_operator_signature(),
-                          "expected": expected, "doc_id": doc_id}
+                          "expected": expected, "doc_id": doc_id, "niewpisane": unwritten}
                     apply_fn = self._apply_cloud_issue
                     hist_typ = "WYDANIE"
-                    delta = -qty_s
                 else:
-                    row = [doc_id, now_str, raw_code, info.get("name", ""), wh, qty_s]
+                    row = [doc_id, now_str, raw_code, part_name, wh, qty_s]
                     op = {"type": "PRZYJECIE", "row_idx": row_idx, "col_idx": col_idx, "mag_name": wh,
                           "qty": qty_s, "code": clean, "issue_data": row, "stanowisko": self.get_operator_signature(),
                           "expected": expected, "doc_id": doc_id}
                     apply_fn = self._apply_cloud_receipt
                     hist_typ = "PRZYJĘCIE"
-                    delta = qty_s
                 cloud_ops.append((apply_fn, op))
-                new_stan = max(0, expected + delta)
-                info.setdefault("stocks", {})[wh] = new_stan if kind == "PRZYJECIE" else max(0, expected - qty_s)
-                self.record_historia_operacji(hist_typ, doc_id, clean, info.get("name", ""), wh,
-                                              str(qty_s), str(info["stocks"].get(wh, "-")))
+                if kind == "WYDANIE":
+                    if unwritten:
+                        new_stan = "-"
+                    else:
+                        new_stan = expected - qty_s
+                        info.setdefault("stocks", {})[wh] = new_stan
+                else:
+                    new_stan = expected + qty_s
+                    info.setdefault("stocks", {})[wh] = new_stan
+                self.record_historia_operacji(hist_typ, doc_id, clean, part_name, wh,
+                                              str(qty_s), str(new_stan))
                 op["history_recorded"] = True
                 if kind == "PRZYJĘCIE" and pv:
-                    self._create_reservation(clean, info.get("name", name), pv, qty_s, wh)
+                    self._create_reservation(clean, part_name, pv, qty_s, wh)
                 applied += 1
             if kind == "WYDANIE":
                 self.push_undo({"type": "KOSZ_WYDANIE", "doc_id": doc_id,
                                 "items": [(iid, dict(vals)) for iid, vals in items]})
             save_local_db(self.db)
 
-            # ETAP 1 pkt 5: wszystkie pozycje kosza najpierw w trwałej kolejce
-            # (natychmiastowy zapis force=True), potem jedna synchronizacja w tle —
-            # usunięcie z kolejki dopiero po potwierdzeniu każdej operacji.
             for _apply_fn, op in cloud_ops:
                 self._queue_op_id(op)
                 self._queue_offline(op)
@@ -12296,9 +12538,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not raw:
             return
         raw_code, clean, info = self.resolve_barcode(raw)
+        if info:
+            self._sync_prz_warehouse_auto(clean, info)
         if self.continuous_scan_var.get():
             wh = self.prz_mag_var.get() if hasattr(self, "prz_mag_var") else list(WAREHOUSES.keys())[0]
-            ok = self._execute_receipt(raw_code, clean, info, wh, _var_int(self.prz_qty_var, 1))
+            ok = self._execute_receipt(
+                raw_code, clean, info, wh, _var_int(self.prz_qty_var, 1),
+                print_labels=self.prz_print_label_var.get(),
+                label_count=_var_int(self.prz_label_qty_var, 1),
+            )
             if ok:
                 self.search_combo_prz.set("")
                 self._ui_after(150, lambda: self.search_combo_prz.focus_set())
@@ -12318,6 +12566,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showwarning(
                 "Nieznana część",
                 "Części nie ma w bazie — dodaj ją najpierw przyciskiem '+ Dodaj zupełnie nową kartotekę części'.")
+        self._sync_prz_warehouse_auto(clean, info)
         self.show_warehouse_selection_prz(raw_code, clean, info)
 
     # =========================================================================
@@ -12781,12 +13030,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not self._require_write("przyjecia", "przyjęcia towaru"):
             return
         stocks = info.get("stocks", {})
+        default_wh = default_receipt_warehouse(info)
+        if getattr(self, "_prz_auto_code", None) == clean_code and hasattr(self, "prz_mag_var"):
+            default_wh = self.prz_mag_var.get()
         stok_req = self.get_safe_int(self.stok_wymagane_dict.get(clean_code, 0))
         stok_cur = self.get_safe_int(stocks.get("ILOŚĆ_STOK", 0))
         s2_req = self.get_safe_int(self.stok_wymagane_s2i3_dict.get(clean_code, 0))
         s2_cur = self.get_safe_int(stocks.get("ILOŚĆ_S2I3", 0))
         win = tb.Toplevel(title="Przyjęcie do Magazynu")
-        win.geometry("480x560+260+140")
+        win.geometry("520x680+260+140")
         win.grab_set()
         tb.Label(win, text=f"Przyjęcie: {clean_code}", font=("Segoe UI", 12, "bold"),
                  bootstyle="success").pack(pady=(12, 2))
@@ -12845,15 +13097,35 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         box = tb.Labelframe(win, text=" Wybierz magazyn docelowy ", padding=8, bootstyle="info")
         box.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
+        wh_var = tk.StringVar(value=default_wh)
+        tb.Label(box, text=f"Sugerowany automatycznie: {WAREHOUSES[default_wh]['short']}").pack(anchor="w", pady=(0, 3))
+        tb.Combobox(box, textvariable=wh_var, values=list(WAREHOUSES.keys()), state="readonly", width=20).pack(anchor="w", pady=(0, 5))
+        print_var = tk.BooleanVar(value=bool(getattr(self, "prz_print_label_var", None) and self.prz_print_label_var.get()))
+        tb.Checkbutton(box, text="Drukuj etykietę po przyjęciu", variable=print_var,
+                       bootstyle="info-round-toggle").pack(anchor="w")
+        label_qty_var = tk.IntVar(value=_var_int(getattr(self, "prz_label_qty_var", None), 1))
+        lq = tb.Frame(box)
+        lq.pack(anchor="w", pady=(2, 5))
+        tb.Label(lq, text="Liczba etykiet:").pack(side=tk.LEFT)
+        tb.Spinbox(lq, from_=1, to=999, textvariable=label_qty_var, width=6).pack(side=tk.LEFT, padx=5)
         for wh_key, wh_meta in WAREHOUSES.items():
             cur = self.get_safe_int(stocks.get(wh_key, 0))
             tb.Button(
                 box,
                 text=f"{wh_meta['short']} | Stan: {cur}",
                 command=lambda wk=wh_key: self._commit_receipt_popup(
-                    win, raw_code, clean_code, info, wk, _var_int(qty_var, 1), loc_var.get().strip()),
+                    win, raw_code, clean_code, info, wk, _var_int(qty_var, 1), loc_var.get().strip(),
+                    print_labels=print_var.get(), label_count=_var_int(label_qty_var, 1)),
                 bootstyle="success-outline",
             ).pack(fill=tk.X, pady=3)
+
+        tb.Button(
+            box, text="Zatwierdź wybrany magazyn",
+            command=lambda: self._commit_receipt_popup(
+                win, raw_code, clean_code, info, wh_var.get(), _var_int(qty_var, 1), loc_var.get().strip(),
+                print_labels=print_var.get(), label_count=_var_int(label_qty_var, 1)),
+            bootstyle="success",
+        ).pack(fill=tk.X, pady=(5, 2))
 
         btns = tb.Frame(win)
         btns.pack(pady=(2, 10))
@@ -12861,12 +13133,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                   bootstyle="secondary-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(btns, text="Anuluj", command=win.destroy, bootstyle="danger-outline").pack(side=tk.LEFT, padx=4)
 
-    def _commit_receipt_popup(self, win, raw_code, clean_code, info, wh, qty, new_loc=""):
+    def _commit_receipt_popup(self, win, raw_code, clean_code, info, wh, qty, new_loc="", print_labels=False, label_count=1):
         win.destroy()
-        if self._execute_receipt(raw_code, clean_code, info, wh, qty, new_loc=new_loc):
+        if self._execute_receipt(raw_code, clean_code, info, wh, qty, new_loc=new_loc,
+                                 print_labels=print_labels, label_count=label_count):
             threading.Thread(target=self._safe_refresh_data, daemon=True).start()
 
-    def _execute_receipt(self, raw_code, clean_code, info, wh, qty, new_loc=""):
+    def _execute_receipt(self, raw_code, clean_code, info, wh, qty, new_loc="", print_labels=False, label_count=1):
         if not self._require_write("przyjecia", "przyjęcia towaru"):
             return False
         if not info or wh not in WAREHOUSES:
@@ -12898,6 +13171,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                       str(qty), str(expected + qty))
         save_local_db(self.db)
         self.update_status(tr("scan.receipt_ok", code=clean_code, qty=qty, wh=wh))
+        if print_labels:
+            self._print_receipt_labels(clean_code, info, wh, label_count)
         return True
 
     # =========================================================================
@@ -13393,8 +13668,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         with self.gsheets_lock:
                             row_idx = self._find_row_by_code(code)
                             if row_idx > 0:
-                                cur = self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value
-                                self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, self.get_safe_int(cur) - qty)
+                                cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                                if cur < qty:
+                                    raise RuntimeError(f"Za mały stan na {wh}: {cur} szt., cofnięcie {qty} szt.")
+                                self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur - qty)
                         self.record_historia_operacji("COFNIĘCIE", doc, code, name, wh, f"-{qty} (storno przyjęcia)", "-")
                         self._ui_after(0, self.start_refresh_data)
                     except Exception as e:

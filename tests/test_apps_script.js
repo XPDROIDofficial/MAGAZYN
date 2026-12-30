@@ -79,4 +79,13 @@ result = post(partial);
 assert(result.ok, JSON.stringify(result));
 assert(sheets[0].rows[1][2] === 2, 'podwójne odjęcie po retry');
 assert(sheets[2].rows.filter(r => r[2] === 'DOC-4').length === 1, 'dokument po retry');
+result = post({...base, op_id: 'OP-NIEWPISANE', code: 'UNKNOWN', niewpisane: true,
+  changes: [{col:3,delta:-99}], doc_sheet: 'WYDANIA', doc_row: ['DOC-NIEW','date','UNKNOWN'],
+  history_row: ['date','WYDANIE','DOC-NIEW','UNKNOWN','Poza bazą','niewpisana','-1','-','test'], history_col: null});
+assert(result.ok, JSON.stringify(result));
+assert(sheets[0].rows[1][2] === 2, 'NIEWPISANE nie może zmienić stanu');
+assert(sheets[2].rows.filter(r => r[2] === 'DOC-NIEW').length === 1, 'NIEWPISANE musi utworzyć dokument');
+result = post({...base, op_id: 'OP-NIEWPISANE', code: 'UNKNOWN', niewpisane: true, changes: []});
+assert(result.already === true, 'powtórzenie NIEWPISANE op_id');
+assert(sheets[2].rows.filter(r => r[2] === 'DOC-NIEW').length === 1, 'powtórzenie NIEWPISANE nie duplikuje dokumentu');
 console.log('APPS SCRIPT FAKE SHEET TESTS OK');

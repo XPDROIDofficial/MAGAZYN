@@ -41,7 +41,9 @@ def extract(class_name, names, extra_globals=None):
 
 
 def app_methods(names, extra_globals=None):
-    ns = extract(APP_CLASS, set(names), extra_globals)
+    helper_globals = extract(None, {"is_unwritten_warehouse", "default_receipt_warehouse"}, {})
+    helper_globals.update(extra_globals or {})
+    ns = extract(APP_CLASS, set(names), helper_globals)
     cls = type("Dummy", (), {})
     for name in names:
         setattr(cls, name, ns[name])
@@ -661,12 +663,14 @@ def test_undo_waits_for_in_flight_operation():
 
 
 def test_cloud_undo_runs_after_operation_result():
-    cls = app_methods(["_apply_offline_undo", "_revert_cloud_operation"], {
+    cls = app_methods(["_apply_offline_undo", "_revert_cloud_operation", "_undo_progress", "_save_undo_progress"], {
         "_DB_LOCK": DB_LOCK,
         "save_local_db": save_stub,
         "datetime": datetime,
     })
     d = cls()
+    d.db = {}
+    d._queue_op_id = lambda op: op["op_id"]
     d.gsheets_lock = threading.RLock()
     d.ws_przyjecia = FakeWS("PRZYJĘCIA")
     d.ws_arkusz1 = FakeWS("Arkusz1")
@@ -697,6 +701,59 @@ def test_cloud_undo_runs_after_operation_result():
     assert d.products_db["X"]["stocks"] == {"ILOŚĆ_STOK": 5}
 
 
+def test_undo_delete_failure_retries_without_second_stock_change():
+    cls = app_methods(["_revert_cloud_operation", "_undo_progress", "_save_undo_progress"], {
+        "_DB_LOCK": DB_LOCK,
+        "save_local_db": save_stub,
+        "datetime": datetime,
+    })
+    d = cls()
+    d.db = {}
+    d._queue_op_id = lambda op: op["op_id"]
+    d.gsheets_lock = threading.RLock()
+    d.ws_wydania = FakeWS("WYDANIA")
+    d.ws_arkusz1 = FakeWS("Arkusz1")
+    d.get_safe_int = lambda value: int(value or 0)
+    d._sheet_has_doc = lambda ws, doc_id: True
+    d.record_historia_operacji = lambda *args: None
+    d._ui_after = lambda delay, fn: fn()
+    d.start_refresh_data = lambda: None
+    d.show_toast = lambda *args, **kwargs: None
+    d.log_error = lambda message: None
+    stock = [5]
+    updates = []
+    d.gw = SimpleNamespace(
+        cell=lambda ws, row, col: SimpleNamespace(value=stock[0]),
+        update_cell=lambda ws, row, col, value: (updates.append((row, col, value)), stock.__setitem__(0, value)),
+    )
+    fail_delete = [True]
+    deleted = []
+    def delete_doc(ws, doc_id):
+        if fail_delete[0]:
+            fail_delete[0] = False
+            raise RuntimeError("symulowana awaria usuwania dokumentu")
+        deleted.append(doc_id)
+    d._delete_row_by_first_cell = delete_doc
+    queued = []
+    d._queue_offline = lambda op: queued.append(op)
+    entry = {
+        "type": "WYDANIE", "code": "X",
+        "op": {
+            "type": "WYDANIE", "op_id": "OP-DELETE-RETRY", "issue_data": ["DOC-1"],
+            "row_idx": 2, "col_idx": 3, "qty": 2, "mag_name": "STOK",
+            "_cloud": {"stock": True, "done": True},
+        },
+    }
+    d._revert_cloud_operation(entry)
+    assert updates == [(2, 3, 7)]
+    assert len(queued) == 1 and queued[0]["cloud"] is True
+    assert d.db["undo_cloud_progress"]["OP-DELETE-RETRY"]["stock"] is True
+    d._revert_cloud_operation(queued[0]["entry"], raise_errors=True)
+    assert updates == [(2, 3, 7)]
+    assert deleted == ["DOC-1"]
+    assert d.db["undo_cloud_progress"]["OP-DELETE-RETRY"]["doc_deleted"] is True
+
+
 def test_tree_rows_keep_stable_iid_and_selection():
     cls = app_methods(["_sync_tree_rows"], {"tk": SimpleNamespace(END="end")})
 
@@ -720,6 +777,12 @@ def test_tree_rows_keep_stable_iid_and_selection():
             self.rows.pop(iid, None)
             self.selected = tuple(x for x in self.selected if x != iid)
 
+        def move(self, iid, parent, index):
+            row = self.rows[iid]
+            items = [(key, value) for key, value in self.rows.items() if key != iid]
+            items.insert(index, (iid, row))
+            self.rows = dict(items)
+
         def selection(self):
             return self.selected
 
@@ -730,6 +793,198 @@ def test_tree_rows_keep_stable_iid_and_selection():
     assert tree.insert_count == 2
     assert tree.selection() == ("X",)
     assert tree.rows["X"]["values"] == ("X", 2)
+    assert list(tree.rows) == ["X", "Y"]
+
+
+def test_tree_rows_keep_filter_order_and_current_sort():
+    cls = app_methods(["_sync_tree_rows"], {"tk": SimpleNamespace(END="end")})
+
+    class Tree:
+        def __init__(self):
+            self.rows = {}
+
+        def get_children(self):
+            return list(self.rows)
+
+        def insert(self, parent, index, iid, values, tags):
+            self.rows[iid] = {"values": values, "tags": tags}
+
+        def item(self, iid, values, tags):
+            self.rows[iid] = {"values": values, "tags": tags}
+
+        def delete(self, iid):
+            self.rows.pop(iid, None)
+
+        def move(self, iid, parent, index):
+            row = self.rows[iid]
+            items = [(key, value) for key, value in self.rows.items() if key != iid]
+            items.insert(index, (iid, row))
+            self.rows = dict(items)
+
+        def set(self, iid, col):
+            return self.rows[iid]["values"][col]
+
+    d = cls()
+    tree = Tree()
+    d.tree_stan = tree
+    d.stan_sort_column = None
+    d.stan_sort_reverse = False
+    d._sync_tree_rows(tree, [("A", ("A", 20), ()), ("B", ("B", 10), ()), ("C", ("C", 30), ())])
+    d._sync_tree_rows(tree, [("B", ("B", 10), ()), ("C", ("C", 30), ())])
+    assert list(tree.rows) == ["B", "C"]
+    d._sync_tree_rows(tree, [("A", ("A", 20), ()), ("B", ("B", 10), ()), ("C", ("C", 30), ())])
+    assert list(tree.rows) == ["A", "B", "C"]
+    d.stan_sort_column = 1
+    d.stan_sort_reverse = False
+    d._sync_tree_rows(tree, [("C", ("C", 30), ()), ("A", ("A", 20), ()), ("B", ("B", 10), ())])
+    assert list(tree.rows) == ["B", "A", "C"]
+
+
+def test_delete_document_error_is_not_silently_ignored():
+    cls = app_methods(["_delete_row_by_first_cell"])
+    d = cls()
+    d.gw = SimpleNamespace(
+        get_all_values=lambda ws: [["DOC-1"]],
+        retry=lambda fn, *args: fn(*args),
+    )
+    ws = SimpleNamespace(delete_rows=lambda idx: (_ for _ in ()).throw(RuntimeError("awaria usuwania")))
+    try:
+        d._delete_row_by_first_cell(ws, "DOC-1")
+        raise AssertionError("błąd usuwania dokumentu został pominięty")
+    except RuntimeError as exc:
+        assert "awaria usuwania" in str(exc)
+
+
+def test_unwritten_undo_does_not_restore_old_local_stock():
+    cls = app_methods(["_apply_offline_undo"])
+    d = cls()
+    d.products_db = {"X": {"stocks": {"ILOŚĆ_STOK": 9}}}
+    d._revert_cloud_operation = lambda entry, raise_errors=True: True
+    d._ui_after = lambda delay, fn: fn()
+    d.refresh_stan_magazynowy = lambda: None
+    entry = {"type": "WYDANIE", "code": "X", "local": {"ILOŚĆ_STOK": 5},
+             "op": {"type": "WYDANIE", "mag_name": "niewpisana", "niewpisane": True}}
+    d._apply_offline_undo({"type": "UNDO", "cloud": True, "entry": entry})
+    assert d.products_db["X"]["stocks"] == {"ILOŚĆ_STOK": 9}
+
+
+def test_receipt_label_count_and_pending_unwritten_refresh():
+    cls = app_methods(["_print_receipt_labels"], {
+        "Image": object(),
+        "WAREHOUSES": {"ILOŚĆ_STOK": {"short": "STOK"}},
+        "_default_label_templates": lambda: [{}],
+        "messagebox": SimpleNamespace(showerror=lambda *args, **kwargs: None),
+    })
+    d = cls()
+    d.get_label_templates = lambda: [{}]
+    d._format_locations_display = lambda locations: ""
+    d._render_label_image = lambda *args, **kwargs: object()
+    printed = []
+    d.print_label_images_direct = lambda images: printed.append(len(images))
+    d.show_toast = lambda *args, **kwargs: None
+    d.log_error = lambda message: None
+    d._print_receipt_labels("X", {"name": "Część", "locations": {}}, "ILOŚĆ_STOK", 3)
+    assert printed == [3]
+
+    cls2 = app_methods(["_reapply_pending_ops"], {
+        "norm_code": lambda value: str(value or "").strip().upper().replace(" ", ""),
+        "WAREHOUSES": {"ILOŚĆ_STOK": {"sheet_col": 3}},
+    })
+    d2 = cls2()
+    d2.get_safe_int = lambda value: int(value or 0)
+    d2.products_db = {"X": {"stocks": {"ILOŚĆ_STOK": 10}}}
+    d2.db = {"offline_queue": [
+        {"type": "WYDANIE", "code": "X", "mag_name": "ILOŚĆ_STOK", "qty": 2},
+        {"type": "WYDANIE", "code": "X", "mag_name": "niewpisana", "niewpisane": True, "qty": 4},
+        {"type": "ZWROT", "code": "X", "mag_name": "ILOŚĆ_STOK", "niewpisane": True, "qty": 4},
+    ]}
+    d2._reapply_pending_ops()
+    assert d2.products_db["X"]["stocks"]["ILOŚĆ_STOK"] == 8
+
+
+def test_stage3_receipt_warehouse_and_issue_limits():
+    ns = extract(None, {"default_receipt_warehouse", "is_unwritten_warehouse"}, {})
+    default_wh = ns["default_receipt_warehouse"]
+    assert default_wh({"stocks": {"ILOŚĆ_STOK": 1, "ILOŚĆ_S2I3": 4}}) == "ILOŚĆ_STOK"
+    assert default_wh({"stocks": {"ILOŚĆ_STOK": 0, "ILOŚĆ_S2I3": 4}}) == "ILOŚĆ_S2I3"
+    assert default_wh({"stocks": {"ILOŚĆ_STOK": 0, "ILOŚĆ_S2I3": 0}}) == "ILOŚĆ_MAGAZYN"
+    assert ns["is_unwritten_warehouse"]("NIEWPISANE")
+    cls = app_methods(["_validate_issue_stock"], {
+        "messagebox": SimpleNamespace(showwarning=lambda *args, **kwargs: None),
+        "WAREHOUSES": {"ILOŚĆ_STOK": {}, "ILOŚĆ_MAGAZYN": {}, "ILOŚĆ_S2I3": {}, "ILOŚĆ_SPR": {}},
+    })
+    d = cls()
+    d.get_safe_int = lambda value: int(value or 0)
+    info = {"stocks": {"ILOŚĆ_STOK": 5}}
+    assert d._validate_issue_stock(info, "ILOŚĆ_STOK", 5)
+    assert not d._validate_issue_stock(info, "ILOŚĆ_STOK", 6)
+    assert not d._validate_issue_stock({"stocks": {"ILOŚĆ_STOK": 0}}, "ILOŚĆ_STOK", 1)
+    assert d._validate_issue_stock(None, "niewpisana", 99)
+    assert not d._validate_issue_stock(None, "niewpisana", 0)
+
+
+def test_cloud_issue_rejects_excess_and_unwritten_skips_part_lookup():
+    cls = app_methods(["_apply_cloud_issue"], {
+        "datetime": datetime,
+        "CloudConflict": CloudConflict,
+    })
+    d = cls()
+    d.gsheets_lock = threading.RLock()
+    d.ws_wydania = FakeWS("WYDANIA")
+    d.ws_arkusz1 = FakeWS("Arkusz1")
+    d._sheet_has_doc = lambda ws, doc_id: False
+    d._save_cloud_progress = lambda op: None
+    d.record_historia_operacji = lambda *args: None
+    d.get_safe_int = lambda value: int(value or 0)
+    updates = []
+    appended = []
+    d.gw = SimpleNamespace(
+        cell=lambda ws, row, col: SimpleNamespace(value=5),
+        update_cell=lambda ws, row, col, value: updates.append((row, col, value)),
+        append_row=lambda ws, row: appended.append(row),
+    )
+    d._find_row_by_code = lambda code, strict=True: 2
+    d._record_conflict = lambda *args: (_ for _ in ()).throw(CloudConflict(args))
+    normal = {"type": "WYDANIE", "code": "X", "mag_name": "ILOŚĆ_STOK", "qty": 6,
+              "row_idx": 2, "col_idx": 3, "expected": 5, "issue_data": ["D-1", "date", "X", "Część"]}
+    try:
+        d._apply_cloud_issue(normal)
+        raise AssertionError("za duże wydanie nie zostało odrzucone")
+    except CloudConflict:
+        pass
+    assert updates == [] and appended == []
+    d._find_row_by_code = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("NIEWPISANE nie może czytać części"))
+    unwritten = {"type": "WYDANIE", "code": "UNKNOWN", "mag_name": "niewpisana", "niewpisane": True,
+                 "qty": 2, "row_idx": -1, "col_idx": -1, "expected": None,
+                 "issue_data": ["D-2", "date", "UNKNOWN", "Poza bazą", "", "", 2, "niewpisana"]}
+    assert d._apply_cloud_issue(unwritten) is True
+    assert updates == [] and len(appended) == 1
+
+
+def test_apps_script_unwritten_payload_has_no_stock_delta():
+    cls = app_methods(["_apply_cloud_via_apps_script"], {
+        "datetime": datetime,
+        "norm_code": lambda value: str(value or "").strip().upper().replace(" ", ""),
+        "WAREHOUSES": {"ILOŚĆ_STOK": {"sheet_col": 3}},
+        "AppsScriptRejected": AppsScriptRejected,
+    })
+    d = cls()
+    calls = []
+    d._as_client = lambda: SimpleNamespace(call=lambda action, **payload: calls.append((action, payload)) or {"ok": True})
+    d._queue_op_id = lambda op: op["op_id"]
+    d.get_safe_int = lambda value: int(value or 0)
+    d.get_operator_signature = lambda: "test"
+    d._save_cloud_progress = lambda op: None
+    d._record_conflict = lambda *args: None
+    d.ws_wydania = FakeWS("WYDANIA")
+    op = {"type": "WYDANIE", "op_id": "OP-NIEW-PY", "code": "UNKNOWN", "mag_name": "niewpisana",
+          "niewpisane": True, "qty": 2, "col_idx": -1, "issue_data": ["D-N","date","UNKNOWN","Poza bazą","","",2,"niewpisana"]}
+    assert d._apply_cloud_via_apps_script(op) is True
+    action, payload = calls[0]
+    assert action == "apply"
+    assert payload["changes"] == []
+    assert payload["niewpisane"] is True
+    assert payload["history_col"] is None
 
 
 def run():
@@ -746,7 +1001,15 @@ def run():
         test_remanent_uses_stock_at_item_scan,
         test_undo_waits_for_in_flight_operation,
         test_cloud_undo_runs_after_operation_result,
+        test_undo_delete_failure_retries_without_second_stock_change,
         test_tree_rows_keep_stable_iid_and_selection,
+        test_tree_rows_keep_filter_order_and_current_sort,
+        test_delete_document_error_is_not_silently_ignored,
+        test_unwritten_undo_does_not_restore_old_local_stock,
+        test_receipt_label_count_and_pending_unwritten_refresh,
+        test_stage3_receipt_warehouse_and_issue_limits,
+        test_cloud_issue_rejects_excess_and_unwritten_skips_part_lookup,
+        test_apps_script_unwritten_payload_has_no_stock_delta,
     ]
     for test in tests:
         test()

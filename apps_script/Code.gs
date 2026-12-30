@@ -208,12 +208,19 @@ function actionApply_(payload) {
     }
     if (record && record.payload) payload = record.payload;
 
-    var part = findPartRow_(ss, payload.code);
-    if (!part) return { ok: false, error: 'BRAK_CZESCI', code: payload.code };
+    var unwritten = payload.niewpisane === true;
+    var part = null;
+    if (!unwritten) {
+      part = findPartRow_(ss, payload.code);
+      if (!part) return { ok: false, error: 'BRAK_CZESCI', code: payload.code };
+    }
 
     var before = {};
     var after = {};
-    if (record && record.before && record.after) {
+    if (unwritten) {
+      before = {};
+      after = {};
+    } else if (record && record.before && record.after) {
       before = record.before;
       after = record.after;
     } else {
@@ -253,7 +260,8 @@ function actionApply_(payload) {
     }
     var histSheet = historySheet_(ss);
     var historyCol = payload.history_col ? parseInt(payload.history_col, 10) : 0;
-    if (payload.history_col && (!historyCol || historyCol < 1)) {
+    if (unwritten) historyCol = 0;
+    if (!unwritten && payload.history_col && (!historyCol || historyCol < 1)) {
       return { ok: false, error: 'BADNA_KOLUMNA', col: payload.history_col };
     }
     if (payload.history_row && (!Array.isArray(payload.history_row) || payload.history_row.length !== 9)) {

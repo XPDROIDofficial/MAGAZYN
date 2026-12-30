@@ -1133,7 +1133,10 @@ class AppsScriptClient:
         if not isinstance(result, dict):
             raise RuntimeError("Apps Script — nieprawidłowa odpowiedź")
         if not result.get("ok"):
-            raise AppsScriptRejected(str(result.get("error") or "NEZNANY_BLAD"), result)
+            error = str(result.get("error") or "NEZNANY_BLAD")
+            if error in {"BRAK_CZESCI", "ZA_MALY_STAN"}:
+                raise AppsScriptRejected(error, result)
+            raise RuntimeError(f"Apps Script — błąd serwera: {error}")
         return result
 
 
@@ -1145,8 +1148,12 @@ class SheetsGateway:
         self.max_retries = max_retries
         self.base_delay = base_delay
         self._batch_buffers = {}
-        self._batch_lock = threading.Lock()
-        self.failed_batches = []  # wiersze, których nie udalo sie wyslac (flush/network)
+        self._batch_lock = threading.RLock()
+        self.failed_batches = []
+        self._buffers = {}
+        self._buffer_seq = 0
+        self.db = None
+        self.ws_resolver = None
 
     def retry(self, func, *args, **kwargs):
         last_exc = None
@@ -1166,6 +1173,23 @@ class SheetsGateway:
     def get_all_values(self, ws):
         return self.retry(ws.get_all_values)
 
+    def get_all_values_batch(self, spreadsheet, worksheets):
+        """Jeden odczyt wsadowy dla wskazanych arkuszy; fallback dla starszego gspread."""
+        worksheets = [ws for ws in worksheets if ws is not None]
+        if not worksheets:
+            return {}
+        if not hasattr(spreadsheet, "values_batch_get"):
+            return {ws.title: self.get_all_values(ws) for ws in worksheets}
+        ranges = [f"'{ws.title}'!A:Z" for ws in worksheets]
+        result = self.retry(spreadsheet.values_batch_get, ranges)
+        items = result.get("valueRanges", []) if isinstance(result, dict) else result
+        if not isinstance(items, list) or len(items) != len(worksheets):
+            raise RuntimeError("Nieprawidłowa odpowiedź values_batch_get")
+        output = {}
+        for ws, item in zip(worksheets, items):
+            output[ws.title] = item.get("values", []) if isinstance(item, dict) else item
+        return output
+
     def cell(self, ws, row, col):
         return self.retry(ws.cell, row, col)
 
@@ -1181,46 +1205,121 @@ class SheetsGateway:
     def update_ranges(self, ws, batch_data, value_input_option="USER_ENTERED"):
         return self.retry(ws.batch_update, batch_data, value_input_option=value_input_option)
 
-    # --- bufor wsadowy: zbiera wiersze i wysyła jednym strzałem ---
+    # --- bufor wsadowy: trwałe bufory z nazwą arkusza i identyfikatorem ---
+    def _make_buffer(self, ws, rows=None, buffer_id=None, sheet=None):
+        self._buffer_seq += 1
+        title = sheet or (ws.title if ws is not None else "")
+        return {
+            "id": buffer_id or f"BUF-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{self._buffer_seq}",
+            "ws": ws,
+            "sheet": title,
+            "rows": [list(r) for r in (rows or [])],
+        }
+
+    def load_persistent(self, entries):
+        with self._batch_lock:
+            for entry in entries or []:
+                if not isinstance(entry, dict) or not entry.get("sheet"):
+                    continue
+                buffer_id = str(entry.get("id") or "")
+                if buffer_id and buffer_id in self._buffers:
+                    continue
+                buf = self._make_buffer(
+                    None,
+                    rows=entry.get("rows", []),
+                    buffer_id=buffer_id or None,
+                    sheet=entry["sheet"],
+                )
+                self._buffers[buf["id"]] = buf
+                self.failed_batches.append(buf)
+
+    def _persist_locked(self):
+        if self.db is None:
+            return
+        self.db["offline_buffers"] = [
+            {"id": buf["id"], "sheet": buf["sheet"], "rows": buf["rows"]}
+            for buf in self._buffers.values()
+        ]
+        save_local_db(self.db, force=True)
+
+    def _resolve_buffer_ws(self, buf):
+        if buf.get("ws") is not None:
+            return buf["ws"]
+        if self.ws_resolver is not None:
+            try:
+                buf["ws"] = self.ws_resolver(buf["sheet"])
+            except Exception as e:
+                _app_log_error(f"Przywracanie bufora {buf['sheet']}: {e}")
+        return buf.get("ws")
+
+    def _remove_buffer_locked(self, buf):
+        self._buffers.pop(buf["id"], None)
+        self.failed_batches = [b for b in self.failed_batches if b["id"] != buf["id"]]
+        if self._batch_buffers.get(buf["sheet"]) is buf:
+            self._batch_buffers.pop(buf["sheet"], None)
+        self._persist_locked()
+
+    def discard_buffer(self, buf):
+        with self._batch_lock:
+            current = self._buffers.get(buf.get("id"))
+            if current is not None:
+                self._remove_buffer_locked(current)
+
     def queue_row(self, ws, row):
         key = ws.title
-        buf = None
         with self._batch_lock:
-            self._batch_buffers.setdefault(key, {"ws": ws, "rows": []})["rows"].append(list(row))
-            if len(self._batch_buffers[key]["rows"]) >= 50:
-                buf = self._batch_buffers.pop(key)
-        if buf is not None:
-            self._send_batch(buf)
+            buf = self._batch_buffers.get(key)
+            if buf is None:
+                buf = self._make_buffer(ws)
+                self._buffers[buf["id"]] = buf
+                self._batch_buffers[key] = buf
+            buf["rows"].append(list(row))
+            self._persist_locked()
+            if len(buf["rows"]) >= 50:
+                self._batch_buffers.pop(key, None)
+                self._send_batch(buf)
 
     def _send_batch(self, buf):
-        try:
-            self.append_rows(buf["ws"], buf["rows"])
-        except Exception as exc:
-            self.failed_batches.append(buf)
-            _app_log_error(f"Wysylka batcha nieudana ({len(buf['rows'])} wierszy): {exc}")
-            raise
+        with self._batch_lock:
+            try:
+                ws = self._resolve_buffer_ws(buf)
+                if ws is None:
+                    raise RuntimeError(f"Arkusz bufora {buf['sheet']} jest niedostępny")
+                self.append_rows(ws, buf["rows"])
+            except Exception as exc:
+                if all(b["id"] != buf["id"] for b in self.failed_batches):
+                    self.failed_batches.append(buf)
+                self._persist_locked()
+                _app_log_error(f"Wysylka batcha nieudana ({len(buf['rows'])} wierszy): {exc}")
+                raise
+            else:
+                self._remove_buffer_locked(buf)
 
     def flush_batches(self):
-        """Wysyla zalegajace bufory (razem z wczesniej nieudanymi); zwraca liste
-        niewyslanych wierszy. Niewyslanych wierszy NIE zostawia w failed_batches:
-        caller (synchronizacja / timer / on_close) dopisuje je JEDEN RAZ do
-        offline_logs, dzieki czemu te same wiersze nie sa wysyłane podwojnie
-        (raz z failed_batches, raz z offline_logs)."""
-        with self._batch_lock:
-            buffers = list(self._batch_buffers.values())
-            self._batch_buffers.clear()
-            if self.failed_batches:
-                buffers.extend(self.failed_batches)
-                self.failed_batches = []
+        """Wysyła bufory FIFO i zwraca niewysłane bufory z nazwą arkusza.
+        Trwałe wpisy pozostają zapisane do czasu potwierdzenia wysyłki.
+        """
         unsent = []
-        for buf in buffers:
-            if not buf["rows"]:
-                continue
-            try:
-                self.append_rows(buf["ws"], buf["rows"])
-            except Exception as exc:
-                unsent.extend(buf["rows"])
-                _app_log_error(f"Flush batcha nieudany ({len(buf['rows'])} wierszy): {exc}")
+        with self._batch_lock:
+            buffers = list(self._buffers.values())
+            for index, buf in enumerate(buffers):
+                public = {"id": buf["id"], "sheet": buf["sheet"], "rows": buf["rows"]}
+                try:
+                    ws = self._resolve_buffer_ws(buf)
+                    if ws is None:
+                        raise RuntimeError(f"Arkusz {buf['sheet']} jest niedostępny")
+                    self.append_rows(ws, buf["rows"])
+                except Exception as exc:
+                    if all(b["id"] != buf["id"] for b in self.failed_batches):
+                        self.failed_batches.append(buf)
+                    unsent.append(public)
+                    for pending in buffers[index + 1:]:
+                        unsent.append({"id": pending["id"], "sheet": pending["sheet"], "rows": pending["rows"]})
+                    _app_log_error(f"Flush batcha nieudany ({buf['sheet']}): {exc}")
+                    break
+                else:
+                    self._remove_buffer_locked(buf)
+            self._persist_locked()
         return unsent
 
 
@@ -1435,6 +1534,7 @@ def get_default_db_structure():
         "daily_counters": {},
         "offline_logs": [],
         "offline_queue": [],
+        "offline_buffers": [],
         "conflicts": [],
         "settings": {
             "auto_accept_undo": False,
@@ -1860,8 +1960,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         # Bramka Google Sheets: ponawianie z wydluzanym odstepem + zapisy wsadowe (batch)
         self.gw = SheetsGateway()
+        self.gw.db = self.db
+        self.gw.ws_resolver = self._worksheet_by_title
+        self.gw.load_persistent(self.db.get("offline_buffers", []))
         self.gsheets_lock = threading.RLock()
         self._sync_lock = threading.Lock()
+        self._cloud_wakeup = threading.Event()
+        self._cloud_sender_thread = None
+        self._cloud_sender_lock = threading.Lock()
+        self._cloud_callbacks = {}
         self._pin_attempts = {}
 
         # Nowe arkusze chmury (wyceny, sesje remanentu, ustawienia, historia wycen)
@@ -1929,6 +2036,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.session_title = ""
         self.selected_warehouses = []
         self.warehouse_scans = {}
+        self.remanent_baseline = {}
         self.alt_barcode_map = {}
         self.consistency_warnings = {"negatives": [], "duplicates": [], "time": ""}
         self.reservations_cache = list(self.db.get("reservations", []))
@@ -3588,22 +3696,48 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return op["op_id"]
 
     def sync_offline_data(self, dry_run=False):
-        """Wysyła zaległe zmiany po odzyskaniu sieci. Delta jest aplikowana do BIEŻĄCEJ
-        wartości w chmurze; gdy chmura różni się od wartości oczekiwanej (ktoś zmienił w
-        międzyczasie), operacja trafia do rejestru konfliktów zamiast cicho nadpisywać.
-        Operacje są idempotentne (op_id + sprawdzenie dokumentu), a synchronizacja jest
-        chroniona blokadą — nie da się jej uruchomić równolegle.
-        dry_run=True: tylko raport (lista (op, status, szczegóły)) bez zapisów w chmurze."""
-        if self.closing or not self.is_online:
-            return None
+        """Uruchamia jedyny wątek wysyłki kolejki; dry_run pozostaje odczytem."""
         if dry_run:
             return self._dry_run_offline_queue()
-        if not self._sync_lock.acquire(blocking=False):
+        if self.closing or not self.is_online:
             return None
-        try:
-            return self._sync_offline_data_locked()
-        finally:
-            self._sync_lock.release()
+        self._ensure_cloud_sender()
+        self._cloud_wakeup.set()
+        return None
+
+    def _ensure_cloud_sender(self):
+        with self._cloud_sender_lock:
+            if self._cloud_sender_thread and self._cloud_sender_thread.is_alive():
+                return
+            self._cloud_sender_thread = threading.Thread(
+                target=self._cloud_sender_loop,
+                name="magazyn-cloud-fifo",
+                daemon=True,
+            )
+            self._cloud_sender_thread.start()
+
+    def _cloud_sender_loop(self):
+        """Jeden stały wątek FIFO; nowe operacje są obsługiwane w tej samej pętli."""
+        while not getattr(self, "closing", False):
+            self._cloud_wakeup.wait(3.0)
+            self._cloud_wakeup.clear()
+            if getattr(self, "closing", False) or not self.is_online:
+                continue
+            try:
+                if not self._sync_lock.acquire(blocking=False):
+                    continue
+                try:
+                    processed = self._sync_offline_data_locked()
+                    if processed and not self.db.get("offline_queue"):
+                        self._ui_after(0, lambda: self.show_toast(
+                            "Zsynchronizowano",
+                            "Wszystkie oczekujące operacje zostały zapisane w chmurze.",
+                            "success",
+                        ))
+                finally:
+                    self._sync_lock.release()
+            except Exception as e:
+                self.log_error(f"Wątek wysyłki kolejki: {e}")
 
     def _dry_run_offline_queue(self):
         report = []
@@ -3617,22 +3751,39 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return report
 
     def _sync_offline_data_locked(self):
-        queue = list(self.db.get("offline_queue", []))
-        for op in queue:
-            self._queue_op_id(op)
-        done_ids = set()
-        conflict_ids = set()
+        """Przetwarza kolejny element FIFO i zatrzymuje się przy pierwszym błędzie.
+        Po każdej potwierdzonej operacji czyta kolejkę ponownie, więc operacje
+        dodane w trakcie wysyłki również zostaną obsłużone we właściwej kolejności.
+        """
+        processed = False
         conflicts_before = len(self.db.get("conflicts", []))
-        for op in queue:
+        while not getattr(self, "closing", False):
+            with _DB_LOCK:
+                queue = self.db.get("offline_queue", [])
+                cancelled = [q for q in queue if q.get("_cancelled")]
+                if cancelled:
+                    cancelled_ids = {id(q) for q in cancelled}
+                    self.db["offline_queue"] = [q for q in queue if id(q) not in cancelled_ids]
+                    save_local_db(self.db, force=True)
+                    queue = self.db["offline_queue"]
+                op = queue[0] if queue else None
+            if op is None:
+                break
+            self._queue_op_id(op)
+            op_id = op["op_id"]
+            handler = self._cloud_callbacks.get(op_id, {})
             try:
+                if op.get("_cancelled"):
+                    self._dequeue_op(op_id)
+                    continue
                 op_type = op.get("type")
                 if op_type == "UNDO":
                     self._apply_offline_undo(op)
-                    done_ids.add(op["op_id"])
-                    continue
-                if self._as_enabled() and op_type in {"WYDANIE", "PRZYJECIE", "ZWROT", "PRZESUNIECIE", "KOREKTA"}:
-                    # ETAP 2: zapis przez jednolity punkt Google Apps Script (delta + op_id).
+                    ok = True
+                elif self._as_enabled() and op_type in {"WYDANIE", "PRZYJECIE", "ZWROT", "PRZESUNIECIE", "KOREKTA"}:
                     ok = self._apply_cloud_via_apps_script(op)
+                elif handler.get("apply_fn") is not None:
+                    ok = handler["apply_fn"](op)
                 elif op_type == "WYDANIE":
                     ok = self._apply_cloud_issue(op)
                 elif op_type == "PRZYJECIE":
@@ -3663,40 +3814,51 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     ok = True
                 else:
                     ok = True
-                if ok:
-                    done_ids.add(op["op_id"])
-                else:
-                    op["error"] = "konflikt wartości w chmurze — wymaga decyzji"
-                    conflict_ids.add(op["op_id"])
+                if not ok:
+                    op["error"] = "chmura nie potwierdziła operacji — ponowienie"
+                    with _DB_LOCK:
+                        save_local_db(self.db, force=True)
+                    if handler.get("on_error"):
+                        self._ui_after(0, lambda h=handler: h["on_error"](None))
+                    break
+                self._dequeue_op(op_id)
+                processed = True
+                self._cloud_callbacks.pop(op_id, None)
+                if handler.get("on_success"):
+                    self._ui_after(0, handler["on_success"])
             except CloudConflict:
-                done_ids.add(op["op_id"])
+                self._dequeue_op(op_id)
+                processed = True
+                self._cloud_callbacks.pop(op_id, None)
+                if handler.get("on_conflict"):
+                    self._ui_after(0, handler["on_conflict"])
             except Exception as e:
                 op["error"] = str(e)
+                with _DB_LOCK:
+                    save_local_db(self.db, force=True)
                 self.log_error(f"Kolejka offline - blad operacji {op.get('type')}: {e}")
-        if done_ids or conflict_ids:
-            with _DB_LOCK:
-                self.db["offline_queue"] = [o for o in self.db.get("offline_queue", [])
-                                            if o.get("op_id") not in done_ids
-                                            and o.get("op_id") not in conflict_ids]
-                save_local_db(self.db)
+                if handler.get("on_error"):
+                    self._ui_after(0, lambda h=handler, e=e: h["on_error"](e))
+                break
 
-        logs_to_sync = self.db.get("offline_logs", [])
+        logs_to_sync = list(self.db.get("offline_logs", []))
         if logs_to_sync and self.ws_log_data:
             try:
                 with self.gsheets_lock:
                     self.gw.append_rows(self.ws_log_data, logs_to_sync)
                 with _DB_LOCK:
-                    self.db["offline_logs"] = []
-                    save_local_db(self.db)
+                    remaining = list(self.db.get("offline_logs", []))
+                    for row in logs_to_sync:
+                        if remaining and remaining[0] == row:
+                            remaining.pop(0)
+                    self.db["offline_logs"] = remaining
+                    save_local_db(self.db, force=True)
             except Exception as e:
                 self.log_error(f"Blad synchronizacji logow: {e}")
 
         try:
             unsent = self.gw.flush_batches()
-            if unsent:
-                with _DB_LOCK:
-                    self.db.setdefault("offline_logs", []).extend(unsent)
-                    save_local_db(self.db)
+            self._handle_unsent_buffers(unsent)
         except Exception as e:
             self.log_error(f"Blad zapisu wsadowego: {e}")
 
@@ -3705,8 +3867,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self._ui_after(0, lambda: self.show_toast(
                 "Konflikty synchronizacji",
                 "Wykryto zmiany równoczesne - Narzędzia > Kolejka offline i konflikty.",
-                "warning", duration=6000))
-        self._ui_after(0, lambda: self._post_sync_consistency_check())
+                "warning", duration=6000,
+            ))
+        if processed:
+            self._ui_after(0, self._post_sync_consistency_check)
+        return processed
 
     def build_tab_fgazy(self):
         """Zakładka F-Gazy: pełna aplikacja fgaz (butle, operacje terenowe,
@@ -3724,9 +3889,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         try:
             issues, bilans_issues = self._quick_consistency_check()
             total = len(issues) + len(bilans_issues)
-            if total == 0:
-                self.show_toast("Spójność po synchronizacji", "OK — brak rozbieżności.", "success", duration=3500)
-            else:
+            if total:
                 self.show_toast(
                     "Spójność po synchronizacji",
                     f"{total} rozbieżności (negatywy/duplikaty: {len(issues)}, bilans historia vs stan: {len(bilans_issues)}). "
@@ -3777,18 +3940,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return issues, bilans_issues
 
     def _batch_flush_loop(self):
-        """ETAP 1 pkt 4: okresowy flush bufora wierszy co 5 s (wcześniej bufor był
-        wysyłany tylko przy 50 wierszach albo przy synchronizacji/zamknięciu).
-        Niewysłane wiersze trafiają JEDEN RAZ do offline_logs (zapis force=True),
-        dzięki czemu nie są wysyłane podwójnie (ETAP 1 pkt 6)."""
+        """Okresowy flush; niewysłane bufory pozostają trwałe i wracają do arkusza."""
         if getattr(self, "closing", False):
             return
         try:
-            unsent = self.gw.flush_batches()
-            if unsent:
-                with _DB_LOCK:
-                    self.db.setdefault("offline_logs", []).extend(unsent)
-                    save_local_db(self.db, force=True)
+            self._handle_unsent_buffers(self.gw.flush_batches())
         except Exception as e:
             self.log_error(f"Okresowy flush buforów: {e}")
         timer = threading.Timer(5.0, self._batch_flush_loop)
@@ -3803,6 +3959,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         for op in self.db.get("offline_queue", []):
             op_type = op.get("type")
             code = norm_code(op.get("code", ""))
+            if op_type == "PART_APPEND":
+                row = op.get("row") or []
+                if code and row and code not in self.products_db:
+                    self.products_db[code] = {
+                        "name": str(row[1]) if len(row) > 1 else "",
+                        "stocks": {
+                            wh: self.get_safe_int(row[meta["col_idx"]])
+                            for wh, meta in WAREHOUSES.items()
+                            if len(row) > meta["col_idx"]
+                        },
+                        "locations": self._parse_locations(str(row[8]) if len(row) > 8 else ""),
+                        "row_index": -1,
+                        "cost": self.get_safe_float(row[10]) if len(row) > 10 else 0.0,
+                        "net": self.get_safe_float(row[11]) if len(row) > 11 else 0.0,
+                        "gross": self.get_safe_float(row[12]) if len(row) > 12 else 0.0,
+                        "alts": [], "zamiennik": norm_code(row[9]) if len(row) > 9 else "",
+                    }
+                    self.parts_list.append(f"{row[0]} | {self.products_db[code]['name']}")
+                continue
             info = self.products_db.get(code)
             if not info:
                 continue
@@ -3832,14 +4007,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return
         try:
             if self.is_online:
-                had_pending = len(self.db.get("offline_queue", [])) > 0
                 self.sync_offline_data()
-                left = len(self.db.get("offline_queue", []))
-                if had_pending and left == 0:
-                    self._ui_after(0, lambda: self.show_toast(
-                        "Zsynchronizowano", "Wszystkie oczekujące operacje zostały zapisane w chmurze.", "success"))
                 self.start_refresh_data(quiet=True)
-                self._update_offline_queue_label()
+                self._ui_after(0, self._update_offline_queue_label)
         except Exception as e:
             self.log_error(f"Cykl synchronizacji/odświeżania: {e}")
         timer = threading.Timer(20.0, self._sync_refresh_loop)
@@ -3941,19 +4111,22 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def start_refresh_data(self, quiet: bool = False):
         if getattr(self, "_refresh_in_progress", False):
             if not quiet:
-                self.update_status("Odświeżanie już trwa — poczekaj na zakończenie.")
+                self._ui_after(0, lambda: self.update_status("Odświeżanie już trwa — poczekaj na zakończenie."))
             return
         self._refresh_in_progress = True
         if not quiet:
-            self.update_status("Pobieranie danych z Google Sheets...")
-            self.lbl_cloud_status.config(text="Synchronizacja z Google Sheets...", bootstyle="warning")
-            if hasattr(self, "btn_refresh_wyd"):
-                self.btn_refresh_wyd.config(state=tk.DISABLED)
-            if hasattr(self, "btn_refresh_prz"):
-                self.btn_refresh_prz.config(state=tk.DISABLED)
+            def _set_busy():
+                self.update_status("Pobieranie danych z Google Sheets...")
+                self.lbl_cloud_status.config(text="Synchronizacja z Google Sheets...", bootstyle="warning")
+                if hasattr(self, "btn_refresh_wyd"):
+                    self.btn_refresh_wyd.config(state=tk.DISABLED)
+                if hasattr(self, "btn_refresh_prz"):
+                    self.btn_refresh_prz.config(state=tk.DISABLED)
+            self._ui_after(0, _set_busy)
+
         def _refresh_worker():
             try:
-                self.refresh_data_thread()
+                self.refresh_data_thread(background=quiet)
             finally:
                 self._refresh_in_progress = False
 
@@ -4360,17 +4533,44 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return "CHECK", {"positions": details}
         return "WAITING", {"positions": details}
 
-    def refresh_data_thread(self):
+    def refresh_data_thread(self, background: bool = False):
         if not self.is_online:
             self._ui_after(0, lambda: self.update_status("Tryb offline - odświeżanie z pamięci lokalnej"))
             self._ui_after(0, self.update_gui_after_refresh)
             return
 
         try:
-            self.arkusz1_data = self.gw.get_all_values(self.ws_arkusz1)
-            stok_wym_data = self.gw.get_all_values(self.ws_stok_wym)
-            self.demobil_stock = self._load_demobil_stock()
-            self.refresh_demobil_returns()
+            previous_signature = getattr(self, "_last_refresh_signature", None)
+            now = time.time()
+            aux_due = not background or now - getattr(self, "_aux_read_at", 0) >= 300
+            demobil_due = not background or now - getattr(self, "_demobil_read_at", 0) >= 300
+            main_sheets = [self.ws_arkusz1, self.ws_stok_wym]
+            if aux_due:
+                main_sheets.extend([
+                    self.ws_historia, self.ws_log_data, self.ws_wydania, self.ws_przyjecia,
+                ])
+            rows_by_title = self.gw.get_all_values_batch(self.spreadsheet, main_sheets)
+            self.arkusz1_data = rows_by_title.get(self.ws_arkusz1.title, [])
+            stok_wym_data = rows_by_title.get(self.ws_stok_wym.title, [])
+            if aux_due:
+                self._aux_rows = {
+                    title: rows_by_title.get(title, [])
+                    for title in (
+                        getattr(self.ws_historia, "title", None),
+                        getattr(self.ws_log_data, "title", None),
+                        getattr(self.ws_wydania, "title", None),
+                        getattr(self.ws_przyjecia, "title", None),
+                    )
+                    if title
+                }
+                self._aux_read_at = now
+                if self.ws_historia:
+                    self._historia_rows_cache = rows_by_title.get(self.ws_historia.title, [])[1:]
+                    self._historia_rows_time = now
+            if demobil_due:
+                self.demobil_stock = self._load_demobil_stock()
+                self.refresh_demobil_returns()
+                self._demobil_read_at = now
 
             self.parts_list = []
             new_products_db = {}
@@ -4479,16 +4679,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.db["stock_limits"] = self.stock_limits
             save_local_db(self.db)
 
-            self.activity_feed_items = self._fetch_recent_activity_feed_gspread()
-
+            if aux_due:
+                self.activity_feed_items = self._fetch_recent_activity_feed_gspread(self._aux_rows)
+            signature = (
+                self.arkusz1_data,
+                stok_wym_data,
+                self.db.get("offline_queue", []),
+                self._aux_read_at if aux_due else getattr(self, "_aux_read_at", 0),
+                self._demobil_read_at if demobil_due else getattr(self, "_demobil_read_at", 0),
+            )
+            changed = signature != previous_signature
+            self._last_refresh_signature = signature
             self._ui_after(0, self._update_offline_queue_label)
-            self._ui_after(0, self.update_gui_after_refresh)
+            self._ui_after(0, lambda: self._finish_refresh_ui(changed))
         except Exception as e:
             self.log_error(f"Blad pobierania danych z Google Sheets: {e}")
             self._ui_after(0, lambda: self._set_connection_status("error"))
             self._ui_after(0, lambda e=e: self.update_status(f"Błąd pobierania danych: {e}"))
 
-    def _fetch_recent_activity_feed_gspread(self) -> list:
+    def _fetch_recent_activity_feed_gspread(self, rows_by_title=None) -> list:
         items = []
         try:
             for ws_obj, tab, op_label in [
@@ -4499,8 +4708,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             ]:
                 if not ws_obj:
                     continue
-                with self.gsheets_lock:
-                    rows = self.gw.get_all_values(ws_obj)[1:]
+                if rows_by_title is None:
+                    with self.gsheets_lock:
+                        rows = self.gw.get_all_values(ws_obj)[1:]
+                else:
+                    rows = rows_by_title.get(ws_obj.title, [])[1:]
                 for r in rows[-20:]:
                     if not r:
                         continue
@@ -4529,7 +4741,32 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             pass
         return items[:30]
 
+    def _finish_refresh_ui(self, rebuilt: bool):
+        if rebuilt:
+            self.update_gui_after_refresh()
+            return
+        if hasattr(self, "btn_refresh_wyd"):
+            self.btn_refresh_wyd.config(state=tk.NORMAL)
+        if hasattr(self, "btn_refresh_prz"):
+            self.btn_refresh_prz.config(state=tk.NORMAL)
+        if self.is_online:
+            self.lbl_cloud_status.config(
+                text=f"Google Sheets: Połączono ({len(self.products_db)} poz.)", bootstyle="success"
+            )
+            self.update_status("Dane zaktualizowane i gotowe")
+
     def update_gui_after_refresh(self):
+        selections = []
+        for value in list(self.__dict__.values()):
+            if not (hasattr(value, "selection") and hasattr(value, "get_children")):
+                continue
+            try:
+                selected = value.selection()
+            except Exception:
+                continue
+            if selected:
+                selections.append((value, selected))
+
         self.search_combo_wyd['values'] = self.parts_list
         self.search_combo_prz['values'] = self.parts_list
         if hasattr(self, "pricer_barcode_combo"):
@@ -4555,6 +4792,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 text=f"Google Sheets: Połączono ({len(self.products_db)} poz.)", bootstyle="success"
             )
             self.update_status("Dane zaktualizowane i gotowe")
+
+        for tree, selected in selections:
+            try:
+                existing = set(tree.get_children())
+                restored = [iid for iid in selected if iid in existing]
+                if restored:
+                    tree.selection_set(restored)
+            except Exception:
+                pass
 
     # =========================================================================
     # ZAKŁADKA 1: DASHBOARD & ACTIVITY FEED & REMANENT QUICK START & RAPORT EMAIL
@@ -6838,8 +7084,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         col_idx = WAREHOUSES[mag_name]["sheet_col"]
         issue_row = [doc_id, now_str, raw_code, part_info["name"], mag_name, qty]
 
-        expected_before = part_info["stocks"].get(mag_name, 0)
-        part_info["stocks"][mag_name] = expected_before + qty
+        stocks_before = dict(part_info.get("stocks", {}))
+        expected_before = stocks_before.get(mag_name, 0)
+        part_info.setdefault("stocks", {})[mag_name] = expected_before + qty
 
         op = {
             "type": "PRZYJECIE",
@@ -6851,8 +7098,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "issue_data": issue_row,
             "stanowisko": self.get_operator_signature(),
             "expected": expected_before,
+            "stocks_before": stocks_before,
         }
-        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": dict(part_info["stocks"]), "code": clean_code})
+        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": dict(stocks_before), "code": clean_code})
 
         # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle;
         # „Przyjęcie zapisane” dopiero po potwierdzeniu z chmury.
@@ -7795,6 +8043,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.inventory_mode, f"Wyrywkowy ({self.cycle_filter_text})")
         self.session_title = f"Remanent {mode_lbl} [{', '.join(WAREHOUSES[w]['short'] for w in selected)}]"
         self.warehouse_scans = {wh: {} for wh in selected}
+        self.remanent_baseline = {
+            code: dict(info.get("stocks", {}))
+            for code, info in self.products_db.items()
+        }
         self.all_scans_log = []
         self.accumulated_time = 0.0
         self.start_time = time.time()
@@ -7861,18 +8113,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "stanowisko": self.get_operator_signature(),
             }
 
-            def _cloud_append():
-                try:
-                    with self.gsheets_lock:
-                        self.gw.queue_row(self.ws_arkusz1, list(new_row))
-                except Exception as e:
-                    self._queue_offline(part_op)
-                    self.log_error(f"Nowa część ze skanu -> kolejka offline: {e}")
-
-            if self.is_online and self.ws_arkusz1:
-                threading.Thread(target=_cloud_append, daemon=True).start()
-            else:
-                self._queue_offline(part_op)
+            self._run_cloud_op(
+                part_op,
+                self._apply_cloud_part_append,
+                on_error=lambda e: self.log_error(
+                    f"Nowa część ze skanu {clean_code}: {e or 'tryb offline'} — operacja w kolejce"
+                ),
+            )
 
         try:
             import winsound
@@ -8168,6 +8415,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "mode": self.inventory_mode,
             "filter": self.cycle_filter_text,
             "scans": self.warehouse_scans,
+            "baseline": self.remanent_baseline,
             "log": self.all_scans_log,
         }
         save_local_db(self.db)
@@ -8199,6 +8447,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.inventory_mode = sess.get("mode", "full")
         self.cycle_filter_text = sess.get("filter", "")
         self.warehouse_scans = sess.get("scans", {})
+        self.remanent_baseline = sess.get("baseline") or {
+            code: dict(info.get("stocks", {}))
+            for code, info in self.products_db.items()
+        }
         self.all_scans_log = sess.get("log", [])
         self.accumulated_time = float(sess.get("elapsed_sec", 0))
         self.start_time = time.time()
@@ -8286,94 +8538,63 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 return
 
             _rem_warehouses = [w for w in self.selected_warehouses if w]
-            _rem_scans = {wh: dict(sc) for wh, sc in self.warehouse_scans.items()}
-            _rem_scans = {wh: {norm_code(c): q for c, q in sc.items()} for wh, sc in _rem_scans.items()}
-            _rem_products = {c: {**v, "stocks": dict(v.get("stocks", {}))} for c, v in self.products_db.items()}
+            _rem_scans = {
+                wh: {norm_code(c): q for c, q in sc.items()}
+                for wh, sc in self.warehouse_scans.items()
+            }
             _rem_session_id = self.session_id
             _rem_mode = self.inventory_mode
-
+            _rem_baseline = getattr(self, "remanent_baseline", {}) or {
+                code: dict(info.get("stocks", {}))
+                for code, info in self.products_db.items()
+            }
+            _rem_elapsed = int(self.accumulated_time)
+            _rem_started = (
+                datetime.now() - timedelta(seconds=_rem_elapsed)
+            ).strftime("%Y-%m-%d %H:%M") if _rem_elapsed else datetime.now().strftime("%Y-%m-%d %H:%M")
+            _rem_diff_value = sum(
+                abs(d[5]) * float(self.products_db.get(d[0], {}).get("cost", 0.0) or 0.0)
+                for d in diffs
+            )
             rem_op = {
                 "type": "REMANENT",
                 "session_id": _rem_session_id,
                 "warehouses": list(_rem_warehouses),
                 "mode": _rem_mode,
                 "scans": {wh: dict(sc) for wh, sc in _rem_scans.items()},
+                "baseline": _rem_baseline,
+                "diffs": diffs,
+                "title": self.session_title,
+                "started": _rem_started,
+                "elapsed": _rem_elapsed,
+                "diff_value": _rem_diff_value,
                 "stanowisko": self.get_operator_signature(),
             }
-            # ETAP 1 pkt 5: operacja remanentu trafia do trwałej kolejki PRZED wysłaniem;
-            # znika z niej dopiero po potwierdzeniu zapisu w chmurze.
-            self._queue_op_id(rem_op)
-            self._queue_offline(rem_op)
+            try:
+                self._backup_arkusz1_csv("remanent")
+            except Exception as e:
+                self.log_error(f"Kopia przed remanentem: {e}")
 
-            def _cloud_remanent():
-                if not self._sync_lock.acquire(blocking=False):
-                    # Trwająca synchronizacja kolejki obsłuży rem_op.
-                    # ETAP 1 pkt 2: sesję i blokadę zamykamy lokalnie niezależnie.
-                    self._ui_after(0, self._finalize_remanent_session)
-                    self._ui_after(0, lambda: self.show_toast(
-                        "Remanent", "Sesja zakończona lokalnie; korekty zostaną wysłane przez trwającą synchronizację.", "warning"))
-                    return
-                try:
-                    self._backup_arkusz1_csv("remanent")
-                    warehouses = _rem_warehouses
-                    scans = _rem_scans
-                    with self.gsheets_lock:
-                        rows = self.gw.get_all_values(self.ws_arkusz1)
-                    batch_data = []
-                    changed_pairs = []
-                    corrected = 0
-                    diff_value = 0.0
-                    for i, r in enumerate(rows[1:], start=2):
-                        code = norm_code(r[0]) if r else ""
-                        if not code:
-                            continue
-                        info = _rem_products.get(code)
-                        for wh in warehouses:
-                            col = WAREHOUSES[wh]["sheet_col"]
-                            cloud_val = self.get_safe_int(r[col - 1]) if len(r) >= col else 0
-                            if code in scans.get(wh, {}):
-                                new_val = self.get_safe_int(scans[wh][code])
-                            elif _rem_mode != "cycle":
-                                new_val = 0
-                            else:
-                                continue
-                            if new_val == cloud_val:
-                                continue
-                            batch_data.append({
-                                "range": f"{self.gspread_a1(col, i)}:{self.gspread_a1(col, i)}",
-                                "values": [[new_val]],
-                            })
-                            if info is not None:
-                                changed_pairs.append((code, wh, new_val))
-                            corrected += 1
-                            cost = float(info.get("cost", 0.0) or 0.0) if info else 0.0
-                            diff_value += abs(new_val - cloud_val) * cost
-                            with self.gsheets_lock:
-                                self.gw.queue_row(self.ws_log_data, [
-                                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                    "KOREKTA_REMANENTOWA",
-                                    f"{code} | {info.get('name', '') if info else ''} | {wh}: {cloud_val} -> {new_val} (różnica {new_val - cloud_val:+d})",
-                                ])
-                    if batch_data:
-                        self.gw.update_ranges(self.ws_arkusz1, batch_data, value_input_option="USER_ENTERED")
-                    self.record_historia_operacji("REMANENT", _rem_session_id, "BATCH", f"Zaktualizowano {corrected} korekt ({len(warehouses)} magazyny)", ", ".join(warehouses), "-", "OK")
-                    self._write_remanent_history_row(diffs, corrected, diff_value, session_id=_rem_session_id, mode=_rem_mode, warehouses=", ".join(warehouses))
-                    # Sukces chmury = potwierdzenie: usunięcie z kolejki.
-                    # ETAP 1 pkt 2: finalizacja sesji NAWET przy braku różnic (pusta lista par).
-                    self._dequeue_op(rem_op["op_id"])
-                    self._ui_after(0, lambda: self._apply_remanent_local_updates(changed_pairs))
-                except Exception as e:
-                    rem_op["error"] = str(e)
-                    with _DB_LOCK:
-                        save_local_db(self.db, force=True)
-                    self.log_error(f"Remanent -> zostaje w kolejce offline: {e}")
-                    # ETAP 1 pkt 2: sesja i blokada zamykane lokalnie NAWET przy błędzie chmury.
-                    self._ui_after(0, self._finalize_remanent_session)
-                    self._ui_after(0, lambda: self.show_toast(
-                        "Remanent", "Sesja zakończona lokalnie; korekty stanów czekają w kolejce synchronizacji.", "warning"))
-                finally:
-                    self._sync_lock.release()
-            threading.Thread(target=_cloud_remanent, daemon=True).start()
+            def _remanent_success():
+                self._apply_remanent_local_updates(rem_op.get("changed_pairs", []))
+                self.show_toast("Remanent zapisany", "Stany i historia remanentu zostały zapisane.", "success")
+
+            def _remanent_pending(e=None):
+                self._finalize_remanent_session()
+                self.show_toast(
+                    "Remanent oczekuje",
+                    "Sesja zakończona lokalnie; operacja i historia czekają w kolejce.",
+                    "warning",
+                )
+
+            self._run_cloud_op(
+                rem_op,
+                self._apply_cloud_remanent,
+                on_success=_remanent_success,
+                on_conflict=_remanent_pending,
+                on_error=_remanent_pending,
+            )
+
         else:
             # ETAP 1 pkt 2: „NIE” = zakończ sesję lokalnie bez zmiany stanów
             # (zdjęcie blokady i status FINISHED — wcześniej ten scenariusz nic nie robił).
@@ -9668,19 +9889,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception as e:
             self.log_error(f"on_close: zapis sesji: {e}")
         try:
-            unsent = self.gw.flush_batches()
-            if unsent:
-                with _DB_LOCK:
-                    self.db.setdefault("offline_logs", []).extend(unsent)
-                self.log_error(f"on_close: {len(unsent)} niewysłanych wierszy bufora przeniesiono do offline_logs")
+            self._handle_unsent_buffers(self.gw.flush_batches())
         except Exception as e:
             self.log_error(f"on_close: flush buforów: {e}")
         try:
-            self._sync_lock.acquire(timeout=3)
-            try:
-                self.gw.flush_batches()
-            except Exception:
-                pass
+            if self._sync_lock.acquire(timeout=3):
+                try:
+                    self._handle_unsent_buffers(self.gw.flush_batches())
+                finally:
+                    self._sync_lock.release()
         except Exception:
             pass
         try:
@@ -9722,6 +9939,36 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         op = entry.get("op", {})
         code = entry.get("code", "")
         local = entry.get("local")
+
+        doc_id = ""
+        if op.get("issue_data"):
+            doc_id = str(op["issue_data"][0])
+        elif op.get("doc_id"):
+            doc_id = str(op["doc_id"])
+        op_id = op.get("op_id")
+        queued = None
+        for q in self.db.get("offline_queue", []):
+            q_doc = str((q.get("issue_data") or [q.get("doc_id", "")])[0]) if (q.get("issue_data") or q.get("doc_id")) else ""
+            same_id = bool(op_id and q.get("op_id") == op_id)
+            same_doc = bool(doc_id and q.get("type") == op.get("type") and q_doc == doc_id)
+            if same_id or same_doc:
+                queued = q
+                break
+        if queued is not None:
+            queued["_cancelled"] = True
+            with _DB_LOCK:
+                self.db["offline_queue"] = [q for q in self.db.get("offline_queue", []) if q is not queued]
+                save_local_db(self.db, force=True)
+            if local is not None and code in self.products_db:
+                self.products_db[code]["stocks"] = dict(local)
+            self.show_toast(
+                "Cofnięto",
+                "Operacja była w kolejce — usunięto ją; chmura nie została zmieniona.",
+                "info",
+            )
+            self.refresh_stan_magazynowy()
+            return
+
         if etype == "WYDANIE":
             issue_data = op.get("issue_data") or []
             pv_val = op.get("pv") or (issue_data[4] if len(issue_data) > 4 else "")
@@ -9870,6 +10117,21 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             raise
         return False
 
+    def _cloud_op_marker(self, op: dict) -> str:
+        return "OP_ID_" + self._queue_op_id(op)
+
+    def _sheet_has_cloud_op(self, op: dict) -> bool:
+        if not self.ws_ustawienia:
+            return False
+        marker = self._cloud_op_marker(op)
+        rows = self.gw.get_all_values(self.ws_ustawienia)
+        return any(r and str(r[0]).strip() == marker for r in rows[1:])
+
+    def _mark_cloud_op(self, op: dict, op_type: str):
+        if not self.ws_ustawienia:
+            raise RuntimeError("Arkusz USTAWIENIA jest niedostępny — nie można zapisać op_id")
+        self.gw.append_row(self.ws_ustawienia, [self._cloud_op_marker(op), "DONE", op_type])
+
     def _save_cloud_progress(self, op: dict):
         """Zapisuje flagi postępu operacji chmurowej (op["_cloud"]). Op jest
         współdzielonym obiektem z kolejki offline, więc mutacja + zapis lokalny
@@ -9921,7 +10183,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 flags["doc"] = True
                 self._save_cloud_progress(op)
                 d = issue_data
-                self.record_historia_operacji("WYDANIE", d[0], d[2], d[3], op.get("mag_name", ""), f"-{qty}", new_stock_str)
+                if not op.get("history_recorded"):
+                    self.record_historia_operacji("WYDANIE", d[0], d[2], d[3], op.get("mag_name", ""), f"-{qty}", new_stock_str)
         return True
 
     def _apply_cloud_receipt(self, op: dict) -> bool:
@@ -9958,7 +10221,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 flags["doc"] = True
                 self._save_cloud_progress(op)
                 d = issue_data
-                self.record_historia_operacji("PRZYJĘCIE", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", str(new_val))
+                if not op.get("history_recorded"):
+                    self.record_historia_operacji("PRZYJĘCIE", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", str(new_val))
         return True
 
     def _apply_cloud_return(self, op: dict) -> bool:
@@ -9992,27 +10256,61 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 flags["doc"] = True
                 self._save_cloud_progress(op)
                 d = ret_data
-                self.record_historia_operacji("ZWROT", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", "-")
+                if not op.get("history_recorded"):
+                    self.record_historia_operacji("ZWROT", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", "-")
         return True
 
     def _apply_cloud_transfer(self, op: dict) -> bool:
         with self.gsheets_lock:
-            code = op.get("code", "")
-            # strict=True: błąd sieci rzuca wyjątek (operacja zostaje w kolejce),
-            # a brak części w Arkusz1 jest błędem — NIGDY sukcesem bez zapisu.
-            row_idx = self._find_row_by_code(code, strict=True) if code else op.get("row_idx", -1)
-            if row_idx <= 0:
-                raise RuntimeError(f"Nie znaleziono części '{code}' w Arkusz1 — przesunięcie nie wykonane.")
-            col_from, col_to, qty = op.get("col_from"), op.get("col_to"), op.get("qty", 0)
-            if col_from and col_to:
+            if not self.ws_ustawienia:
+                raise RuntimeError("USTAWIENIA: brak trwałego rejestru op_id")
+            op_id = self._queue_op_id(op)
+            flags = op.setdefault("_cloud", {})
+            already = flags.get("done") or self._sheet_has_cloud_op(op)
+            if already:
+                flags["stock"] = True
+                flags["history"] = True
+            if op.get("history_recorded"):
+                flags["history"] = True
+            if not already:
+                code = norm_code(op.get("code", ""))
+                row_idx = self._find_row_by_code(code, strict=True) if code else op.get("row_idx", -1)
+                if row_idx <= 0:
+                    raise RuntimeError(f"Nie znaleziono części '{code}' w Arkusz1 — przesunięcie nie wykonane.")
+                col_from, col_to, qty = op.get("col_from"), op.get("col_to"), op.get("qty", 0)
+                if not col_from or not col_to or col_from == col_to:
+                    raise RuntimeError("Przesunięcie wymaga dwóch różnych magazynów")
                 cf = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_from).value)
                 ct = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_to).value)
                 if op.get("expected") is not None and (cf + ct) != op["expected"]:
                     self._record_conflict(op, op["expected"], cf + ct)
-                self.gw.update_cell(self.ws_arkusz1, row_idx, col_from, cf - qty)
-                self.gw.update_cell(self.ws_arkusz1, row_idx, col_to, ct + qty)
+                if cf - qty < 0:
+                    self._record_conflict(op, op.get("expected"), f"za mało towaru: {cf} < {qty}")
+                batch_data = [
+                    {
+                        "range": f"{self.gspread_a1(col_from, row_idx)}:{self.gspread_a1(col_from, row_idx)}",
+                        "values": [[cf - qty]],
+                    },
+                    {
+                        "range": f"{self.gspread_a1(col_to, row_idx)}:{self.gspread_a1(col_to, row_idx)}",
+                        "values": [[ct + qty]],
+                    },
+                ]
+                self.gw.update_ranges(self.ws_arkusz1, batch_data, value_input_option="USER_ENTERED")
                 op["row_idx"] = row_idx
-            self.record_historia_operacji("PRZESUNIĘCIE", op.get("doc_id", "-"), op.get("code", ""), op.get("name", ""), f"{op.get('from_wh')} -> {op.get('to_wh')}", str(qty), "-")
+                flags["stock"] = True
+                self._save_cloud_progress(op)
+            if not flags.get("history"):
+                self.record_historia_operacji(
+                    "PRZESUNIĘCIE", op.get("doc_id", op_id), op.get("code", ""), op.get("name", ""),
+                    f"{op.get('from_wh')} -> {op.get('to_wh')}", str(op.get("qty", 0)), "-",
+                )
+                flags["history"] = True
+                self._save_cloud_progress(op)
+            if not already:
+                self._mark_cloud_op(op, "PRZESUNIECIE")
+            flags["done"] = True
+            self._save_cloud_progress(op)
         return True
 
     def _apply_cloud_cell_update(self, op: dict) -> bool:
@@ -10063,59 +10361,138 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             save_local_db(self.db)
 
     def _apply_cloud_remanent(self, op: dict) -> bool:
-        """Remanent offline: aktualizuje TYLKO kolumny wybranych magazynów i to na
-        podstawie ŚWIEŻYCH danych z chmury (pozycje do wyzerowania wyznaczane tuż
-        przed zapisem, nie z cache products_db z chwili skanowania)."""
+        """Stosuje zapisany plan różnic; retry nie powtarza delty ani nie nadpisuje ruchu."""
         with self.gsheets_lock:
-            scans = op.get("scans", {})
-            scans = {wh: {norm_code(c): q for c, q in sc.items()} for wh, sc in scans.items()}
-            mode = op.get("mode", "full")
-            warehouses = [w for w in op.get("warehouses", []) if w]
-            try:
+            flags = op.setdefault("_cloud", {})
+            if flags.get("stock"):
+                changed_pairs = op.get("changed_pairs", [])
+                changed = len(changed_pairs)
+                skipped = int(op.get("skipped", 0) or 0)
+            else:
+                scans = {
+                    wh: {norm_code(c): q for c, q in sc.items()}
+                    for wh, sc in (op.get("scans") or {}).items()
+                }
+                baseline = op.get("baseline") or {}
+                mode = op.get("mode", "full")
+                warehouses = [w for w in op.get("warehouses", []) if w]
                 rows = self.gw.get_all_values(self.ws_arkusz1)
-            except Exception as e:
-                raise RuntimeError(f"Nie udalo sie pobrac swiezych danych Arkusz1: {e}")
-            batch_data = []
-            log_rows = []
-            changed = 0
-            for i, r in enumerate(rows[1:], start=2):
-                code = norm_code(r[0]) if r else ""
-                if not code:
-                    continue
-                scan_q = {}
-                for wh in warehouses:
-                    if code in scans.get(wh, {}):
-                        scan_q[wh] = scans[wh][code]
-                zero_wh = []
-                if mode != "cycle":
-                    for wh in warehouses:
-                        if wh in scan_q:
+                plans = flags.get("planned") or []
+                if not plans:
+                    for i, r in enumerate(rows[1:], start=2):
+                        code = norm_code(r[0]) if r else ""
+                        if not code:
                             continue
-                        col = WAREHOUSES[wh]["sheet_col"]
-                        cur_val = self.get_safe_int(r[col - 1]) if len(r) >= col else 0
-                        if cur_val != 0:
-                            zero_wh.append(wh)
-                for wh, q in scan_q.items():
-                    col = WAREHOUSES[wh]["sheet_col"]
-                    cur_val = self.get_safe_int(r[col - 1]) if len(r) >= col else 0
-                    if cur_val != q:
-                        batch_data.append({"range": f"{self.gspread_a1(col, i)}:{self.gspread_a1(col, i)}", "values": [[q]]})
-                        changed += 1
-                        log_rows.append(f"{code} | {wh}: {cur_val} -> {q}")
-                for wh in zero_wh:
-                    col = WAREHOUSES[wh]["sheet_col"]
-                    batch_data.append({"range": f"{self.gspread_a1(col, i)}:{self.gspread_a1(col, i)}", "values": [[0]]})
-                    changed += 1
-                    log_rows.append(f"{code} | {wh}: -> 0 (niezeskanowane)")
-            if batch_data:
-                self.gw.update_ranges(self.ws_arkusz1, batch_data, value_input_option="USER_ENTERED")
-            for lr in log_rows:
-                self.gw.queue_row(self.ws_log_data, [
+                        for wh in warehouses:
+                            col = WAREHOUSES[wh]["sheet_col"]
+                            cur_val = self.get_safe_int(r[col - 1]) if len(r) >= col else 0
+                            base_val = self.get_safe_int(
+                                (baseline.get(code, {}) or {}).get(wh, cur_val)
+                            )
+                            plan = {
+                                "row": i, "col": col, "code": code, "wh": wh,
+                                "before": cur_val, "after": cur_val, "skip": False,
+                            }
+                            if code in scans.get(wh, {}):
+                                scan_q = self.get_safe_int(scans[wh][code])
+                                new_val = cur_val + (scan_q - base_val)
+                                if new_val < 0:
+                                    self._record_conflict(op, base_val, f"remanent dałby stan {new_val} dla {code}/{wh}")
+                                if new_val != cur_val:
+                                    plan["after"] = new_val
+                                    plans.append(plan)
+                            elif mode != "cycle":
+                                if cur_val != base_val:
+                                    plan["skip"] = True
+                                    plans.append(plan)
+                                elif cur_val != 0:
+                                    plan["after"] = 0
+                                    plans.append(plan)
+                    flags["planned"] = plans
+                    self._save_cloud_progress(op)
+
+                batch_data = []
+                changed_pairs = []
+                log_rows = []
+                skipped = 0
+                for plan in plans:
+                    r = rows[plan["row"] - 1]
+                    cur_val = self.get_safe_int(r[plan["col"] - 1]) if len(r) >= plan["col"] else 0
+                    if plan.get("skip"):
+                        skipped += 1
+                        log_rows.append([
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "KOREKTA_REMANENTOWA",
+                            f"{plan['code']} | {plan['wh']}: pominięto — ruch po skanowaniu ({plan['before']} -> {cur_val})",
+                        ])
+                        continue
+                    if cur_val == plan["after"]:
+                        changed_pairs.append((plan["code"], plan["wh"], plan["after"]))
+                        continue
+                    if cur_val != plan["before"]:
+                        skipped += 1
+                        log_rows.append([
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "KOREKTA_REMANENTOWA",
+                            f"{plan['code']} | {plan['wh']}: pominięto — zmiana między próbami ({plan['before']} -> {cur_val})",
+                        ])
+                        continue
+                    batch_data.append({
+                        "range": f"{self.gspread_a1(plan['col'], plan['row'])}:{self.gspread_a1(plan['col'], plan['row'])}",
+                        "values": [[plan["after"]]],
+                    })
+                    changed_pairs.append((plan["code"], plan["wh"], plan["after"]))
+                    log_rows.append([
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "KOREKTA_REMANENTOWA",
+                        f"{plan['code']} | {plan['wh']}: {cur_val} -> {plan['after']} (remanent; baza {plan['before']})",
+                    ])
+                if batch_data:
+                    self.gw.update_ranges(self.ws_arkusz1, batch_data, value_input_option="USER_ENTERED")
+                if log_rows and getattr(self, "ws_log_data", None):
+                    self.gw.append_rows(self.ws_log_data, log_rows)
+                op["changed_pairs"] = changed_pairs
+                op["skipped"] = skipped
+                changed = len(changed_pairs)
+                flags["stock"] = True
+                self._save_cloud_progress(op)
+
+            if not flags.get("history"):
+                history_row = op.get("history_row") or [
                     datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "KOREKTA_REMANENTOWA",
-                    f"{lr} | sesja offline {op.get('session_id', '')}",
-                ])
-            self.record_historia_operacji("REMANENT", op.get("session_id", "-"), "BATCH", f"Offline: {changed} korekt", ", ".join(warehouses), "-", "OK")
+                    "REMANENT",
+                    op.get("session_id", "-"),
+                    "BATCH",
+                    f"Remanent: {changed} korekt, {skipped} pominiętych",
+                    ", ".join(op.get("warehouses", [])),
+                    "-",
+                    "OK",
+                    op.get("stanowisko", self.get_operator_signature()),
+                ]
+                if getattr(self, "ws_historia", None):
+                    self.gw.append_row(self.ws_historia, history_row)
+                    sqlite_insert_history(history_row)
+                    flags["history"] = True
+                    self._save_cloud_progress(op)
+            if not flags.get("remanent_history") and getattr(self, "ws_hist_rem", None):
+                rem_history_row = op.get("rem_history_row") or [
+                    op.get("session_id", "-"),
+                    op.get("title", "Sesja remanentu"),
+                    op.get("started", ""),
+                    datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    int(op.get("elapsed", 0) or 0),
+                    op.get("mode", "full"),
+                    ", ".join(op.get("warehouses", [])),
+                    len(op.get("diffs", [])),
+                    changed,
+                    f"{float(op.get('diff_value', 0) or 0):.2f}",
+                    "ZAKOŃCZONA",
+                    op.get("stanowisko", self.get_operator_signature()),
+                ]
+                self.gw.append_row(self.ws_hist_rem, rem_history_row)
+                flags["remanent_history"] = True
+                self._save_cloud_progress(op)
+            op["changed_pairs"] = changed_pairs
         return True
 
     def _apply_cloud_part_update(self, op: dict) -> bool:
@@ -10821,6 +11198,40 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception:
             self._drain_ui_job = None
 
+    def _worksheet_by_title(self, title: str):
+        for name in (
+            "ws_arkusz1", "ws_stok_wym", "ws_historia", "ws_log_data", "ws_wydania",
+            "ws_przyjecia", "ws_zwroty", "ws_rezerwacje", "ws_wyceny", "ws_hist_wyc",
+            "ws_ustawienia", "ws_hist_rem", "ws_cofniecia", "ws_akcje", "ws_zamowienia",
+            "ws_naprawy", "ws_uzytkownicy", "ws_dziennik_upr",
+        ):
+            ws = getattr(self, name, None)
+            if ws is not None and getattr(ws, "title", None) == title:
+                return ws
+        if self.spreadsheet is not None:
+            try:
+                return self.gw.retry(self.spreadsheet.worksheet, title)
+            except Exception:
+                return None
+        return None
+
+    def _handle_unsent_buffers(self, unsent):
+        if not unsent:
+            return
+        log_title = getattr(self.ws_log_data, "title", None)
+        with self.gw._batch_lock:
+            with _DB_LOCK:
+                for buf in unsent:
+                    if buf.get("sheet") != log_title:
+                        continue
+                    self.db.setdefault("offline_logs", []).extend(
+                        [list(row) for row in buf.get("rows", [])]
+                    )
+                    current = self.gw._buffers.get(buf.get("id"))
+                    if current is not None:
+                        self.gw._remove_buffer_locked(current)
+                save_local_db(self.db, force=True)
+
     def _queue_offline(self, op: dict):
         """Thread-safe dopisanie operacji do kolejki offline (mutacja + natychmiastowy
         zapis na dysk force=True — throttle save_local_db nie może pominąć zapisu
@@ -10855,137 +11266,162 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return self._as_client() is not None
 
     def _apply_cloud_via_apps_script(self, op: dict) -> bool:
-        """ETAP 2: wysyłka DELTY do jednolitego punktu zapisu Google Apps Script.
-        Serwer pod LockService stosuje zmianę atomowo i odrzuca tylko przy braku
-        towaru lub ujemnym stanie po zmianie; op_id chroni przed podwójnym zapisem.
-        Odrzucenie (BRAK_CZESCI / ZA_MALY_STAN) kieruje operację do konfliktów;
-        błąd sieci zostawia operację w kolejce do ponowienia."""
+        """Wysyła deltę, dokument i jeden wpis historii do Apps Script."""
         client = self._as_client()
         if client is None:
             raise RuntimeError("Apps Script nie skonfigurowany")
         op_type = op.get("type")
+        op_id = self._queue_op_id(op)
         qty = self.get_safe_int(op.get("qty", 0))
         code = norm_code(op.get("code", ""))
         changes = []
         doc_sheet = None
         doc_row = None
+        history_row = None if op.get("history_recorded") else op.get("historia_row")
+        history_col = op.get("col_idx")
         if op_type == "WYDANIE":
             if str(op.get("mag_name", "")).lower() != "niewpisana":
                 changes.append({"col": op.get("col_idx"), "delta": -qty})
             doc_sheet = self.ws_wydania.title if self.ws_wydania else None
             doc_row = op.get("issue_data")
+            history_type = "WYDANIE"
+            history_qty = str(-qty)
         elif op_type == "PRZYJECIE":
             changes.append({"col": op.get("col_idx"), "delta": qty})
             doc_sheet = self.ws_przyjecia.title if self.ws_przyjecia else None
             doc_row = op.get("issue_data")
+            history_type = "PRZYJĘCIE"
+            history_qty = str(qty)
         elif op_type == "ZWROT":
             changes.append({"col": op.get("col_idx"), "delta": qty})
             doc_sheet = self.ws_zwroty.title if self.ws_zwroty else None
             doc_row = op.get("issue_data")
+            history_type = "ZWROT"
+            history_qty = str(qty)
         elif op_type == "PRZESUNIECIE":
             changes.append({"col": op.get("col_from"), "delta": -qty})
             changes.append({"col": op.get("col_to"), "delta": qty})
+            history_type = "PRZESUNIECIE"
+            history_qty = str(qty)
+            history_col = op.get("col_to")
         elif op_type == "KOREKTA":
             wh = op.get("mag_name")
             changes.append({"col": WAREHOUSES[wh]["sheet_col"], "delta": qty})
             doc_sheet = self.ws_historia.title if getattr(self, "ws_historia", None) else None
-            doc_row = op.get("historia_row")
+            doc_row = history_row
+            history_row = None
+            history_type = "KOREKTA"
+            history_qty = str(qty)
+            history_col = WAREHOUSES[wh]["sheet_col"]
         else:
             raise RuntimeError(f"Apps Script — nieobsługiwany typ operacji {op_type}")
+        if doc_row is not None and not doc_sheet:
+            raise RuntimeError(f"Apps Script — brak arkusza dokumentu dla {op_type}")
+        if history_row is None and op_type != "KOREKTA" and not op.get("history_recorded"):
+            if op_type == "PRZESUNIECIE":
+                doc_id = op.get("doc_id") or op_id
+                warehouse = f"{op.get('from_wh')} -> {op.get('to_wh')}"
+            else:
+                doc_id = (op.get("issue_data") or [op_id])[0]
+                warehouse = op.get("mag_name", "")
+            history_row = [
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                history_type,
+                str(doc_id),
+                code,
+                op.get("name", ""),
+                warehouse,
+                history_qty,
+                "-",
+                op.get("stanowisko", self.get_operator_signature()),
+            ]
         try:
             client.call(
                 "apply",
-                op_id=op.get("op_id") or self._queue_op_id(op),
+                op_id=op_id,
                 type=op_type,
                 code=code,
                 changes=changes,
                 doc_sheet=doc_sheet,
                 doc_row=doc_row,
+                history_row=history_row,
+                history_col=history_col,
             )
         except AppsScriptRejected as rej:
-            # Odrzucenie przez serwer (towar naprawdę brak / za mały stan)
-            # -> konflikt do decyzji, a nie ciche pominięcie ani wieczny retry.
-            self._record_conflict(op, op.get("expected"), f"{rej.code}: {rej.details}")
+            if rej.code in {"BRAK_CZESCI", "ZA_MALY_STAN"}:
+                self._record_conflict(op, op.get("expected"), f"{rej.code}: {rej.details}")
+            raise
         flags = op.setdefault("_cloud", {})
         flags["stock"] = True
         flags["doc"] = True
+        flags["history"] = True
+        flags["done"] = True
         self._save_cloud_progress(op)
-        if op_type == "PRZESUNIĘCIE":
-            self.record_historia_operacji("PRZESUNIĘCIE", op.get("doc_id", "-"), code,
-                                          op.get("name", ""), f"{op.get('from_wh')} -> {op.get('to_wh')}", str(qty), "-")
         return True
 
     def _apply_cloud_korekta(self, op: dict) -> bool:
-        """KOREKTA ilości z powodem — fallback przez gspread, gdy Apps Script
-        jest wyłączony. Zmiana stanu + wpis KOREKTA z powodem w HISTORIA_OPERACJI."""
+        """Fallback gspread: stan oraz dokładnie jeden wpis KOREKTA z powodem."""
         with self.gsheets_lock:
-            code = norm_code(op.get("code", ""))
-            row_idx = self._find_row_by_code(code, strict=True)
-            if row_idx <= 0:
-                raise RuntimeError(f"KOREKTA: nie znaleziono części '{code}' w Arkusz1.")
-            wh = op.get("mag_name")
-            col_idx = WAREHOUSES[wh]["sheet_col"]
-            qty = self.get_safe_int(op.get("qty", 0))
-            cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-            new_val = cur + qty
-            if new_val < 0:
-                self._record_conflict(op, op.get("expected"), f"KOREKTA dałaby stan {new_val} (<0)")
-            self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
-            if op.get("historia_row") and getattr(self, "ws_historia", None):
-                self.gw.append_row(self.ws_historia, op["historia_row"])
-            self.record_historia_operacji("KOREKTA", op.get("doc_id", "-"), code,
-                                          op.get("name", ""), wh, str(qty), str(new_val))
+            flags = op.setdefault("_cloud", {})
+            already = flags.get("done") or (
+                getattr(self, "ws_ustawienia", None) is not None and self._sheet_has_cloud_op(op)
+            )
+            if already:
+                flags["stock"] = True
+                flags["history"] = True
+            if op.get("history_recorded"):
+                flags["history"] = True
+            if not already:
+                code = norm_code(op.get("code", ""))
+                row_idx = self._find_row_by_code(code, strict=True)
+                if row_idx <= 0:
+                    raise RuntimeError(f"KOREKTA: nie znaleziono części '{code}' w Arkusz1.")
+                wh = op.get("mag_name")
+                col_idx = WAREHOUSES[wh]["sheet_col"]
+                qty = self.get_safe_int(op.get("qty", 0))
+                cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                new_val = cur + qty
+                if new_val < 0:
+                    self._record_conflict(op, op.get("expected"), f"KOREKTA dałaby stan {new_val} (<0)")
+                self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
+                op["row_idx"] = row_idx
+                flags["stock"] = True
+                flags["stock_value"] = str(new_val)
+                self._save_cloud_progress(op)
+            if not flags.get("history"):
+                if op.get("historia_row") and getattr(self, "ws_historia", None):
+                    self.gw.append_row(self.ws_historia, op["historia_row"])
+                    sqlite_insert_history(op["historia_row"])
+                else:
+                    self.record_historia_operacji(
+                        "KOREKTA", op.get("doc_id", "-"), op.get("code", ""), op.get("name", ""),
+                        op.get("mag_name", ""), str(op.get("qty", 0)), flags.get("stock_value", "-"),
+                    )
+                flags["history"] = True
+                self._save_cloud_progress(op)
+            if getattr(self, "ws_ustawienia", None) is not None and not already:
+                self._mark_cloud_op(op, "KOREKTA")
+            flags["done"] = True
+            self._save_cloud_progress(op)
         return True
 
     def _run_cloud_op(self, op: dict, apply_fn, on_success=None, on_conflict=None, on_error=None):
-        """Wysyłka operacji z gwarancją kolejki (ETAP 1 pkt 5):
-        1) operacja trafia do TRWAŁEJ kolejki offline PRZED wysłaniem do chmury,
-        2) wątek wysyłki bierze _sync_lock nieblokująco — jeśli synchronizacja
-           kolejki jest w toku, operacja zostaje w kolejce i zostanie obsłużona
-           przez nią (brak podwójnego zapisu),
-        3) operacja znika z kolejki DOPIERO po potwierdzeniu (ok=True) albo przy
-           zapisanym konflikcie; przy błędz sieci zostaje w kolejce z op["error"]
-           do automatycznego ponowienia.
-        on_success/on_conflict/on_error — opcjonalne akcje UI (wątek główny)."""
-        self._queue_op_id(op)
+        """Kolejka najpierw, wysyłka później przez jeden stały wątek FIFO.
+        Callbacki pozostają w pamięci; trwała kolejka zawiera tylko dane operacji.
+        """
+        op_id = self._queue_op_id(op)
+        self._cloud_callbacks[op_id] = {
+            "apply_fn": apply_fn,
+            "on_success": on_success,
+            "on_conflict": on_conflict,
+            "on_error": on_error,
+        }
         self._queue_offline(op)
-        # ETAP 2: gdy Apps Script jest skonfigurowany, zapis idzie jednym punktem
-        # (delta + op_id + LockService) zamiast bezpośrednio przez gspread.
-        if self._as_enabled() and op.get("type") in {"WYDANIE", "PRZYJECIE", "ZWROT", "PRZESUNIECIE", "KOREKTA"}:
-            apply_fn = self._apply_cloud_via_apps_script
         if not self.is_online:
             if on_error:
                 self._ui_after(0, lambda: on_error(None))
             return
-
-        def _worker():
-            if not self._sync_lock.acquire(blocking=False):
-                return  # trwająca synchronizacja obsłuży operację z kolejki
-            try:
-                ok = apply_fn(op)
-                if ok:
-                    self._dequeue_op(op["op_id"])
-                    if on_success:
-                        self._ui_after(0, on_success)
-                else:
-                    op["error"] = "konflikt wartości w chmurze — wymaga decyzji"
-                    with _DB_LOCK:
-                        save_local_db(self.db, force=True)
-            except CloudConflict:
-                self._dequeue_op(op["op_id"])
-                if on_conflict:
-                    self._ui_after(0, on_conflict)
-            except Exception as e:
-                op["error"] = str(e)
-                with _DB_LOCK:
-                    save_local_db(self.db, force=True)
-                self.log_error(f"Wysyłka {op.get('type')}: {e} — operacja zostaje w kolejce")
-                if on_error:
-                    self._ui_after(0, lambda: on_error(e))
-            finally:
-                self._sync_lock.release()
-
-        threading.Thread(target=_worker, daemon=True).start()
+        self.sync_offline_data()
 
     def _ui_after(self, delay_ms, fn):
         """Bezpieczne planowanie zadania UI (takze z watku tla). delay_ms=0 ->
@@ -11562,6 +11998,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 info.setdefault("stocks", {})[wh] = new_stan if kind == "PRZYJECIE" else max(0, expected - qty_s)
                 self.record_historia_operacji(hist_typ, doc_id, clean, info.get("name", ""), wh,
                                               str(qty_s), str(info["stocks"].get(wh, "-")))
+                op["history_recorded"] = True
                 if kind == "PRZYJĘCIE" and pv:
                     self._create_reservation(clean, info.get("name", name), pv, qty_s, wh)
                 applied += 1
@@ -12329,7 +12766,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         expected = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
         op = {"type": "PRZYJECIE", "row_idx": row_idx, "col_idx": col_idx, "mag_name": wh,
               "qty": qty, "code": clean_code, "issue_data": row, "stanowisko": self.get_operator_signature(),
-              "expected": expected, "doc_id": doc_id}
+              "expected": expected, "doc_id": doc_id, "history_recorded": True}
         stocks_before = dict(info.get("stocks", {}))
         self._run_cloud_op(op, self._apply_cloud_receipt)
         info.setdefault("stocks", {})[wh] = expected + qty

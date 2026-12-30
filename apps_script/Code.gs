@@ -1,16 +1,7 @@
 /**
- * MAGAZYN — JEDNOLITY PUNKT ZAPISU (Google Apps Script + LockService)
- * ETAP 2 synchronizacji.
- *
- * Wszystkie zmiany stanów i dokumentów przechodzą przez doPost:
- * - wysyłana jest DELTA (np. część X, kolumna STOK, -1), nie gotowy wynik,
- * - zapis jest atomowy pod LockService.getScriptLock(),
- * - op_id chroni przed podwójnym zapisem przy ponowieniu (idempotencja),
- * - odrzucenie tylko gdy towaru naprawdę brakuje (BRAK_CZESCI) albo stan
- *   po zmianie byłby ujemny (ZA_MALY_STAN),
- * - numeracja dokumentów (nextDoc) i tajny klucz dostępu (SECRET_KEY).
- *
- * Instrukcja wdrożenia: plik WDROZENIE.md obok tego skryptu.
+ * MAGAZYN — jednolity punkt zapisu przez Google Apps Script.
+ * Wymagania: projekt powiązany z arkuszem magazynowym, LockService,
+ * Script property SECRET_KEY oraz opcjonalne ARKUSZ1_NAME/HISTORIA_NAME.
  */
 
 function props_() {
@@ -25,6 +16,14 @@ function arkusz1Name_() {
   return props_().getProperty('ARKUSZ1_NAME') || 'Arkusz1';
 }
 
+function historiaName_() {
+  return props_().getProperty('HISTORIA_NAME') || 'HISTORIA_OPERACJI';
+}
+
+function opLogName_() {
+  return props_().getProperty('OP_LOG_NAME') || 'USTAWIENIA';
+}
+
 function normCode_(x) {
   return String(x === null || x === undefined ? '' : x).trim().replace(/ /g, '').toUpperCase();
 }
@@ -34,31 +33,44 @@ function json_(obj) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
+function ensureSheet_(ss, name, headers) {
+  var sheet = ss.getSheetByName(name);
+  if (!sheet) {
+    sheet = ss.insertSheet(name);
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+  }
+  return sheet;
+}
+
+function opLogSheet_(ss) {
+  return ensureSheet_(ss, opLogName_(), ['KLUCZ', 'WARTOŚĆ', 'OPIS']);
+}
+
+function historySheet_(ss) {
+  return ensureSheet_(ss, historiaName_(), [
+    'Data i godzina', 'Typ operacji', 'ID Dokumentu', 'Kod części', 'Nazwa części',
+    'Magazyn', 'Ilość', 'Stan po operacji', 'Stanowisko'
+  ]);
+}
+
 function checkKey_(payload) {
   var expected = secretKey_();
-  if (!expected) throw new Error('SECRET_KEY_NIEUSTAWIONY');
-  if (payload.key !== expected) throw new Error('NIEPRAWIDLOWY_KLUCZ');
+  if (!expected) return 'SECRET_KEY_NIEUSTAWIONY';
+  if (!payload || payload.key !== expected) return 'NIEPRAWIDLOWY_KLUCZ';
+  return null;
 }
 
-function processedIds_() {
+function doPost(e) {
   try {
-    return JSON.parse(props_().getProperty('PROCESSED_OP_IDS') || '[]');
-  } catch (e) {
-    return [];
-  }
-}
-
-function isProcessed_(opId) {
-  return !!opId && processedIds_().indexOf(opId) !== -1;
-}
-
-function markProcessed_(opId) {
-  if (!opId) return;
-  var ids = processedIds_();
-  if (ids.indexOf(opId) === -1) {
-    ids.push(opId);
-    if (ids.length > 5000) ids = ids.slice(ids.length - 5000);
-    props_().setProperty('PROCESSED_OP_IDS', JSON.stringify(ids));
+    var payload = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    var keyError = checkKey_(payload);
+    if (keyError) return json_({ ok: false, error: keyError });
+    if (payload.action === 'find') return json_(actionFind_(payload));
+    if (payload.action === 'nextDoc') return json_(actionNextDoc_(payload));
+    if (payload.action === 'apply') return json_(actionApply_(payload));
+    return json_({ ok: false, error: 'NEZNANA_AKCJA' });
+  } catch (err) {
+    return json_({ ok: false, error: String((err && err.message) || err) });
   }
 }
 
@@ -75,29 +87,12 @@ function findPartRow_(ss, code) {
   return null;
 }
 
-function doPost(e) {
-  try {
-    var payload = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    checkKey_(payload);
-    var action = payload.action;
-    if (action === 'find') return json_(actionFind_(payload));
-    if (action === 'nextDoc') return json_(actionNextDoc_(payload));
-    if (action === 'apply') return json_(actionApply_(payload));
-    return json_({ ok: false, error: 'NEZNANA_AKCJA' });
-  } catch (err) {
-    return json_({ ok: false, error: String((err && err.message) || err) });
-  }
-}
-
-/** Szukanie części po kodzie (z normalizacją jak w aplikacji). */
 function actionFind_(payload) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var part = findPartRow_(ss, payload.code);
+  var part = findPartRow_(SpreadsheetApp.getActiveSpreadsheet(), payload.code);
   if (!part) return { ok: false, error: 'BRAK_CZESCI', code: payload.code };
   return { ok: true, row: part.row, values: part.values };
 }
 
-/** Numeracja dokumentów: max istniejący numer + 1, pod LockService. */
 function actionNextDoc_(payload) {
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
@@ -127,56 +122,177 @@ function actionNextDoc_(payload) {
   }
 }
 
-/**
- * Główny zapis: delta stanów + opcjonalny dokument, atomowo pod LockService.
- * payload:
- *   op_id      — unikalny numer operacji (idempotencja),
- *   code       — kod części (normalizowany),
- *   changes    — [{col: numer kolumny w Arkusz1, delta: liczba}, ...],
- *   doc_sheet  — arkusz dokumentu (opcjonalnie),
- *   doc_row    — wiersz dokumentu (opcjonalnie).
- */
+function findOpRow_(ss, opId) {
+  var sheet = opLogSheet_(ss);
+  var values = sheet.getDataRange().getValues();
+  var key = 'OP_ID_' + opId;
+  for (var i = 1; i < values.length; i++) {
+    if (String(values[i][0] || '') === key) {
+      return { sheet: sheet, row: i + 1, values: values[i] };
+    }
+  }
+  return null;
+}
+
+function createOpRow_(ss, opId, record) {
+  var sheet = opLogSheet_(ss);
+  sheet.appendRow(['OP_ID_' + opId, 'IN_PROGRESS', JSON.stringify(record)]);
+  return { sheet: sheet, row: sheet.getLastRow(), values: ['OP_ID_' + opId, 'IN_PROGRESS', JSON.stringify(record)] };
+}
+
+function saveOpRow_(opRow, status, record) {
+  opRow.sheet.getRange(opRow.row, 2, 1, 2).setValues([[status, JSON.stringify(record)]]);
+}
+
+function rowKey_(row) {
+  var values = [];
+  for (var i = 0; i < row.length; i++) {
+    values.push(String(row[i] === null || row[i] === undefined ? '' : row[i]));
+  }
+  while (values.length && values[values.length - 1] === '') values.pop();
+  return values.join('\u001f');
+}
+
+function findExactRow_(sheet, wanted) {
+  if (!sheet || !wanted) return false;
+  var values = sheet.getDataRange().getValues();
+  var key = rowKey_(wanted);
+  for (var i = 1; i < values.length; i++) {
+    if (rowKey_(values[i]) === key) return true;
+  }
+  return false;
+}
+
+function appendRowOnce_(sheet, row) {
+  if (!findExactRow_(sheet, row)) sheet.appendRow(row);
+}
+
+function numberValue_(value) {
+  if (value === null || value === undefined || value === '') return 0;
+  var n = Number(value);
+  return isFinite(n) ? n : 0;
+}
+
+function sameNumber_(a, b) {
+  return Math.abs(numberValue_(a) - numberValue_(b)) < 0.000001;
+}
+
+function statesBefore_(part) {
+  var states = {};
+  for (var col = 3; col <= 6; col++) {
+    states[col] = numberValue_(part.values[col - 1]);
+  }
+  return states;
+}
+
 function actionApply_(payload) {
   var opId = String(payload.op_id || '');
-  if (isProcessed_(opId)) return { ok: true, already: true };
+  if (!opId) return { ok: false, error: 'OP_ID_WYMAGANY' };
 
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
-    // Ponowne sprawdzenie wewnątrz locku — ochrona przed podwójnym zapisem
-    // przy równoległych żądaniach z dwóch stanowisk.
-    if (isProcessed_(opId)) return { ok: true, already: true };
-
     var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var opRow = findOpRow_(ss, opId);
+    if (opRow && opRow.values[1] === 'DONE') {
+      return { ok: true, already: true, op_id: opId };
+    }
+
+    var record = null;
+    if (opRow) {
+      try {
+        record = JSON.parse(opRow.values[2] || 'null');
+      } catch (err) {
+        record = null;
+      }
+    }
+    if (record && record.payload) payload = record.payload;
+
     var part = findPartRow_(ss, payload.code);
     if (!part) return { ok: false, error: 'BRAK_CZESCI', code: payload.code };
 
-    var changes = payload.changes || [];
-    var newValues = {};
-    for (var i = 0; i < changes.length; i++) {
-      var col = parseInt(changes[i].col, 10);
-      var delta = parseFloat(changes[i].delta) || 0;
-      if (!col || col < 1) return { ok: false, error: 'BADNA_KOLUMNA' };
-      var current = parseFloat(part.values[col - 1]) || 0;
-      var next = current + delta;
-      if (next < 0) {
-        return { ok: false, error: 'ZA_MALY_STAN', col: col, current: current, delta: delta };
+    var before = {};
+    var after = {};
+    if (record && record.before && record.after) {
+      before = record.before;
+      after = record.after;
+    } else {
+      var deltas = {};
+      var changes = payload.changes || [];
+      for (var i = 0; i < changes.length; i++) {
+        var col = parseInt(changes[i].col, 10);
+        var delta = Number(changes[i].delta);
+        if (!col || col < 1 || col > part.values.length || !isFinite(delta)) {
+          return { ok: false, error: 'BADNA_KOLUMNA', col: changes[i].col };
+        }
+        deltas[col] = (deltas[col] || 0) + delta;
       }
-      newValues[col] = next;
+      for (var colKey in deltas) {
+        var column = parseInt(colKey, 10);
+        var current = numberValue_(part.values[column - 1]);
+        var next = current + deltas[colKey];
+        if (next < 0) {
+          return {
+            ok: false,
+            error: 'ZA_MALY_STAN',
+            col: column,
+            current: current,
+            delta: deltas[colKey],
+            states: statesBefore_(part)
+          };
+        }
+        before[column] = current;
+        after[column] = next;
+      }
     }
 
-    for (var colKey in newValues) {
-      part.sheet.getRange(part.row, parseInt(colKey, 10)).setValue(newValues[colKey]);
+    var docSheet = null;
+    if (payload.doc_sheet) {
+      docSheet = ss.getSheetByName(payload.doc_sheet);
+      if (!docSheet) return { ok: false, error: 'BRAK_ARKUSZA_DOKUMENTU: ' + payload.doc_sheet };
+    }
+    var histSheet = historySheet_(ss);
+    var stockWriteNeeded = false;
+    for (var afterKey in after) {
+      var afterCol = parseInt(afterKey, 10);
+      var currentAfter = numberValue_(part.values[afterCol - 1]);
+      if (sameNumber_(currentAfter, after[afterKey])) continue;
+      if (!sameNumber_(currentAfter, before[afterKey])) {
+        return { ok: false, error: 'STAN_ZMIENIONY', col: afterCol, current: currentAfter };
+      }
+      stockWriteNeeded = true;
     }
 
-    if (payload.doc_sheet && payload.doc_row) {
-      var docSheet = ss.getSheetByName(payload.doc_sheet);
-      if (!docSheet) throw new Error('BRAK_ARKUSZA_DOKUMENTU: ' + payload.doc_sheet);
-      docSheet.appendRow(payload.doc_row);
+    if (!opRow) {
+      record = { payload: payload, before: before, after: after };
+      opRow = createOpRow_(ss, opId, record);
+    } else if (!record) {
+      record = { payload: payload, before: before, after: after };
+      saveOpRow_(opRow, 'IN_PROGRESS', record);
     }
 
-    markProcessed_(opId);
-    return { ok: true, new_values: newValues, op_id: opId };
+    if (stockWriteNeeded) {
+      var updatedRow = part.values.slice();
+      for (var writeKey in after) {
+        updatedRow[parseInt(writeKey, 10) - 1] = after[writeKey];
+      }
+      part.sheet.getRange(part.row, 1, 1, updatedRow.length).setValues([updatedRow]);
+      saveOpRow_(opRow, 'STOCK_DONE', record);
+    }
+
+    if (payload.doc_row && docSheet) {
+      appendRowOnce_(docSheet, payload.doc_row);
+    }
+    if (payload.history_row) {
+      var historyRow = payload.history_row.slice();
+      if (payload.history_col && after[payload.history_col] !== undefined) {
+        historyRow[7] = String(after[payload.history_col]);
+      }
+      appendRowOnce_(histSheet, historyRow);
+    }
+
+    saveOpRow_(opRow, 'DONE', record);
+    return { ok: true, op_id: opId, new_values: after };
   } finally {
     lock.releaseLock();
   }

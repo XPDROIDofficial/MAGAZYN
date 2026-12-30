@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-APP_VERSION = "10.2"
+APP_VERSION = "10.10"
 
 """
 ZINTEGROWANY SYSTEM MAGAZYNOWO-REMANENTOWY & WYCENIARKA
@@ -15,6 +15,7 @@ from contextlib import closing
 import glob
 import io
 import json
+import math
 import os
 import queue
 import random
@@ -23,9 +24,12 @@ import shutil
 import smtplib
 import socket
 import sqlite3
+import struct
 import threading
 import time
 import zipfile
+import urllib.request
+import urllib.error
 from collections import Counter
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
@@ -55,6 +59,14 @@ def _app_log_error(msg: str):
         except Exception:
             pass
     print("BLAD:", msg)
+
+
+def norm_code(value) -> str:
+    """Jednolita normalizacja kodu części: spacje usunięte, wielkie litery.
+    Stosowana wszędzie, gdzie kody są porównywane (arkusz vs skan vs kartoteka).
+    Uwaga: celowo bez łańcucha .replace().upper(), aby mechaniczne podmiany
+    normalizacji nie nadpisały własnego ciała tej funkcji."""
+    return str(value or "").strip().upper().replace(" ", "")
 
 
 def _thread_excepthook(args):
@@ -111,9 +123,9 @@ except ImportError:
 
 # Etykiety / kody kreskowe
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageTk
+    from PIL import Image, ImageDraw, ImageFont, ImageTk, ImageChops
 except ImportError:
-    Image = ImageDraw = ImageFont = ImageTk = None
+    Image = ImageDraw = ImageFont = ImageTk = ImageChops = None
 
 try:
     import barcode
@@ -134,6 +146,10 @@ except ImportError:
 # ETYKIETY — drukarka: Brother QL-600, taśma DK-22212 (62 mm, ciągła), 300 dpi
 # =============================================================================
 LABEL_PRINT_HEIGHT_PX = 696          # wysokość druku dla taśmy 62 mm przy 300 dpi
+LABEL_TAPE_WIDTH_PX = round(62 * 300 / 25.4)
+LABEL_QL_DEVICE_WIDTH_PX = 720
+LABEL_QL_MIN_HEIGHT_PX = 150
+LABEL_QL_MAX_HEIGHT_PX = 11811
 LABEL_PRINTER_INFO = "Brother QL-600 — taśma DK-22212 (62 mm), 300 dpi"
 
 _LABEL_FONT_CANDIDATES = (
@@ -166,7 +182,51 @@ def _default_label_layout():
         "scale": {k: 100 for k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr")},
         "barcode_h": 0,
         "qr_size": 0,
+        "content_rotation": 0,
+        "center_h": False,
+        "center_v": False,
+        "line_spacing": 0,
+        "manual_length_mm": 0,
     }
+
+
+def _label_content_bbox(img):
+    if img is None or ImageChops is None:
+        return None
+    try:
+        background = Image.new("RGB", img.size, "white")
+        return ImageChops.difference(img.convert("RGB"), background).getbbox()
+    except Exception:
+        return None
+
+
+def _postprocess_label_image(img, template):
+    if img is None:
+        return None
+    center_h = bool(template.get("center_h", False))
+    center_v = bool(template.get("center_v", False))
+    if not center_h and not center_v:
+        return img
+    bbox = _label_content_bbox(img)
+    if not bbox:
+        return img
+    content = img.crop(bbox)
+    dx = img.width // 2 - (bbox[0] + bbox[2]) // 2 if center_h else 0
+    dy = img.height // 2 - (bbox[1] + bbox[3]) // 2 if center_v else 0
+    output = Image.new("RGB", img.size, "white")
+    output.paste(content, (bbox[0] + dx, bbox[1] + dy))
+    return output
+
+
+def _pad_label_to_tape(img, content_rotation):
+    if img is None:
+        return None
+    target = LABEL_TAPE_WIDTH_PX
+    if img.width >= target:
+        return img
+    output = Image.new("RGB", (target, img.height), "white")
+    output.paste(img, ((target - img.width) // 2, 0))
+    return output
 
 
 def _default_label_templates():
@@ -220,6 +280,24 @@ WAREHOUSES = {
     "ILOŚĆ_SPR": {"col_idx": 5, "sheet_col": 6, "short": "SPR"},
 }
 
+
+def is_unwritten_warehouse(value) -> bool:
+    return str(value or "").strip().lower() in {"niewpisana", "niewpisane"}
+
+
+def default_receipt_warehouse(info: dict) -> str:
+    stocks = (info or {}).get("stocks", {}) or {}
+    def positive(key):
+        try:
+            return float(stocks.get(key, 0) or 0) > 0
+        except (TypeError, ValueError):
+            return False
+    if positive("ILOŚĆ_STOK"):
+        return "ILOŚĆ_STOK"
+    if positive("ILOŚĆ_S2I3"):
+        return "ILOŚĆ_S2I3"
+    return "ILOŚĆ_MAGAZYN"
+
 PRACOWNICY = ["Oliwia", "Igor", "Jakub", "Grzegorz"]
 
 ARKUSZ1_HEADERS = {
@@ -239,6 +317,9 @@ _DEFAULT_CONFIG = {
     "PRACOWNICY": list(PRACOWNICY),
     "COMPANY_NAME": _DEFAULT_COMPANY,
     "SMTP": {"host": "smtp.gmail.com", "port": 465, "user": "", "password": ""},
+    # ETAP 2: jednolity punkt zapisu Google Apps Script (puste = fallback gspread)
+    "APPS_SCRIPT_URL": "",
+    "APPS_SCRIPT_KEY": "",
 }
 
 
@@ -252,6 +333,10 @@ def _load_app_config():
                 cfg["SHEET_ID"] = str(user_cfg["SHEET_ID"]).strip()
             if user_cfg.get("COMPANY_NAME"):
                 cfg["COMPANY_NAME"] = str(user_cfg["COMPANY_NAME"]).strip()
+            if user_cfg.get("APPS_SCRIPT_URL"):
+                cfg["APPS_SCRIPT_URL"] = str(user_cfg["APPS_SCRIPT_URL"]).strip()
+            if user_cfg.get("APPS_SCRIPT_KEY"):
+                cfg["APPS_SCRIPT_KEY"] = str(user_cfg["APPS_SCRIPT_KEY"]).strip()
             if isinstance(user_cfg.get("PRACOWNICY"), list) and user_cfg["PRACOWNICY"]:
                 cfg["PRACOWNICY"] = [str(p) for p in user_cfg["PRACOWNICY"]]
             smtp_in = user_cfg.get("SMTP") or {}
@@ -274,6 +359,8 @@ SMTP_HOST = str(APP_CONFIG["SMTP"].get("host") or "smtp.gmail.com")
 SMTP_PORT = int(APP_CONFIG["SMTP"].get("port") or 465)
 SMTP_USER = str(APP_CONFIG["SMTP"].get("user") or "")
 SMTP_PASSWORD = str(APP_CONFIG["SMTP"].get("password") or "")
+APPS_SCRIPT_URL = str(APP_CONFIG.get("APPS_SCRIPT_URL") or "").strip()
+APPS_SCRIPT_KEY = str(APP_CONFIG.get("APPS_SCRIPT_KEY") or "").strip()
 
 SHEET_SCHEMAS = {
     'WYDANIA': ["ID Wydania", "Data", "Kod części", "Nazwa", "PV/REP", "FV/REP", "ILOŚĆ", "MAGAZYN"],
@@ -456,12 +543,20 @@ def _var_int(var, default=0):
         return int(default)
 
 
+def _label_content_rotation(value):
+    try:
+        rotation = int(float(value or 0)) % 360
+    except Exception:
+        return 0
+    return rotation if rotation in (0, 90, 180, 270) else 0
+
+
 # =============================================================================
 # I18N — TŁUMACZENIA PL / EN / ES
 # =============================================================================
 I18N = {
     "pl": {
-        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.2",
+        "app.title": "Zintegrowany System Magazynowy, Remanentowy & Wyceniarka v10.9",
         "tab.dashboard": " 1. Dashboard ", "tab.wydania": " 2. Wydania ", "tab.przyjecia": " 3. Przyjęcia ",
         "tab.stan": " 4. Stan Magazynowy ", "tab.remanent": " 5. Remanent ", "tab.stock": " 6. Wymagane & Zakupy ",
         "tab.history": " 7. Historia & Sesje ", "tab.logi": " 8. Logi Przyjęć & Wydań ", "tab.pricer": " 9. Wyceniarka ",
@@ -1015,6 +1110,54 @@ class CloudConflict(RuntimeError):
     do kolejki offline (decyzja nalezy do okna konfliktow)."""
 
 
+class AppsScriptRejected(RuntimeError):
+    """Odrzucenie zapisu przez Google Apps Script (np. BRAK_CZESCI, ZA_MALY_STAN).
+    To NIE jest błąd sieci — operację kierujemy do konfliktów do decyzji."""
+
+    def __init__(self, code: str, details: dict):
+        super().__init__(code)
+        self.code = code
+        self.details = details or {}
+
+
+class AppsScriptClient:
+    """ETAP 2: klient jednolitego punktu zapisu Google Apps Script.
+    Wysyła DELTĘ stanu + op_id; serwer stosuje zmianę atomowo pod LockService
+    i odrzuca tylko przy braku towaru lub ujemnym stanie po zmianie."""
+
+    def __init__(self, url: str, key: str, timeout: float = 30.0):
+        self.url = url
+        self.key = key
+        self.timeout = timeout
+
+    def call(self, action: str, **payload):
+        body = {"action": action, "key": self.key}
+        body.update(payload)
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(self.url, data=data,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"Apps Script HTTP {exc.code}: {raw[:300]}")
+        except Exception as exc:
+            raise RuntimeError(f"Apps Script — błąd połączenia: {exc}")
+        try:
+            result = json.loads(raw)
+        except Exception:
+            raise RuntimeError(f"Apps Script — nieprawidłowa odpowiedź: {raw[:300]}")
+        if not isinstance(result, dict):
+            raise RuntimeError("Apps Script — nieprawidłowa odpowiedź")
+        if not result.get("ok"):
+            error = str(result.get("error") or "NEZNANY_BLAD")
+            if error in {"BRAK_CZESCI", "ZA_MALY_STAN"}:
+                raise AppsScriptRejected(error, result)
+            raise RuntimeError(f"Apps Script — błąd serwera: {error}")
+        return result
+
+
 class SheetsGateway:
     """Owija wywołania gspread: retry z rosnącym odstępem przy limicie API
     oraz bufor wsadowy (batch) dla wielu dopisań do jednego arkusza."""
@@ -1023,8 +1166,12 @@ class SheetsGateway:
         self.max_retries = max_retries
         self.base_delay = base_delay
         self._batch_buffers = {}
-        self._batch_lock = threading.Lock()
-        self.failed_batches = []  # wiersze, których nie udalo sie wyslac (flush/network)
+        self._batch_lock = threading.RLock()
+        self.failed_batches = []
+        self._buffers = {}
+        self._buffer_seq = 0
+        self.db = None
+        self.ws_resolver = None
 
     def retry(self, func, *args, **kwargs):
         last_exc = None
@@ -1044,6 +1191,23 @@ class SheetsGateway:
     def get_all_values(self, ws):
         return self.retry(ws.get_all_values)
 
+    def get_all_values_batch(self, spreadsheet, worksheets):
+        """Jeden odczyt wsadowy dla wskazanych arkuszy; fallback dla starszego gspread."""
+        worksheets = [ws for ws in worksheets if ws is not None]
+        if not worksheets:
+            return {}
+        if not hasattr(spreadsheet, "values_batch_get"):
+            return {ws.title: self.get_all_values(ws) for ws in worksheets}
+        ranges = [f"'{ws.title}'!A:Z" for ws in worksheets]
+        result = self.retry(spreadsheet.values_batch_get, ranges)
+        items = result.get("valueRanges", []) if isinstance(result, dict) else result
+        if not isinstance(items, list) or len(items) != len(worksheets):
+            raise RuntimeError("Nieprawidłowa odpowiedź values_batch_get")
+        output = {}
+        for ws, item in zip(worksheets, items):
+            output[ws.title] = item.get("values", []) if isinstance(item, dict) else item
+        return output
+
     def cell(self, ws, row, col):
         return self.retry(ws.cell, row, col)
 
@@ -1059,45 +1223,121 @@ class SheetsGateway:
     def update_ranges(self, ws, batch_data, value_input_option="USER_ENTERED"):
         return self.retry(ws.batch_update, batch_data, value_input_option=value_input_option)
 
-    # --- bufor wsadowy: zbiera wiersze i wysyła jednym strzałem ---
+    # --- bufor wsadowy: trwałe bufory z nazwą arkusza i identyfikatorem ---
+    def _make_buffer(self, ws, rows=None, buffer_id=None, sheet=None):
+        self._buffer_seq += 1
+        title = sheet or (ws.title if ws is not None else "")
+        return {
+            "id": buffer_id or f"BUF-{datetime.now().strftime('%Y%m%d%H%M%S%f')}-{self._buffer_seq}",
+            "ws": ws,
+            "sheet": title,
+            "rows": [list(r) for r in (rows or [])],
+        }
+
+    def load_persistent(self, entries):
+        with self._batch_lock:
+            for entry in entries or []:
+                if not isinstance(entry, dict) or not entry.get("sheet"):
+                    continue
+                buffer_id = str(entry.get("id") or "")
+                if buffer_id and buffer_id in self._buffers:
+                    continue
+                buf = self._make_buffer(
+                    None,
+                    rows=entry.get("rows", []),
+                    buffer_id=buffer_id or None,
+                    sheet=entry["sheet"],
+                )
+                self._buffers[buf["id"]] = buf
+                self.failed_batches.append(buf)
+
+    def _persist_locked(self):
+        if self.db is None:
+            return
+        self.db["offline_buffers"] = [
+            {"id": buf["id"], "sheet": buf["sheet"], "rows": buf["rows"]}
+            for buf in self._buffers.values()
+        ]
+        save_local_db(self.db, force=True)
+
+    def _resolve_buffer_ws(self, buf):
+        if buf.get("ws") is not None:
+            return buf["ws"]
+        if self.ws_resolver is not None:
+            try:
+                buf["ws"] = self.ws_resolver(buf["sheet"])
+            except Exception as e:
+                _app_log_error(f"Przywracanie bufora {buf['sheet']}: {e}")
+        return buf.get("ws")
+
+    def _remove_buffer_locked(self, buf):
+        self._buffers.pop(buf["id"], None)
+        self.failed_batches = [b for b in self.failed_batches if b["id"] != buf["id"]]
+        if self._batch_buffers.get(buf["sheet"]) is buf:
+            self._batch_buffers.pop(buf["sheet"], None)
+        self._persist_locked()
+
+    def discard_buffer(self, buf):
+        with self._batch_lock:
+            current = self._buffers.get(buf.get("id"))
+            if current is not None:
+                self._remove_buffer_locked(current)
+
     def queue_row(self, ws, row):
         key = ws.title
-        buf = None
         with self._batch_lock:
-            self._batch_buffers.setdefault(key, {"ws": ws, "rows": []})["rows"].append(list(row))
-            if len(self._batch_buffers[key]["rows"]) >= 50:
-                buf = self._batch_buffers.pop(key)
-        if buf is not None:
-            self._send_batch(buf)
+            buf = self._batch_buffers.get(key)
+            if buf is None:
+                buf = self._make_buffer(ws)
+                self._buffers[buf["id"]] = buf
+                self._batch_buffers[key] = buf
+            buf["rows"].append(list(row))
+            self._persist_locked()
+            if len(buf["rows"]) >= 50:
+                self._batch_buffers.pop(key, None)
+                self._send_batch(buf)
 
     def _send_batch(self, buf):
-        try:
-            self.append_rows(buf["ws"], buf["rows"])
-        except Exception as exc:
-            self.failed_batches.append(buf)
-            _app_log_error(f"Wysylka batcha nieudana ({len(buf['rows'])} wierszy): {exc}")
-            raise
+        with self._batch_lock:
+            try:
+                ws = self._resolve_buffer_ws(buf)
+                if ws is None:
+                    raise RuntimeError(f"Arkusz bufora {buf['sheet']} jest niedostępny")
+                self.append_rows(ws, buf["rows"])
+            except Exception as exc:
+                if all(b["id"] != buf["id"] for b in self.failed_batches):
+                    self.failed_batches.append(buf)
+                self._persist_locked()
+                _app_log_error(f"Wysylka batcha nieudana ({len(buf['rows'])} wierszy): {exc}")
+                raise
+            else:
+                self._remove_buffer_locked(buf)
 
     def flush_batches(self):
-        """Wysyla zalegajace bufory (razem z wczesniej nieudanymi); zwraca liste
-        niewyslanych wierszy. Niewyslane trafiaja z powrotem do failed_batches
-        i zostana ponowione przy nastepnym flush (nie znikaja)."""
-        with self._batch_lock:
-            buffers = list(self._batch_buffers.values())
-            self._batch_buffers.clear()
-            if self.failed_batches:
-                buffers.extend(self.failed_batches)
-                self.failed_batches = []
+        """Wysyła bufory FIFO i zwraca niewysłane bufory z nazwą arkusza.
+        Trwałe wpisy pozostają zapisane do czasu potwierdzenia wysyłki.
+        """
         unsent = []
-        for buf in buffers:
-            if not buf["rows"]:
-                continue
-            try:
-                self.append_rows(buf["ws"], buf["rows"])
-            except Exception as exc:
-                self.failed_batches.append(buf)
-                unsent.extend(buf["rows"])
-                _app_log_error(f"Flush batcha nieudany ({len(buf['rows'])} wierszy): {exc}")
+        with self._batch_lock:
+            buffers = list(self._buffers.values())
+            for index, buf in enumerate(buffers):
+                public = {"id": buf["id"], "sheet": buf["sheet"], "rows": buf["rows"]}
+                try:
+                    ws = self._resolve_buffer_ws(buf)
+                    if ws is None:
+                        raise RuntimeError(f"Arkusz {buf['sheet']} jest niedostępny")
+                    self.append_rows(ws, buf["rows"])
+                except Exception as exc:
+                    if all(b["id"] != buf["id"] for b in self.failed_batches):
+                        self.failed_batches.append(buf)
+                    unsent.append(public)
+                    for pending in buffers[index + 1:]:
+                        unsent.append({"id": pending["id"], "sheet": pending["sheet"], "rows": pending["rows"]})
+                    _app_log_error(f"Flush batcha nieudany ({buf['sheet']}): {exc}")
+                    break
+                else:
+                    self._remove_buffer_locked(buf)
+            self._persist_locked()
         return unsent
 
 
@@ -1312,6 +1552,8 @@ def get_default_db_structure():
         "daily_counters": {},
         "offline_logs": [],
         "offline_queue": [],
+        "offline_buffers": [],
+        "undo_cloud_progress": {},
         "conflicts": [],
         "settings": {
             "auto_accept_undo": False,
@@ -1345,7 +1587,13 @@ def get_default_db_structure():
         "error_log": [],
         "label_queue": [],
         "orders": [],
+        "orders_dirty": False,
+        "orders_dirty_ids": [],
+        "orders_changes": {},
         "repairs": {},
+        "repairs_dirty": False,
+        "repairs_dirty_ids": [],
+        "repairs_changes": {},
         "users": {},
         "auth": {"user": "", "role": ""},
         "user_hidden_tabs": {},
@@ -1725,14 +1973,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.products_db = {}  # {barcode: {"name": str, "stocks": dict, "locations": dict, "row_index": int, "cost": float, "net": float, "gross": float}}
         self.activity_feed_items = []
         self.stan_sort_state = {}
+        self.stan_sort_column = None
+        self.stan_sort_reverse = False
 
         # Połączenie Google Sheets (gspread)
         set_language(self.db.get("settings", {}).get("language", "pl"))
 
         # Bramka Google Sheets: ponawianie z wydluzanym odstepem + zapisy wsadowe (batch)
         self.gw = SheetsGateway()
+        self.gw.db = self.db
+        self.gw.ws_resolver = self._worksheet_by_title
+        self.gw.load_persistent(self.db.get("offline_buffers", []))
         self.gsheets_lock = threading.RLock()
         self._sync_lock = threading.Lock()
+        self._cloud_wakeup = threading.Event()
+        self._cloud_sender_thread = None
+        self._cloud_sender_lock = threading.Lock()
+        self._cloud_callbacks = {}
         self._pin_attempts = {}
 
         # Nowe arkusze chmury (wyceny, sesje remanentu, ustawienia, historia wycen)
@@ -1763,11 +2020,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.closing = False
         self.net_watch_job = None
         self.backup_job = None
+        self._drain_ui_job = None
 
         # Bezpieczny dispatcher UI: watki tla wrzucaja funkcje do kolejki,
         # petla glowna odbiera je w _drain_ui_queue (tkinter nie jest thread-safe).
         self._ui_queue = queue.Queue()
-        self.after(200, self._drain_ui_queue)
+        self._ui_timers = set()
+        self._ui_timers_lock = threading.Lock()
+        self._drain_ui_job = self.after(200, self._drain_ui_queue)
 
         self.client = None
         self.spreadsheet = None
@@ -1797,6 +2057,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.session_title = ""
         self.selected_warehouses = []
         self.warehouse_scans = {}
+        self.remanent_baseline = {}
+        self.remanent_session_baseline = {}
         self.alt_barcode_map = {}
         self.consistency_warnings = {"negatives": [], "duplicates": [], "time": ""}
         self.reservations_cache = list(self.db.get("reservations", []))
@@ -1834,6 +2096,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.setup_auto_refresh()
         self.setup_backup_scheduler()
         self.start_network_watcher()
+        self._batch_flush_loop()  # ETAP 1 pkt 4: regularny flush bufora co 5 s
+        self._sync_refresh_loop()  # ETAP 2: auto-ponawianie kolejki i odświeżanie tła co 20 s
         self.update_status(tr("status.syncing"))
         threading.Thread(target=self.connect_google_sheets, daemon=True).start()
 
@@ -1861,6 +2125,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "surplus": ("#1a334d", "#99ccff"),
                 "neutral": ("#2b3035", "#e0e0e0"),
                 "brak": ("#7a2021", "#ffffff"),
+                "s2i3_deficit": ("#4d3d1a", "#ffd966"),
             }
         else:
             colors = {
@@ -1869,6 +2134,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "surplus": ("#cce5ff", "#004085"),
                 "neutral": ("#ffffff", "#212529"),
                 "brak": ("#f8d7da", "#721c24"),
+                "s2i3_deficit": ("#fff3cd", "#856404"),
             }
 
         trees = [
@@ -1920,6 +2186,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         settings_menu.add_command(label="Ustawienia Wyceniarki (Mnożniki / Próg / E-mail)", command=self.open_pricer_settings)
         settings_menu.add_command(label="Szablony wiadomości Panasonic...", command=self.open_panasonic_templates)
         settings_menu.add_command(label="Marże na grupy części...", command=self.open_margin_groups_editor)
+        settings_menu.add_command(label="Drukarka etykiet Brother (bez okna wydruku)...", command=self.open_label_printer_settings)
         settings_menu.add_separator()
         settings_menu.add_command(label="Kopie zapasowe (częstotliwość / folder / przywracanie)...", command=self.open_backup_manager)
         settings_menu.add_separator()
@@ -2056,6 +2323,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 pass  # okno zniszczone
 
     def _hourly_refresh_tick(self):
+        self.auto_refresh_job = None
+        if self.closing:
+            return
         if self.is_online:
             self.update_status("Automatyczne odświeżanie godzinowe z Google Sheets...")
             self.start_refresh_data()
@@ -2207,21 +2477,70 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.db["orders"] = self.orders
             save_local_db(self.db)
 
+    def _dirty_record_ids(self, kind: str) -> set:
+        raw = self.db.get(f"{kind}_dirty_ids", [])
+        ids = {str(x).strip() for x in raw if x is not None and str(x).strip()} if isinstance(raw, list) else set()
+        if not ids:
+            changes = self.db.get(f"{kind}_changes", {})
+            if isinstance(changes, dict):
+                ids = {str(k).strip() for k in changes if str(k).strip()}
+        return ids
+
+    def _set_dirty_record_ids(self, kind: str, ids: set):
+        values = sorted(str(x) for x in ids if str(x).strip())
+        self.db[f"{kind}_dirty_ids"] = values
+        self.db[f"{kind}_dirty"] = bool(values)
+        save_local_db(self.db)
+
+    def _mark_order_change(self, order: dict, fields, received_delta: int = 0, is_new: bool = False):
+        oid = str(order.get("id", "")).strip()
+        if not oid:
+            return
+        changes = self.db.setdefault("orders_changes", {})
+        if not isinstance(changes, dict):
+            changes = {}
+            self.db["orders_changes"] = changes
+        item = changes.setdefault(oid, {"fields": [], "received_delta": 0, "is_new": False})
+        item["fields"] = sorted(set(item.get("fields", [])) | set(fields))
+        item["received_delta"] = self.get_safe_int(item.get("received_delta", 0)) + int(received_delta or 0)
+        item["is_new"] = bool(item.get("is_new") or is_new)
+        ids = self._dirty_record_ids("orders")
+        ids.add(oid)
+        self._set_dirty_record_ids("orders", ids)
+        save_local_db(self.db)
+
+    def _clear_order_change(self, oid: str):
+        changes = self.db.get("orders_changes", {})
+        if isinstance(changes, dict):
+            changes.pop(str(oid), None)
+        ids = self._dirty_record_ids("orders")
+        ids.discard(str(oid))
+        self._set_dirty_record_ids("orders", ids)
+
+    def _order_from_row(self, row) -> dict:
+        r = list(row or [])
+        g = lambda i: str(r[i]).strip() if len(r) > i else ""
+        return {
+            "id": g(0), "date": g(1), "code": norm_code(g(2)), "name": g(3),
+            "qty_ordered": self.get_safe_int(g(4)), "qty_received": self.get_safe_int(g(5)),
+            "status": g(6), "pv": g(7), "note": g(8), "created_by": g(9),
+        }
+
     def load_orders_from_cloud(self):
         if not (self.is_online and self.ws_zamowienia):
             return
         try:
             rows = self.gw.get_all_values(self.ws_zamowienia)
-            orders = []
-            for r in rows[1:]:
-                if not r or not str(r[0]).strip():
-                    continue
-                g = lambda i: str(r[i]).strip() if len(r) > i else ""
-                orders.append({
-                    "id": g(0), "date": g(1), "code": g(2).replace(" ", "").upper(), "name": g(3),
-                    "qty_ordered": self.get_safe_int(g(4)), "qty_received": self.get_safe_int(g(5)),
-                    "status": g(6), "pv": g(7), "note": g(8), "created_by": g(9),
-                })
+            remote_orders = [self._order_from_row(r) for r in rows[1:] if r and str(r[0]).strip()]
+            dirty_ids = self._dirty_record_ids("orders")
+            if not dirty_ids and self.db.get("orders_dirty"):
+                dirty_ids = {str(o.get("id", "")) for o in self.orders if str(o.get("id", "")).strip()}
+            local_by_id = {str(o.get("id", "")): o for o in self.orders}
+            remote_ids = {str(o.get("id", "")) for o in remote_orders}
+            orders = [local_by_id.get(str(o.get("id", "")), o) if str(o.get("id", "")) in dirty_ids else o
+                      for o in remote_orders]
+            orders.extend(o for oid, o in local_by_id.items()
+                          if oid in dirty_ids and oid not in remote_ids)
             self.orders = orders
             self.save_orders_local()
             self._ui_after(0, self.refresh_reorder_table)
@@ -2234,46 +2553,85 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 o.get("qty_ordered", 0), o.get("qty_received", 0), self._order_status(o),
                 o.get("pv", ""), o.get("note", ""), o.get("created_by", "")]
 
+    def _merged_order_values(self, remote_row, order: dict, change: dict) -> list:
+        local_vals = self._orders_row_values(order)
+        vals = list(remote_row or [])
+        vals += [""] * max(0, 10 - len(vals))
+        fields = set((change or {}).get("fields", [])) or {
+            "id", "date", "code", "name", "qty_ordered", "qty_received", "status", "pv", "note", "created_by"
+        }
+        columns = {"id": 0, "date": 1, "code": 2, "name": 3, "qty_ordered": 4,
+                   "qty_received": 5, "status": 6, "pv": 7, "note": 8, "created_by": 9}
+        is_new = bool((change or {}).get("is_new"))
+        delta = self.get_safe_int((change or {}).get("received_delta", 0))
+        for field, idx in columns.items():
+            if field not in fields:
+                continue
+            if field == "qty_received" and delta and not is_new:
+                ordered = self.get_safe_int(vals[4])
+                current = self.get_safe_int(vals[5])
+                vals[idx] = min(ordered, current + delta) if ordered > 0 else current + delta
+            else:
+                vals[idx] = local_vals[idx]
+        vals[6] = self._order_status(self._order_from_row(vals))
+        return vals
+
     def push_order_to_cloud(self, oid: str) -> bool:
-        """Upsert JEDNEGO zamówienia po ID (update wiersza lub append).
-        Nie nadpisuje całego arkusza — zamówienia innych stanowisk zostają."""
+        """Wysyła tylko zmienione pole zamówienia na bieżący wiersz chmury."""
+        oid = str(oid).strip()
         if not (self.is_online and self.ws_zamowienia):
-            self.db["orders_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("orders")
+            ids.add(oid)
+            self._set_dirty_record_ids("orders", ids)
             return False
-        order = next((o for o in self.orders if str(o.get("id", "")) == str(oid)), None)
+        order = next((o for o in self.orders if str(o.get("id", "")) == oid), None)
         if order is None:
             return False
         try:
             with self.gsheets_lock:
                 rows = self.gw.get_all_values(self.ws_zamowienia)
-            target = next((i for i, r in enumerate(rows, start=1)
-                           if i > 1 and r and str(r[0]).strip() == str(oid)), None)
-            vals = self._orders_row_values(order)
-            if target:
-                self.gw.update_ranges(self.ws_zamowienia,
-                                      [{"range": f"A{target}:J{target}", "values": [vals]}],
-                                      value_input_option="RAW")
-            else:
-                self.gw.append_row(self.ws_zamowienia, vals)
+                target = next((i for i, r in enumerate(rows, start=1)
+                               if i > 1 and r and str(r[0]).strip() == oid), None)
+                changes = self.db.get("orders_changes", {})
+                change = changes.get(oid, {}) if isinstance(changes, dict) else {}
+                vals = (self._merged_order_values(rows[target - 1], order, change) if target
+                        else self._orders_row_values(order))
+                if target:
+                    self.gw.update_ranges(self.ws_zamowienia,
+                                          [{"range": f"A{target}:J{target}", "values": [vals]}],
+                                          value_input_option="RAW")
+                else:
+                    self.gw.append_row(self.ws_zamowienia, vals)
+                order.clear()
+                order.update(self._order_from_row(vals))
+                self.save_orders_local()
+                self._clear_order_change(oid)
             return True
         except Exception as e:
-            self.db["orders_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("orders")
+            ids.add(oid)
+            self._set_dirty_record_ids("orders", ids)
             self.log_error(f"Zapis zamówienia {oid}: {e}")
             return False
 
     def push_all_orders_to_cloud(self) -> bool:
+        ids = self._dirty_record_ids("orders")
+        if not ids and self.db.get("orders_dirty"):
+            ids = {str(o.get("id", "")) for o in self.orders if str(o.get("id", "")).strip()}
+        if not ids:
+            self.db["orders_dirty"] = False
+            save_local_db(self.db)
+            return True
         ok = True
-        for o in list(self.orders):
-            ok = self.push_order_to_cloud(o.get("id", "")) and ok
-        if ok:
+        for oid in sorted(ids):
+            ok = self.push_order_to_cloud(oid) and ok
+        if not self._dirty_record_ids("orders"):
             self.db["orders_dirty"] = False
             save_local_db(self.db)
         return ok
 
     def save_orders_to_cloud(self, reason=""):
-        """Zgodność wsteczna: wysyłka wszystkich lokalnych zamówień pojedynczo."""
+        """Wysyła wyłącznie zamówienia oznaczone jako niezsynchronizowane."""
         return self.push_all_orders_to_cloud()
 
     def create_order(self, code: str, name: str, qty: int, pv: str = "", note: str = ""):
@@ -2288,13 +2646,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "created_by": self.current_user or self.get_operator_signature(),
         }
         self.orders.append(order)
-        self.save_orders_to_cloud(reason="nowe zamówienie")
+        self._mark_order_change(order, ["id", "date", "code", "name", "qty_ordered", "qty_received",
+                                        "status", "pv", "note", "created_by"], is_new=True)
+        self.save_orders_local()
+        self.push_order_to_cloud(order["id"])
         self.log_operation("ZAMOWIENIE", f"{order['id']} | {code} x{qty}")
         self.refresh_reorder_table()
         self.show_toast("Zamówienie utworzone", f"{order['id']}: {code} x{qty} (W DRODZE)", "success")
         return order
 
-    def register_delivery(self, order: dict, qty: int, mag_name: str):
+    def register_delivery(self, order: dict, qty: int, mag_name: str, print_labels=False, label_count=1):
         """Przyjęcie dostawy do zamówienia: dokument PRZYJĘCIA (stan + chmura/kolejka)
         + aktualizacja statusu. Częściowa dostawa → CZĘŚCIOWO, pełna → PRZYJETE."""
         code = order.get("code", "")
@@ -2306,7 +2667,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         qty = min(int(qty), left)
         if qty <= 0 or left <= 0:
             return False
-        mag_name = mag_name if mag_name in WAREHOUSES else "ILOŚĆ_STOK"
+        mag_name = mag_name if mag_name in WAREHOUSES else default_receipt_warehouse(info)
         name = info.get("name", order.get("name", ""))
         doc_id = self.generate_next_id("PRZ")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -2318,29 +2679,26 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "qty": qty, "code": code, "issue_data": [doc_id, now_str, code, name, mag_name, qty],
             "stanowisko": self.get_operator_signature(), "expected": cur_local,
         }
-        self._queue_op_id(op)
-        if self.is_online and self.ws_przyjecia:
-            def _cloud_del():
-                try:
-                    self._apply_cloud_receipt(op)
-                except CloudConflict:
-                    self._ui_after(0, lambda: self.notify_conflict(
-                        "Konflikt stanu — dostawa NIE zapisana w chmurze", f"{doc_id} ({code} +{qty})"))
-                except Exception as e:
-                    self._queue_offline(op)
-                    self.log_error(f"Dostawa -> kolejka offline: {e}")
-            threading.Thread(target=_cloud_del, daemon=True).start()
-        else:
-            self._queue_offline(op)
+        # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle.
+        self._run_cloud_op(
+            op, self._apply_cloud_receipt,
+            on_conflict=lambda: self.notify_conflict(
+                "Konflikt stanu — dostawa NIE zapisana w chmurze", f"{doc_id} ({code} +{qty})"),
+            on_error=lambda e: self.log_error(f"Dostawa {doc_id}: {e or 'tryb offline'} — operacja w kolejce"),
+        )
         order["qty_received"] = self.get_safe_int(order.get("qty_received", 0)) + qty
         order["status"] = self._order_status(order)
-        self.save_orders_to_cloud(reason=f"dostawa do {order['id']}")
+        self._mark_order_change(order, ["qty_received", "status"], received_delta=qty)
+        self.save_orders_local()
+        self.push_order_to_cloud(order["id"])
         self.log_operation("DOSTAWA_ZAMOWIENIA", f"{order['id']} | {code} +{qty} ({order['status']})")
         self.refresh_stan_magazynowy()
         self.refresh_reorder_table()
         self.refresh_required_stock_table()
         self.refresh_dashboard()
         self.refresh_orders_dialog_if_open()
+        if print_labels:
+            self._print_receipt_labels(code, info, mag_name, label_count)
         self.show_toast("Dostawa przyjęta", f"{order['id']}: +{qty} {code} → {order['status']}", "success")
         return True
 
@@ -3219,7 +3577,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
     def _set_required_stock_value(self, barcode_val: str, new_qty: int, part_name: str = None, sync_cloud: bool = True, wh_key: str = "ILOŚĆ_STOK"):
         """Centralna metoda zapisująca i synchronizująca 'Wymagane' (STOK lub S2I3) wszędzie w aplikacji."""
-        clean_code = str(barcode_val).strip().replace(" ", "").upper()
+        clean_code = norm_code(barcode_val)
         raw_code = str(barcode_val).strip()
         qty = max(0, int(new_qty))
         is_s2 = wh_key == "ILOŚĆ_S2I3"
@@ -3251,7 +3609,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         records = self.gw.get_all_values(self.ws_stok_wym)
                         found_row = None
                         for idx, r in enumerate(records[1:], start=2):
-                            if r and str(r[0]).strip().replace(" ", "").upper() == clean_code:
+                            if r and norm_code(r[0]) == clean_code:
                                 found_row = idx
                                 break
                         if found_row:
@@ -3279,7 +3637,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         is_s2 = wh_key == "ILOŚĆ_S2I3"
         target_dict = self.stok_wymagane_s2i3_dict if is_s2 else self.stok_wymagane_dict
         wh_label = "S2I3 (Stok 2/3)" if is_s2 else "STOKU"
-        clean_code = str(barcode_val).strip().replace(" ", "").upper()
+        clean_code = norm_code(barcode_val)
         raw_code = str(barcode_val).strip()
         cur_req = target_dict.get(
             raw_code,
@@ -3362,22 +3720,48 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return op["op_id"]
 
     def sync_offline_data(self, dry_run=False):
-        """Wysyła zaległe zmiany po odzyskaniu sieci. Delta jest aplikowana do BIEŻĄCEJ
-        wartości w chmurze; gdy chmura różni się od wartości oczekiwanej (ktoś zmienił w
-        międzyczasie), operacja trafia do rejestru konfliktów zamiast cicho nadpisywać.
-        Operacje są idempotentne (op_id + sprawdzenie dokumentu), a synchronizacja jest
-        chroniona blokadą — nie da się jej uruchomić równolegle.
-        dry_run=True: tylko raport (lista (op, status, szczegóły)) bez zapisów w chmurze."""
-        if self.closing or not self.is_online:
-            return None
+        """Uruchamia jedyny wątek wysyłki kolejki; dry_run pozostaje odczytem."""
         if dry_run:
             return self._dry_run_offline_queue()
-        if not self._sync_lock.acquire(blocking=False):
+        if self.closing or not self.is_online:
             return None
-        try:
-            return self._sync_offline_data_locked()
-        finally:
-            self._sync_lock.release()
+        self._ensure_cloud_sender()
+        self._cloud_wakeup.set()
+        return None
+
+    def _ensure_cloud_sender(self):
+        with self._cloud_sender_lock:
+            if self._cloud_sender_thread and self._cloud_sender_thread.is_alive():
+                return
+            self._cloud_sender_thread = threading.Thread(
+                target=self._cloud_sender_loop,
+                name="magazyn-cloud-fifo",
+                daemon=True,
+            )
+            self._cloud_sender_thread.start()
+
+    def _cloud_sender_loop(self):
+        """Jeden stały wątek FIFO; nowe operacje są obsługiwane w tej samej pętli."""
+        while not getattr(self, "closing", False):
+            self._cloud_wakeup.wait(3.0)
+            self._cloud_wakeup.clear()
+            if getattr(self, "closing", False) or not self.is_online:
+                continue
+            try:
+                if not self._sync_lock.acquire(blocking=False):
+                    continue
+                try:
+                    processed = self._sync_offline_data_locked()
+                    if processed and not self.db.get("offline_queue"):
+                        self._ui_after(0, lambda: self.show_toast(
+                            "Zsynchronizowano",
+                            "Wszystkie oczekujące operacje zostały zapisane w chmurze.",
+                            "success",
+                        ))
+                finally:
+                    self._sync_lock.release()
+            except Exception as e:
+                self.log_error(f"Wątek wysyłki kolejki: {e}")
 
     def _dry_run_offline_queue(self):
         report = []
@@ -3391,20 +3775,43 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return report
 
     def _sync_offline_data_locked(self):
-        queue = list(self.db.get("offline_queue", []))
-        for op in queue:
-            self._queue_op_id(op)
-        done_ids = set()
-        conflict_ids = set()
+        """Przetwarza kolejny element FIFO i zatrzymuje się przy pierwszym błędzie.
+        Po każdej potwierdzonej operacji czyta kolejkę ponownie, więc operacje
+        dodane w trakcie wysyłki również zostaną obsłużone we właściwej kolejności.
+        """
+        processed = False
         conflicts_before = len(self.db.get("conflicts", []))
-        for op in queue:
+        while not getattr(self, "closing", False):
+            with _DB_LOCK:
+                queue = self.db.get("offline_queue", [])
+                cancelled = [q for q in queue if q.get("_cancelled")]
+                if cancelled:
+                    cancelled_ids = {id(q) for q in cancelled}
+                    self.db["offline_queue"] = [q for q in queue if id(q) not in cancelled_ids]
+                    save_local_db(self.db, force=True)
+                    queue = self.db["offline_queue"]
+                op = queue[0] if queue else None
+            if op is None:
+                break
+            self._queue_op_id(op)
+            op_id = op["op_id"]
+            handler = self._cloud_callbacks.get(op_id, {})
             try:
+                if op.get("_cancelled"):
+                    self._dequeue_op(op_id)
+                    continue
+                op.setdefault("_cloud", {})["sending"] = True
+                with _DB_LOCK:
+                    save_local_db(self.db, force=True)
                 op_type = op.get("type")
                 if op_type == "UNDO":
                     self._apply_offline_undo(op)
-                    done_ids.add(op["op_id"])
-                    continue
-                if op_type == "WYDANIE":
+                    ok = True
+                elif self._as_enabled() and op_type in {"WYDANIE", "PRZYJECIE", "ZWROT", "PRZESUNIECIE", "KOREKTA"}:
+                    ok = self._apply_cloud_via_apps_script(op)
+                elif handler.get("apply_fn") is not None:
+                    ok = handler["apply_fn"](op)
+                elif op_type == "WYDANIE":
                     ok = self._apply_cloud_issue(op)
                 elif op_type == "PRZYJECIE":
                     ok = self._apply_cloud_receipt(op)
@@ -3412,6 +3819,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     ok = self._apply_cloud_return(op)
                 elif op_type == "PRZESUNIECIE":
                     ok = self._apply_cloud_transfer(op)
+                elif op_type == "KOREKTA":
+                    ok = self._apply_cloud_korekta(op)
                 elif op_type == "REMANENT":
                     ok = self._apply_cloud_remanent(op)
                 elif op_type == "HISTORIA":
@@ -3432,40 +3841,77 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     ok = True
                 else:
                     ok = True
-                if ok:
-                    done_ids.add(op["op_id"])
-                else:
-                    op["error"] = "konflikt wartości w chmurze — wymaga decyzji"
-                    conflict_ids.add(op["op_id"])
-            except CloudConflict:
-                done_ids.add(op["op_id"])
+                if not ok:
+                    previous_error = op.get("error")
+                    error_text = str(previous_error or "operacja odrzucona przez chmurę")
+                    op["error"] = error_text
+                    op.setdefault("_cloud", {})["sending"] = False
+                    permanent = not previous_error or self._is_permanent_operation_error(RuntimeError(error_text))
+                    if permanent:
+                        self._store_conflict(op, op.get("expected"), error_text)
+                        self._dequeue_op(op_id)
+                        processed = True
+                        self._cloud_callbacks.pop(op_id, None)
+                        if handler.get("on_conflict"):
+                            self._ui_after(0, handler["on_conflict"])
+                        continue
+                    with _DB_LOCK:
+                        save_local_db(self.db, force=True)
+                    if handler.get("on_error"):
+                        self._ui_after(0, lambda h=handler: h["on_error"](None))
+                    break
+                op.setdefault("_cloud", {})["sending"] = False
+                op.setdefault("_cloud", {})["done"] = True
+                self._dequeue_op(op_id)
+                processed = True
+                self._cloud_callbacks.pop(op_id, None)
+                if handler.get("on_success"):
+                    self._ui_after(0, handler["on_success"])
+            except CloudConflict as e:
+                op.setdefault("_cloud", {})["sending"] = False
+                if not any(c.get("op", {}).get("op_id") == op_id for c in self.db.get("conflicts", [])):
+                    self._store_conflict(op, op.get("expected"), str(e))
+                self._dequeue_op(op_id)
+                processed = True
+                self._cloud_callbacks.pop(op_id, None)
+                if handler.get("on_conflict"):
+                    self._ui_after(0, handler["on_conflict"])
             except Exception as e:
                 op["error"] = str(e)
+                op.setdefault("_cloud", {})["sending"] = False
+                if self._is_permanent_operation_error(e):
+                    self._store_conflict(op, op.get("expected"), str(e))
+                    self._dequeue_op(op_id)
+                    processed = True
+                    self._cloud_callbacks.pop(op_id, None)
+                    if handler.get("on_conflict"):
+                        self._ui_after(0, handler["on_conflict"])
+                    continue
+                with _DB_LOCK:
+                    save_local_db(self.db, force=True)
                 self.log_error(f"Kolejka offline - blad operacji {op.get('type')}: {e}")
-        if done_ids or conflict_ids:
-            with _DB_LOCK:
-                self.db["offline_queue"] = [o for o in self.db.get("offline_queue", [])
-                                            if o.get("op_id") not in done_ids
-                                            and o.get("op_id") not in conflict_ids]
-                save_local_db(self.db)
+                if handler.get("on_error"):
+                    self._ui_after(0, lambda h=handler, e=e: h["on_error"](e))
+                break
 
-        logs_to_sync = self.db.get("offline_logs", [])
+        logs_to_sync = list(self.db.get("offline_logs", []))
         if logs_to_sync and self.ws_log_data:
             try:
                 with self.gsheets_lock:
                     self.gw.append_rows(self.ws_log_data, logs_to_sync)
                 with _DB_LOCK:
-                    self.db["offline_logs"] = []
-                    save_local_db(self.db)
+                    remaining = list(self.db.get("offline_logs", []))
+                    for row in logs_to_sync:
+                        if remaining and remaining[0] == row:
+                            remaining.pop(0)
+                    self.db["offline_logs"] = remaining
+                    save_local_db(self.db, force=True)
             except Exception as e:
                 self.log_error(f"Blad synchronizacji logow: {e}")
 
         try:
             unsent = self.gw.flush_batches()
-            if unsent:
-                with _DB_LOCK:
-                    self.db.setdefault("offline_logs", []).extend(unsent)
-                    save_local_db(self.db)
+            self._handle_unsent_buffers(unsent)
         except Exception as e:
             self.log_error(f"Blad zapisu wsadowego: {e}")
 
@@ -3474,8 +3920,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self._ui_after(0, lambda: self.show_toast(
                 "Konflikty synchronizacji",
                 "Wykryto zmiany równoczesne - Narzędzia > Kolejka offline i konflikty.",
-                "warning", duration=6000))
-        self._ui_after(0, lambda: self._post_sync_consistency_check())
+                "warning", duration=6000,
+            ))
+        if processed:
+            self._ui_after(0, self._post_sync_consistency_check)
+        return processed
 
     def build_tab_fgazy(self):
         """Zakładka F-Gazy: pełna aplikacja fgaz (butle, operacje terenowe,
@@ -3493,9 +3942,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         try:
             issues, bilans_issues = self._quick_consistency_check()
             total = len(issues) + len(bilans_issues)
-            if total == 0:
-                self.show_toast("Spójność po synchronizacji", "OK — brak rozbieżności.", "success", duration=3500)
-            else:
+            if total:
                 self.show_toast(
                     "Spójność po synchronizacji",
                     f"{total} rozbieżności (negatywy/duplikaty: {len(issues)}, bilans historia vs stan: {len(bilans_issues)}). "
@@ -3512,8 +3959,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         rows = self.arkusz1_data[1:] if self.arkusz1_data else []
         codes_count = {}
         for i, r in enumerate(rows, start=2):
-            code = str(r[0]).strip() if r else ""
-            clean = code.replace(" ", "").upper()
+            code = norm_code(r[0]) if r else ""
+            clean = norm_code(code)
             if not clean:
                 continue
             codes_count.setdefault(clean, []).append(i)
@@ -3528,7 +3975,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         hist = {}
         for n in self._collect_history():
             try:
-                code = str(n[3]).strip().replace(" ", "").upper()
+                code = norm_code(n[3])
                 qty = self._hist_qty_int(n[6])
                 typ = str(n[1]).upper()
                 if not code:
@@ -3544,6 +3991,85 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             if abs(total - delta) > 2:
                 bilans_issues.append((clean, delta, total))
         return issues, bilans_issues
+
+    def _batch_flush_loop(self):
+        """Okresowy flush; niewysłane bufory pozostają trwałe i wracają do arkusza."""
+        if getattr(self, "closing", False):
+            return
+        try:
+            self._handle_unsent_buffers(self.gw.flush_batches())
+        except Exception as e:
+            self.log_error(f"Okresowy flush buforów: {e}")
+        timer = threading.Timer(5.0, self._batch_flush_loop)
+        timer.daemon = True
+        timer.start()
+
+    def _reapply_pending_ops(self):
+        """ETAP 2: po odświeżeniu z chmury dolicza do widoku operacje wciąż
+        oczekujące w kolejce offline — inaczej odświeżenie zgubiłoby ich
+        lokalne stany. NIEWPISANE nie zmienia żadnego stanu."""
+        col_to_wh = {meta["sheet_col"]: wh for wh, meta in WAREHOUSES.items()}
+        for op in self.db.get("offline_queue", []):
+            op_type = op.get("type")
+            code = norm_code(op.get("code", ""))
+            if op_type == "PART_APPEND":
+                row = op.get("row") or []
+                if code and row and code not in self.products_db:
+                    self.products_db[code] = {
+                        "name": str(row[1]) if len(row) > 1 else "",
+                        "stocks": {
+                            wh: self.get_safe_int(row[meta["col_idx"]])
+                            for wh, meta in WAREHOUSES.items()
+                            if len(row) > meta["col_idx"]
+                        },
+                        "locations": self._parse_locations(str(row[8]) if len(row) > 8 else ""),
+                        "row_index": -1,
+                        "cost": self.get_safe_float(row[10]) if len(row) > 10 else 0.0,
+                        "net": self.get_safe_float(row[11]) if len(row) > 11 else 0.0,
+                        "gross": self.get_safe_float(row[12]) if len(row) > 12 else 0.0,
+                        "alts": [], "zamiennik": norm_code(row[9]) if len(row) > 9 else "",
+                    }
+                    self.parts_list.append(f"{row[0]} | {self.products_db[code]['name']}")
+                continue
+            info = self.products_db.get(code)
+            if not info:
+                continue
+            stocks = info.setdefault("stocks", {})
+            qty = self.get_safe_int(op.get("qty", 0))
+            if op_type == "WYDANIE":
+                if is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane")):
+                    continue
+                wh = op.get("mag_name")
+                stocks[wh] = self.get_safe_int(stocks.get(wh, 0)) - qty
+            elif op_type in ("PRZYJECIE", "ZWROT", "KOREKTA"):
+                if op_type == "ZWROT" and (is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))):
+                    continue
+                wh = op.get("mag_name")
+                stocks[wh] = self.get_safe_int(stocks.get(wh, 0)) + qty
+            elif op_type == "PRZESUNIECIE":
+                src = col_to_wh.get(op.get("col_from"))
+                dst = col_to_wh.get(op.get("col_to"))
+                if src:
+                    stocks[src] = self.get_safe_int(stocks.get(src, 0)) - qty
+                if dst:
+                    stocks[dst] = self.get_safe_int(stocks.get(dst, 0)) + qty
+
+    def _sync_refresh_loop(self):
+        """ETAP 2: automatyczne ponawianie kolejki offline i odświeżanie tła
+        co 20 s. Po zsynchronizowaniu ostatniej oczekującej operacji pokazuje
+        „Zsynchronizowano” (zapis w chmurze potwierdzony)."""
+        if getattr(self, "closing", False):
+            return
+        try:
+            if self.is_online:
+                self.sync_offline_data()
+                self.start_refresh_data(quiet=True)
+                self._ui_after(0, self._update_offline_queue_label)
+        except Exception as e:
+            self.log_error(f"Cykl synchronizacji/odświeżania: {e}")
+        timer = threading.Timer(20.0, self._sync_refresh_loop)
+        timer.daemon = True
+        timer.start()
 
     def _update_offline_queue_label(self):
         n_q = len(self.db.get("offline_queue", []))
@@ -3637,20 +4163,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         threading.Thread(target=self._auto_notify_loop, daemon=True).start()
         self.start_refresh_data()
 
-    def start_refresh_data(self):
+    def start_refresh_data(self, quiet: bool = False):
         if getattr(self, "_refresh_in_progress", False):
-            self.update_status("Odświeżanie już trwa — poczekaj na zakończenie.")
+            if not quiet:
+                self._ui_after(0, lambda: self.update_status("Odświeżanie już trwa — poczekaj na zakończenie."))
             return
         self._refresh_in_progress = True
-        self.update_status("Pobieranie danych z Google Sheets...")
-        self.lbl_cloud_status.config(text="Synchronizacja z Google Sheets...", bootstyle="warning")
-        if hasattr(self, "btn_refresh_wyd"):
-            self.btn_refresh_wyd.config(state=tk.DISABLED)
-        if hasattr(self, "btn_refresh_prz"):
-            self.btn_refresh_prz.config(state=tk.DISABLED)
+        if not quiet:
+            def _set_busy():
+                self.update_status("Pobieranie danych z Google Sheets...")
+                self.lbl_cloud_status.config(text="Synchronizacja z Google Sheets...", bootstyle="warning")
+                if hasattr(self, "btn_refresh_wyd"):
+                    self.btn_refresh_wyd.config(state=tk.DISABLED)
+                if hasattr(self, "btn_refresh_prz"):
+                    self.btn_refresh_prz.config(state=tk.DISABLED)
+            self._ui_after(0, _set_busy)
+
         def _refresh_worker():
             try:
-                self.refresh_data_thread()
+                self.refresh_data_thread(background=quiet)
             finally:
                 self._refresh_in_progress = False
 
@@ -3669,7 +4200,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 rows = self.gw.get_all_values(self.ws_demobil_czesci)
             for r in rows[1:]:
                 if len(r) > DEMOBIL_PART_COL and str(r[DEMOBIL_PART_COL]).strip():
-                    key = str(r[DEMOBIL_PART_COL]).strip().replace(" ", "").upper()
+                    key = norm_code(r[DEMOBIL_PART_COL])
                     counts[key] = counts.get(key, 0) + 1
         except Exception as e:
             self.log_error(f"Odczyt DEMOBIL/{DEMOBIL_CZESCI_SHEET}: {e}")
@@ -3687,24 +4218,109 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.db["repairs"] = self.repairs
             save_local_db(self.db)
 
+    def _repair_from_row(self, row) -> dict:
+        r = list(row or [])
+        g = lambda i: str(r[i]).strip() if len(r) > i else ""
+        try:
+            positions = json.loads(g(3)) if g(3) else []
+        except Exception:
+            positions = []
+        if not isinstance(positions, list):
+            positions = []
+        return {"rep": g(0).upper(), "date": g(1), "employee": g(2), "positions": positions,
+                "settled": g(4).upper() in ("TAK", "TRUE", "1", "YES"), "settled_by": g(5),
+                "settled_at": g(6), "note": g(7)}
+
+    def _mark_repair_change(self, rep: str, fields, position_delta: dict = None,
+                            settlement: dict = None, is_new: bool = False):
+        rep = str(rep or "").strip().upper()
+        if not rep:
+            return
+        changes = self.db.setdefault("repairs_changes", {})
+        if not isinstance(changes, dict):
+            changes = {}
+            self.db["repairs_changes"] = changes
+        item = changes.setdefault(rep, {"fields": [], "position_deltas": [], "is_new": False})
+        item["fields"] = sorted(set(item.get("fields", [])) | set(fields))
+        if position_delta:
+            item.setdefault("position_deltas", []).append(dict(position_delta))
+        if settlement:
+            item.update(dict(settlement))
+        item["is_new"] = bool(item.get("is_new") or is_new)
+        ids = self._dirty_record_ids("repairs")
+        ids.add(rep)
+        self._set_dirty_record_ids("repairs", ids)
+        save_local_db(self.db)
+
+    def _clear_repair_change(self, rep: str):
+        changes = self.db.get("repairs_changes", {})
+        if isinstance(changes, dict):
+            changes.pop(str(rep).upper(), None)
+        ids = self._dirty_record_ids("repairs")
+        ids.discard(str(rep).upper())
+        self._set_dirty_record_ids("repairs", ids)
+
+    def _merged_repair_card(self, remote_card: dict, local_card: dict, change: dict) -> dict:
+        change = change or {}
+        if not remote_card:
+            return local_card
+        merged = dict(remote_card)
+        merged["positions"] = [dict(p) for p in remote_card.get("positions", [])]
+        fields = set((change or {}).get("fields", []))
+        deltas = list((change or {}).get("position_deltas", []))
+        if deltas:
+            for delta in deltas:
+                code = norm_code(delta.get("code", ""))
+                delta_qty = self.get_safe_int(delta.get("qty", 0))
+                match = next((p for p in merged["positions"]
+                              if norm_code(p.get("code", "")) == code), None)
+                if match is None:
+                    if delta_qty > 0:
+                        merged["positions"].append({
+                            "code": code, "name": delta.get("name", ""), "qty": delta_qty,
+                            "return": bool(delta.get("return")), "cost": self.get_safe_float(delta.get("cost", 0.0)),
+                        })
+                    continue
+                new_qty = self.get_safe_int(match.get("qty", 0)) + delta_qty
+                if new_qty <= 0:
+                    merged["positions"].remove(match)
+                else:
+                    match["qty"] = new_qty
+                    if delta_qty > 0:
+                        match["name"] = delta.get("name", match.get("name", ""))
+                        match["return"] = bool(match.get("return")) or bool(delta.get("return"))
+                        match["cost"] = self.get_safe_float(delta.get("cost", match.get("cost", 0.0)))
+        elif "positions" in fields:
+            merged["positions"] = [dict(p) for p in local_card.get("positions", [])]
+        for field in ("date", "employee", "note"):
+            if field in fields:
+                merged[field] = local_card.get(field, "")
+        if "settled" in fields or "settled" in change:
+            merged["settled"] = bool(change.get("settled", local_card.get("settled", False)))
+            merged["settled_by"] = change.get("settled_by", local_card.get("settled_by", ""))
+            merged["settled_at"] = change.get("settled_at", local_card.get("settled_at", ""))
+        return merged
+
     def load_repairs_from_cloud(self):
         if not (self.is_online and self.ws_naprawy):
             return
         try:
             rows = self.gw.get_all_values(self.ws_naprawy)
+            remote_cards = [self._repair_from_row(r) for r in rows[1:] if r and str(r[0]).strip()]
+            dirty_ids = self._dirty_record_ids("repairs")
+            if not dirty_ids and self.db.get("repairs_dirty"):
+                dirty_ids = {str(r).upper() for r in self.repairs if str(r).strip()}
+            dirty_norms = {self._norm_rep(rep) for rep in dirty_ids}
+            local_by_norm = {self._norm_rep(rep): (rep, card) for rep, card in self.repairs.items()}
+            remote_norms = {self._norm_rep(c["rep"]) for c in remote_cards}
             repairs = {}
-            for r in rows[1:]:
-                if not r or not str(r[0]).strip():
-                    continue
-                g = lambda i: str(r[i]).strip() if len(r) > i else ""
-                rep = g(0).upper()
-                try:
-                    positions = json.loads(g(3)) if g(3) else []
-                except Exception:
-                    positions = []
-                repairs[rep] = {"rep": rep, "date": g(1), "employee": g(2), "positions": positions,
-                                "settled": g(4).upper() in ("TAK", "TRUE", "1", "YES"),
-                                "settled_by": g(5), "settled_at": g(6), "note": g(7)}
+            for card in remote_cards:
+                norm = self._norm_rep(card["rep"])
+                local_entry = local_by_norm.get(norm)
+                repairs[card["rep"]] = local_entry[1] if norm in dirty_norms and local_entry else card
+            for norm, (key, card) in local_by_norm.items():
+                if norm in dirty_norms and norm not in remote_norms:
+                    repairs[key] = card
             self.repairs = repairs
             self.save_repairs_local()
             self._ui_after(0, self.refresh_zwroty_tab)
@@ -3718,78 +4334,108 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 c.get("settled_at", ""), c.get("note", "")]
 
     def push_repair_to_cloud(self, rep: str) -> bool:
-        """Upsert JEDNEJ karty REP po numerze REP (update wiersza lub append).
-        Nie nadpisuje całego arkusza — karty innych stanowisk zostają nietknięte."""
+        """Scala zmiany karty z bieżącym wierszem NAPRAWY zamiast nadpisywać cache."""
+        rep = str(rep or "").strip().upper()
         if not (self.is_online and self.ws_naprawy):
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("repairs")
+            ids.add(rep)
+            self._set_dirty_record_ids("repairs", ids)
             return False
-        card = self.repairs.get(rep)
+        card_key = next((key for key in self.repairs if self._norm_rep(key) == self._norm_rep(rep)), rep)
+        card = self.repairs.get(card_key)
         if card is None:
             return False
+        rep = str(card.get("rep", rep)).strip().upper()
         try:
             with self.gsheets_lock:
                 rows = self.gw.get_all_values(self.ws_naprawy)
-            target = next((i for i, r in enumerate(rows, start=1)
-                           if i > 1 and r and str(r[0]).strip().upper() == rep), None)
-            vals = self._repairs_row_values(card)
-            if target:
-                self.gw.update_ranges(self.ws_naprawy,
-                                      [{"range": f"A{target}:H{target}", "values": [vals]}],
-                                      value_input_option="RAW")
-            else:
-                self.gw.append_row(self.ws_naprawy, vals)
+                target = next((i for i, r in enumerate(rows, start=1)
+                               if i > 1 and r and self._norm_rep(r[0]) == self._norm_rep(rep)), None)
+                remote_card = self._repair_from_row(rows[target - 1]) if target else None
+                changes = self.db.get("repairs_changes", {})
+                change = changes.get(rep, {}) if isinstance(changes, dict) else {}
+                if not change:
+                    change = {"fields": ["date", "employee", "positions", "settled", "settled_by", "settled_at", "note"]}
+                merged = self._merged_repair_card(remote_card, card, change) if remote_card else card
+                vals = self._repairs_row_values(merged)
+                if target:
+                    self.gw.update_ranges(self.ws_naprawy,
+                                          [{"range": f"A{target}:H{target}", "values": [vals]}],
+                                          value_input_option="RAW")
+                else:
+                    self.gw.append_row(self.ws_naprawy, vals)
+                self.repairs[card_key] = merged
+                self.save_repairs_local()
+                self._clear_repair_change(rep)
             return True
         except Exception as e:
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
+            ids = self._dirty_record_ids("repairs")
+            ids.add(rep)
+            self._set_dirty_record_ids("repairs", ids)
             self.log_error(f"Zapis karty NAPRAWY {rep}: {e}")
             return False
 
     def push_all_repairs_to_cloud(self) -> bool:
-        """Wysyła lokalne karty pojedynczo (upsert po REP). Bezpieczne przy wielu stanowiskach."""
+        ids = self._dirty_record_ids("repairs")
+        if not ids and self.db.get("repairs_dirty"):
+            ids = {str(r).upper() for r in self.repairs if str(r).strip()}
+        if not ids:
+            self.db["repairs_dirty"] = False
+            save_local_db(self.db)
+            return True
         ok = True
-        for rep in list(self.repairs.keys()):
+        for rep in sorted(ids):
             ok = self.push_repair_to_cloud(rep) and ok
-        if ok:
+        if not self._dirty_record_ids("repairs"):
             self.db["repairs_dirty"] = False
             save_local_db(self.db)
         return ok
 
     def save_repairs_to_cloud(self, reason=""):
-        """Zgodność wsteczna: zapis pojedynczej zmienionej karty (reason opcjonalny)."""
+        """Wysyła wyłącznie karty oznaczone jako niezsynchronizowane."""
         return self.push_all_repairs_to_cloud()
 
     def _upsert_repair_position(self, rep: str, code: str, name: str, qty: int,
                                 req_return: bool, cost: float, date: str):
         """Dopisuje/łączy pozycję wydanej części w karcie naprawy REP."""
-        card = self.repairs.get(rep)
+        rep = str(rep or "").strip().upper()
+        card = self._find_repair_card(rep)
+        is_new = card is None
+        reopened = False
         if card is None:
             card = {"rep": rep, "date": date, "employee": self.current_user or "",
                     "positions": [], "settled": False, "settled_by": "", "settled_at": "", "note": ""}
             self.repairs[rep] = card
         elif card.get("settled") and req_return:
-            # Nowe wydanie do tej samej REP po rozliczeniu = nowy cykl naprawy;
-            # rozliczenie DEMOBIL-owe nadal nie jest cofane samo z siebie.
+            reopened = True
             card["settled"] = False
             card["settled_by"] = ""
             card["settled_at"] = ""
             self.log_operation("NAPRAWA_REOTWARCIE", f"{rep} — nowa pozycja po rozliczeniu")
+        clean_code = norm_code(code or "")
         for p in card["positions"]:
-            if str(p.get("code", "")).upper() == code:
+            if norm_code(p.get("code", "")) == clean_code:
                 p["qty"] = self.get_safe_int(p.get("qty", 0)) + qty
                 p["return"] = bool(p.get("return")) or req_return
                 p["cost"] = cost
                 break
         else:
-            card["positions"].append({"code": code, "name": name, "qty": qty,
+            card["positions"].append({"code": clean_code, "name": name, "qty": qty,
                                       "return": bool(req_return), "cost": cost})
+        fields = ["positions"]
+        settlement = None
+        if reopened:
+            fields += ["settled", "settled_by", "settled_at"]
+            settlement = {"settled": False, "settled_by": "", "settled_at": ""}
+        self._mark_repair_change(
+            card["rep"], fields,
+            position_delta={"code": clean_code, "name": name, "qty": qty,
+                            "return": bool(req_return), "cost": cost},
+            settlement=settlement, is_new=is_new,
+        )
         self.save_repairs_local()
         if self.is_online and self.ws_naprawy:
-            threading.Thread(target=self.push_repair_to_cloud, args=(rep,), daemon=True).start()
-        else:
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
+            threading.Thread(target=self.push_repair_to_cloud, args=(card["rep"],), daemon=True).start()
 
     @staticmethod
     def _norm_rep(value) -> str:
@@ -3813,26 +4459,26 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def _undo_repair_position(self, pv_val: str, code: str, qty: int):
         """Cofnięcie wydania REP: koryguje/usuwa pozycję w karcie naprawy, żeby
         naprawa nie czekała na zwrot po cofniętym wydaniu."""
-        rep = str(pv_val or "").strip()
+        rep = re.split(r"\s+\[PONAD STAN:", str(pv_val or ""), maxsplit=1)[0].strip()
         if not rep:
             return
         card = self._find_repair_card(rep)
         if not card:
             return
+        clean_code = norm_code(code or "")
+        qty = max(1, self.get_safe_int(qty) or 1)
         for p in list(card.get("positions", [])):
-            if str(p.get("code", "")).replace(" ", "").upper() == code:
+            if norm_code(p.get("code", "")) == clean_code:
                 p["qty"] = self.get_safe_int(p.get("qty", 0)) - qty
                 if p["qty"] <= 0:
                     card["positions"].remove(p)
                 break
-        if not card.get("positions"):
-            self.repairs.pop(card["rep"], None)
+        card["positions"] = list(card.get("positions", []))
+        self._mark_repair_change(card["rep"], ["positions"],
+                                 position_delta={"code": clean_code, "qty": -qty})
         self.save_repairs_local()
         if self.is_online and self.ws_naprawy:
             threading.Thread(target=self.push_repair_to_cloud, args=(card["rep"],), daemon=True).start()
-        else:
-            self.db["repairs_dirty"] = True
-            save_local_db(self.db)
         self.refresh_zwroty_tab()
 
     def _load_demobil_returns(self) -> list:
@@ -3901,8 +4547,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
     def _rep_substitutes(self, code: str) -> set:
         info = self.products_db.get(code, {})
-        subs = {str(a).replace(" ", "").upper() for a in info.get("alts", []) if str(a).strip()}
-        zam = str(info.get("zamiennik", "") or "").replace(" ", "").upper()
+        subs = {norm_code(a) for a in info.get("alts", []) if str(a).strip()}
+        zam = norm_code(info.get("zamiennik", "") or "")
         if zam:
             subs.add(zam)
         subs.discard(code)
@@ -3923,7 +4569,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         pool = list(entries)
         details, all_ok = [], True
         for p in required:
-            code = str(p.get("code", "")).replace(" ", "").upper()
+            code = norm_code(p.get("code", ""))
             acceptable = {code} | self._rep_substitutes(code)
             need = self.get_safe_int(p.get("qty", 0))
             matched, remaining = 0, []
@@ -3942,17 +4588,44 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return "CHECK", {"positions": details}
         return "WAITING", {"positions": details}
 
-    def refresh_data_thread(self):
+    def refresh_data_thread(self, background: bool = False):
         if not self.is_online:
             self._ui_after(0, lambda: self.update_status("Tryb offline - odświeżanie z pamięci lokalnej"))
             self._ui_after(0, self.update_gui_after_refresh)
             return
 
         try:
-            self.arkusz1_data = self.gw.get_all_values(self.ws_arkusz1)
-            stok_wym_data = self.gw.get_all_values(self.ws_stok_wym)
-            self.demobil_stock = self._load_demobil_stock()
-            self.refresh_demobil_returns()
+            previous_signature = getattr(self, "_last_refresh_signature", None)
+            now = time.time()
+            aux_due = not background or now - getattr(self, "_aux_read_at", 0) >= 300
+            demobil_due = not background or now - getattr(self, "_demobil_read_at", 0) >= 300
+            main_sheets = [self.ws_arkusz1, self.ws_stok_wym]
+            if aux_due:
+                main_sheets.extend([
+                    self.ws_historia, self.ws_log_data, self.ws_wydania, self.ws_przyjecia,
+                ])
+            rows_by_title = self.gw.get_all_values_batch(self.spreadsheet, main_sheets)
+            self.arkusz1_data = rows_by_title.get(self.ws_arkusz1.title, [])
+            stok_wym_data = rows_by_title.get(self.ws_stok_wym.title, [])
+            if aux_due:
+                self._aux_rows = {
+                    title: rows_by_title.get(title, [])
+                    for title in (
+                        getattr(self.ws_historia, "title", None),
+                        getattr(self.ws_log_data, "title", None),
+                        getattr(self.ws_wydania, "title", None),
+                        getattr(self.ws_przyjecia, "title", None),
+                    )
+                    if title
+                }
+                self._aux_read_at = now
+                if self.ws_historia:
+                    self._historia_rows_cache = rows_by_title.get(self.ws_historia.title, [])[1:]
+                    self._historia_rows_time = now
+            if demobil_due:
+                self.demobil_stock = self._load_demobil_stock()
+                self.refresh_demobil_returns()
+                self._demobil_read_at = now
 
             self.parts_list = []
             new_products_db = {}
@@ -3968,7 +4641,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 for idx, r in enumerate(self.arkusz1_data[start_idx:], start=start_idx + 1):
                     if len(r) >= 1 and (r[0].strip() or (len(r) > 1 and r[1].strip())):
                         raw_code = str(r[0]).strip()
-                        clean_code = raw_code.replace(" ", "").upper()
+                        clean_code = norm_code(raw_code)
                         name = str(r[1]).strip() if len(r) > 1 else "Brak nazwy"
                         if raw_code or name:
                             self.parts_list.append(f"{raw_code} | {name}")
@@ -3978,9 +4651,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
                         alt_list = []
                         if len(r) > 13 and str(r[13]).strip():
-                            alt_list = [a.strip().replace(" ", "").upper()
+                            alt_list = [norm_code(a)
                                         for a in str(r[13]).split(",") if a.strip()]
-                        zam_val = str(r[9]).strip().replace(" ", "").upper() if len(r) > 9 else ""
+                        zam_val = norm_code(r[9]) if len(r) > 9 else ""
                         if zam_val and zam_val != clean_code and zam_val not in alt_list:
                             alt_list.append(zam_val)
                         if not zam_val and alt_list:
@@ -4016,7 +4689,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 for r in stok_wym_data[1:]:
                     if len(r) >= 3 and r[0].strip():
                         c_code = r[0].strip()
-                        clean_c = c_code.replace(" ", "").upper()
+                        clean_c = norm_code(c_code)
                         req_val = self.get_safe_int(r[2])
                         self.stok_wymagane_dict[c_code] = req_val
                         self.stok_wymagane_dict[clean_c] = req_val
@@ -4051,6 +4724,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             except Exception as _pe:
                 self.log_error(f"Historia cen (zapis zmiany): {_pe}")
             self.products_db = new_products_db
+            self._reapply_pending_ops()  # ETAP 2: dolicz oczekujące operacje do widoku
             self._rebuild_alt_map()
             try:
                 self.consistency_warnings = self._compute_consistency_warnings()
@@ -4060,16 +4734,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.db["stock_limits"] = self.stock_limits
             save_local_db(self.db)
 
-            self.activity_feed_items = self._fetch_recent_activity_feed_gspread()
-
+            if aux_due:
+                self.activity_feed_items = self._fetch_recent_activity_feed_gspread(self._aux_rows)
+            signature = (
+                self.arkusz1_data,
+                stok_wym_data,
+                self.db.get("offline_queue", []),
+                self._aux_read_at if aux_due else getattr(self, "_aux_read_at", 0),
+                self._demobil_read_at if demobil_due else getattr(self, "_demobil_read_at", 0),
+            )
+            changed = signature != previous_signature
+            self._last_refresh_signature = signature
             self._ui_after(0, self._update_offline_queue_label)
-            self._ui_after(0, self.update_gui_after_refresh)
+            self._ui_after(0, lambda: self._finish_refresh_ui(changed))
         except Exception as e:
             self.log_error(f"Blad pobierania danych z Google Sheets: {e}")
             self._ui_after(0, lambda: self._set_connection_status("error"))
             self._ui_after(0, lambda e=e: self.update_status(f"Błąd pobierania danych: {e}"))
 
-    def _fetch_recent_activity_feed_gspread(self) -> list:
+    def _fetch_recent_activity_feed_gspread(self, rows_by_title=None) -> list:
         items = []
         try:
             for ws_obj, tab, op_label in [
@@ -4080,8 +4763,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             ]:
                 if not ws_obj:
                     continue
-                with self.gsheets_lock:
-                    rows = self.gw.get_all_values(ws_obj)[1:]
+                if rows_by_title is None:
+                    with self.gsheets_lock:
+                        rows = self.gw.get_all_values(ws_obj)[1:]
+                else:
+                    rows = rows_by_title.get(ws_obj.title, [])[1:]
                 for r in rows[-20:]:
                     if not r:
                         continue
@@ -4110,7 +4796,32 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             pass
         return items[:30]
 
+    def _finish_refresh_ui(self, rebuilt: bool):
+        if rebuilt:
+            self.update_gui_after_refresh()
+            return
+        if hasattr(self, "btn_refresh_wyd"):
+            self.btn_refresh_wyd.config(state=tk.NORMAL)
+        if hasattr(self, "btn_refresh_prz"):
+            self.btn_refresh_prz.config(state=tk.NORMAL)
+        if self.is_online:
+            self.lbl_cloud_status.config(
+                text=f"Google Sheets: Połączono ({len(self.products_db)} poz.)", bootstyle="success"
+            )
+            self.update_status("Dane zaktualizowane i gotowe")
+
     def update_gui_after_refresh(self):
+        selections = []
+        for value in list(self.__dict__.values()):
+            if not (hasattr(value, "selection") and hasattr(value, "get_children")):
+                continue
+            try:
+                selected = value.selection()
+            except Exception:
+                continue
+            if selected:
+                selections.append((value, selected))
+
         self.search_combo_wyd['values'] = self.parts_list
         self.search_combo_prz['values'] = self.parts_list
         if hasattr(self, "pricer_barcode_combo"):
@@ -4136,6 +4847,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 text=f"Google Sheets: Połączono ({len(self.products_db)} poz.)", bootstyle="success"
             )
             self.update_status("Dane zaktualizowane i gotowe")
+
+        for tree, selected in selections:
+            try:
+                existing = set(tree.get_children())
+                restored = [iid for iid in selected if iid in existing]
+                if restored:
+                    tree.selection_set(restored)
+            except Exception:
+                pass
 
     # =========================================================================
     # ZAKŁADKA 1: DASHBOARD & ACTIVITY FEED & REMANENT QUICK START & RAPORT EMAIL
@@ -4164,7 +4884,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Spinbox(ctrl, from_=1, to=9999, textvariable=self.mag_qty_var, width=7).pack(side=tk.LEFT, padx=(0, 14))
         tb.Label(ctrl, text="Magazyn:").pack(side=tk.LEFT, padx=(0, 4))
         self.mag_wh_var = tk.StringVar(value="ILOŚĆ_STOK")
-        tb.Combobox(ctrl, textvariable=self.mag_wh_var, values=list(WAREHOUSES.keys()), state="readonly", width=16).pack(side=tk.LEFT, padx=(0, 14))
+        tb.Combobox(ctrl, textvariable=self.mag_wh_var, values=list(WAREHOUSES.keys()) + ["niewpisana"], state="readonly", width=16).pack(side=tk.LEFT, padx=(0, 14))
         tb.Label(ctrl, text="Przesuń do:").pack(side=tk.LEFT, padx=(0, 4))
         self.mag_to_var = tk.StringVar(value="ILOŚĆ_MAGAZYN")
         tb.Combobox(ctrl, textvariable=self.mag_to_var, values=list(WAREHOUSES.keys()), state="readonly", width=16).pack(side=tk.LEFT)
@@ -4182,6 +4902,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Checkbutton(pv_row, text="Wymaga zwrotu", variable=self.mag_return_var,
                        bootstyle="info-round-toggle").pack(side=tk.LEFT, padx=4)
         mag_pv_ent.bind("<KeyRelease>", self._mag_on_pv_changed)
+
+        label_row = tb.Frame(top)
+        label_row.pack(fill=tk.X, pady=4)
+        self.mag_print_label_var = tk.BooleanVar(value=False)
+        tb.Checkbutton(label_row, text="Drukuj etykietę po przyjęciu", variable=self.mag_print_label_var,
+                       bootstyle="info-round-toggle").pack(side=tk.LEFT, padx=4)
+        self.mag_label_qty_var = tk.IntVar(value=1)
+        tb.Label(label_row, text="Liczba etykiet:").pack(side=tk.LEFT, padx=(8, 4))
+        tb.Spinbox(label_row, from_=1, to=999, textvariable=self.mag_label_qty_var, width=6).pack(side=tk.LEFT)
 
         actions = tb.Frame(top)
         actions.pack(fill=tk.X, pady=8)
@@ -4216,26 +4945,49 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         try:
             _found, clean, _alt = self.resolve_barcode(raw)
         except Exception:
-            clean = raw.replace(" ", "").upper()
+            clean = norm_code(raw)
         self.mag_scan_var.set(clean)
         code, info = self._mag_part()
         if not info:
             self.mag_info_lbl.config(text=f"{clean}: nie znaleziono w kartotece — sprawdź kod.", bootstyle="danger")
             return
+        self.mag_wh_var.set(default_receipt_warehouse(info))
         st = info.get("stocks", {})
         summ = " | ".join(f"{WAREHOUSES[w]['short']}: {self.get_safe_int(st.get(w, 0))}" for w in WAREHOUSES)
         self.mag_info_lbl.config(text=f"{code} — {info.get('name', '')}   [{summ}]", bootstyle="success")
 
     def _mag_part(self):
-        code = self.mag_scan_var.get().strip().replace(" ", "").upper()
+        code = norm_code(self.mag_scan_var.get())
         if not code:
             messagebox.showinfo("Magazynier", "Najpierw zeskanuj kod części.", parent=self)
             return None, None
-        info = self.products_db.get(code)
+        _raw, code, info = self.resolve_barcode(code)
         if not info:
             messagebox.showwarning("Magazynier", f"Część {code} nie istnieje w kartotece.", parent=self)
             return None, None
         return code, info
+
+    def _validate_issue_stock(self, part_info, mag_name, qty: int, show_warning: bool = True) -> bool:
+        error = ""
+        try:
+            qty = int(qty)
+        except (TypeError, ValueError):
+            error = "Ilość musi być liczbą całkowitą."
+        else:
+            if qty < 1:
+                error = "Ilość musi być większa od zera."
+        if not error and not is_unwritten_warehouse(mag_name):
+            if not part_info or mag_name not in WAREHOUSES:
+                error = "Wybierz część i prawidłowy magazyn źródłowy."
+            else:
+                cur = self.get_safe_int(part_info.get("stocks", {}).get(mag_name, 0))
+                if cur <= 0:
+                    error = f"Na magazynie {mag_name} nie ma towaru (stan: {cur})."
+                elif qty > cur:
+                    error = f"Za mały stan na {mag_name}: {cur} szt., próba wydania {qty}."
+        if error and show_warning:
+            messagebox.showwarning("Wydaj", error, parent=self)
+        return not error
 
     def _mag_after_action(self, code: str):
         self.mag_scan_var.set("")
@@ -4249,78 +5001,95 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception:
             pass
 
+    def _print_receipt_labels(self, code: str, info: dict, wh: str, count: int = 1):
+        try:
+            count = max(1, int(count or 1))
+            if Image is None:
+                raise RuntimeError("Brak Pillow — nie można wygenerować etykiety.")
+            templates = self.get_label_templates()
+            template = dict(templates[0]) if templates else _default_label_templates()[0]
+            mag_txt = "MAGAZYN" if wh == "ILOŚĆ_MAGAZYN" else WAREHOUSES.get(wh, {}).get("short", str(wh))
+            loc_txt = self._format_locations_display(info.get("locations", {}))
+            image = self._render_label_image(
+                code, info.get("name", ""), mag_txt, loc_txt,
+                template=template, zamiennik=info.get("zamiennik", ""),
+            )
+            if image is None:
+                raise RuntimeError("Nie udało się wyrenderować etykiety.")
+            self.print_label_images_direct([image for _ in range(count)])
+            self.show_toast("Drukowanie etykiet", f"Wysłano {count} szt. dla {code}.", "success")
+        except Exception as exc:
+            self.log_error(f"Druk etykiety po przyjęciu {code}: {exc}")
+            messagebox.showerror("Drukowanie etykiet", str(exc), parent=self)
+
     def _mag_execute(self, op: dict, done_msg: str):
-        self._queue_op_id(op)
-        needs = {"WYDANIE": self.ws_wydania, "PRZYJECIE": self.ws_przyjecia,
-                 "PRZESUNIECIE": self.ws_arkusz1, "ZWROT": self.ws_zwroty}
         fn_map = {"WYDANIE": self._apply_cloud_issue, "PRZYJECIE": self._apply_cloud_receipt,
                   "PRZESUNIECIE": self._apply_cloud_transfer, "ZWROT": self._apply_cloud_return}
-        if self.is_online and needs.get(op["type"]):
-            def _cloud():
-                try:
-                    fn_map[op["type"]](op)
-                    self._ui_after(0, lambda: self.show_toast("Zapisane w chmurze", done_msg, "success"))
-                except CloudConflict:
-                    self._ui_after(0, lambda: self.notify_conflict(
-                        "Konflikt stanu — operacja NIE zapisana w chmurze", done_msg))
-                except Exception as e:
-                    self._queue_offline(op)
-                    self.log_error(f"Magazynier {op['type']} -> kolejka offline: {e}")
-                    self._ui_after(0, lambda: self.show_toast("Zapisano lokalnie", "Operacja oczekuje na synchronizację.",
-                                                              "warning", duration=4000))
-            threading.Thread(target=_cloud, daemon=True).start()
-        else:
-            self._queue_offline(op)
-            self.show_toast("Zapisano lokalnie (offline)", done_msg + " — synchronizacja po połączeniu.", "info", duration=4000)
+        # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle;
+        # „Zapisane w chmurze” dopiero po potwierdzeniu.
+        self._run_cloud_op(
+            op, fn_map[op["type"]],
+            on_success=lambda: self.show_toast("Zapisane w chmurze", done_msg, "success"),
+            on_conflict=lambda: self.notify_conflict(
+                "Konflikt stanu — operacja NIE zapisana w chmurze", done_msg),
+            on_error=lambda e: self.show_toast(
+                "Oczekuje na synchronizację", done_msg + (" — " + str(e) if e else " — tryb offline"),
+                "warning", duration=4000),
+        )
         self.refresh_stan_magazynowy()
         self.refresh_dashboard()
         self.refresh_reorder_table()
 
     def mag_action_issue(self):
-        if not self._require_write("wydania", "wydania części (Magazynier)"):
+        if not self._require_perm("issue", "wydania części (Magazynier)", tab_key="wydania"):
             return
         code, info = self._mag_part()
         if not info:
             return
         qty = _var_int(self.mag_qty_var, 1)
         mag = self.mag_wh_var.get()
-        name = info.get("name", "")
-        if not self._confirm_reservation_availability(code, name, mag, qty):
+        unwritten = is_unwritten_warehouse(mag)
+        if not unwritten and not self._confirm_reservation_availability(code, info.get("name", ""), mag, qty):
             return
-        cur = self.get_safe_int(info["stocks"].get(mag, 0))
-        if qty <= 0 or cur < qty:
-            return messagebox.showwarning("Wydaj", f"Za mały stan na {mag}: {cur} szt., próba wydania {qty}.", parent=self)
-        if not self._confirm_large_qty("Wydanie", code, qty, cur):
+        if not self._validate_issue_stock(info, mag, qty):
             return
+        cur = 0 if unwritten else self.get_safe_int(info["stocks"].get(mag, 0))
+        if not unwritten and not self._confirm_large_qty("Wydanie", code, qty, cur):
+            return
+        stocks_before = dict(info["stocks"])
         pv_val = self.mag_pv_var.get().strip()
         is_rep = pv_val.upper().startswith("REP") or self.mag_is_rep_var.get()
         req_return = bool(self.mag_return_var.get()) if is_rep else False
-        info["stocks"][mag] = cur - qty
+        if not unwritten:
+            info["stocks"][mag] = cur - qty
         doc_id = self.generate_next_id("WYD")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        op = {"type": "WYDANIE", "row_idx": info.get("row_index", -1), "col_idx": WAREHOUSES[mag]["sheet_col"],
-              "mag_name": mag, "qty": qty, "code": code,
-              "issue_data": [doc_id, now_str, code, name, pv_val, "", qty, mag],
-              "stanowisko": self.get_operator_signature(), "expected": cur}
+        op = {"type": "WYDANIE", "row_idx": info.get("row_index", -1), "col_idx": WAREHOUSES.get(mag, {}).get("sheet_col", -1),
+              "mag_name": mag, "qty": qty, "code": code, "niewpisane": unwritten,
+              "issue_data": [doc_id, now_str, code, info.get("name", ""), pv_val, "", qty, mag],
+              "stanowisko": self.get_operator_signature(), "expected": None if unwritten else cur}
         self._queue_op_id(op)
-        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": dict(info["stocks"]), "code": code})
+        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": stocks_before, "code": code, "pv": pv_val})
         if is_rep:
             cost = self.get_safe_float(info.get("cost", 0.0))
-            self._upsert_repair_position(pv_val.upper(), code, name, qty, req_return, cost, now_str)
+            self._upsert_repair_position(pv_val.upper(), code, info.get("name", ""), qty, req_return, cost, now_str)
         self._mag_execute(op, f"{doc_id}: {code} x{qty} z {mag}")
         self._mag_after_action(code)
 
     def mag_action_receive(self):
-        if not self._require_write("przyjecia", "przyjęcia części (Magazynier)"):
+        if not self._require_perm("receive", "przyjęcia części (Magazynier)", tab_key="przyjecia"):
             return
         code, info = self._mag_part()
         if not info:
             return
         qty = _var_int(self.mag_qty_var, 1)
         mag = self.mag_wh_var.get()
+        if mag not in WAREHOUSES:
+            return messagebox.showwarning("Przyjmij", "Wybierz prawidłowy magazyn docelowy.", parent=self)
         if qty <= 0:
             return
         cur = self.get_safe_int(info["stocks"].get(mag, 0))
+        stocks_before = dict(info["stocks"])
         info["stocks"][mag] = cur + qty
         doc_id = self.generate_next_id("PRZ")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -4329,24 +5098,33 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
               "issue_data": [doc_id, now_str, code, info.get("name", ""), mag, qty],
               "stanowisko": self.get_operator_signature(), "expected": cur}
         self._queue_op_id(op)
-        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": dict(info["stocks"]), "code": code})
+        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": stocks_before, "code": code})
         self._mag_execute(op, f"{doc_id}: {code} +{qty} na {mag}")
+        if self.mag_print_label_var.get():
+            self._print_receipt_labels(code, info, mag, _var_int(self.mag_label_qty_var, 1))
         self._mag_after_action(code)
 
     def mag_action_transfer(self):
-        if not self._require_write("wydania", "przesunięcia między magazynami (Magazynier)"):
+        if not self._require_perm("issue", "przesunięcia między magazynami (Magazynier)", tab_key="wydania"):
+            return
+        if not self._require_perm("receive", "przyjęcie przesunięcia (Magazynier)", tab_key="przyjecia"):
             return
         code, info = self._mag_part()
         if not info:
             return
         qty = _var_int(self.mag_qty_var, 1)
         src, dst = self.mag_wh_var.get(), self.mag_to_var.get()
+        if src not in WAREHOUSES or dst not in WAREHOUSES:
+            return messagebox.showwarning("Przesuń", "Wybierz prawidłowe magazyny źródłowy i docelowy.", parent=self)
         if src == dst:
             return messagebox.showwarning("Przesuń", "Magazyn źródłowy i docelowy muszą się różnić.", parent=self)
+        if not self._confirm_reservation_availability(code, info.get("name", ""), src, qty):
+            return
         cur_src = self.get_safe_int(info["stocks"].get(src, 0))
         cur_dst = self.get_safe_int(info["stocks"].get(dst, 0))
         if qty <= 0 or cur_src < qty:
             return messagebox.showwarning("Przesuń", f"Za mały stan na {src}: {cur_src} szt., przesunięcie {qty}.", parent=self)
+        stocks_before = dict(info["stocks"])
         info["stocks"][src] = cur_src - qty
         info["stocks"][dst] = cur_dst + qty
         doc_id = self.generate_next_id("PRS")
@@ -4356,11 +5134,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
               "from_wh": src, "to_wh": dst, "expected": cur_src + cur_dst,
               "stanowisko": self.get_operator_signature()}
         self._queue_op_id(op)
-        self.push_undo({"type": "PRZESUNIECIE", "op": op, "code": code})
+        self.push_undo({"type": "PRZESUNIECIE", "op": op, "code": code, "local": stocks_before})
         self._mag_execute(op, f"{doc_id}: {code} x{qty} {src} → {dst}")
         self._mag_after_action(code)
 
     def mag_action_return(self):
+        if not self._require_perm("receive", "zwroty części (Magazynier)", tab_key="wydania"):
+            return
         code, info = self._mag_part()
         if not info:
             return
@@ -4379,13 +5159,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 braki.append(code)
         closed = {"ZWOLNIONA", "ZAMKNIĘTA", "REALIZOWANA"}
         rez = [r for r in (self.reservations_cache or [])
-               if str(r[6]).strip().upper() not in closed] if self.reservations_cache else []
+               if str(r.get("status", "")).strip().upper() not in closed] if self.reservations_cache else []
         prof = [p for p in self.db.get("proformas", {}).values() if str(p.get("status", "")).upper() == "OCZEKUJE_NA_FV"]
         q_err = [o for o in self.db.get("offline_queue", []) if o.get("error")]
         conf = self.db.get("conflicts", [])
         rows = [
             ("Braki do zamówienia", len(braki), ", ".join(braki[:10]) or "—", "stock"),
-            ("Rezerwacje aktywne (PV/REP)", len(rez), ", ".join(str(r[2]) for r in rez[:6]) or "—", "res"),
+            ("Rezerwacje aktywne (PV/REP)", len(rez), ", ".join(str(r.get("pv", "")) for r in rez[:6]) or "—", "res"),
             ("Proformy oczekujące na FV", len(prof), ", ".join(str(p.get("id", "")) for p in prof[:6]) or "—", "prof"),
             ("Błędy synchronizacji / konflikty", len(q_err) + len(conf),
              (str(q_err[0].get("error", "")) if q_err else (f"konflikty: {len(conf)}" if conf else "—")), "sync"),
@@ -4508,9 +5288,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not messagebox.askyesno("Rozlicz naprawę", f"Rozliczyć naprawę {rep}?\nZostanie zapisane: kto i kiedy.", parent=self):
             return
         who = self.current_user or self.get_operator_signature()
+        settled_at = datetime.now().strftime("%Y-%m-%d %H:%M")
         card["settled"] = True
         card["settled_by"] = who
-        card["settled_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+        card["settled_at"] = settled_at
+        self._mark_repair_change(card["rep"], ["settled", "settled_by", "settled_at"],
+                                 settlement={"settled": True, "settled_by": who, "settled_at": settled_at})
         self.save_repairs_local()
         if not self.push_repair_to_cloud(rep):
             self.show_toast("Zapis lokalny", f"{rep}: rozliczenie zostanie zsynchronizowane po połączeniu.", "warning")
@@ -4581,7 +5364,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # ruchy i historia cen. Otwierana dwuklikiem z list.
     # -------------------------------------------------------------------------
     def open_part_card(self, code: str):
-        code = str(code or "").strip().replace(" ", "").upper()
+        code = norm_code(code or "")
         info = self.products_db.get(code)
         if not info:
             return messagebox.showinfo("Karta części", f"Nie znaleziono części {code}.", parent=self)
@@ -5023,7 +5806,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             if not row or len(row) < 2:
                 continue
             kod = str(row[0]).strip()
-            clean_kod = kod.replace(" ", "").upper()
+            clean_kod = norm_code(kod)
             nazwa = str(row[1]).strip()
             info_p = self.products_db.get(clean_kod, {})
             st = info_p.get("stocks", {})
@@ -5170,7 +5953,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def open_return_dialog(self, prefill: dict = None):
         """Zwrot od serwisanta — OSOBNY dokument (ZWROTY), powiązany z wydaniem (ID)
         i numerem PV/REP. To nie jest cofnięcie wydania: zwracana sztuka wraca na stan."""
-        if not self._require_write("wydania", "zwroty części"):
+        if not self._require_perm("receive", "zwroty części", tab_key="wydania"):
             return
         prefill = prefill or {}
         win = tb.Toplevel(self)
@@ -5193,7 +5976,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         info_lbl.pack()
 
         def _fill_info(*_a):
-            code = code_var.get().strip().replace(" ", "").upper()
+            code = norm_code(code_var.get())
             info = self.products_db.get(code)
             info_lbl.config(text=f"{info.get('name', '') if info else '(nie znaleziono w kartotece)'}")
 
@@ -5207,7 +5990,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         row(0, "Kod części:", tb.Entry(grid, textvariable=code_var, width=28))
         row(1, "Ilość:", tb.Spinbox(grid, from_=1, to=999, textvariable=qty_var, width=8))
-        row(2, "Magazyn przyjęcia zwrotu:", tb.Combobox(grid, textvariable=mag_var, values=list(WAREHOUSES.keys()), state="readonly", width=20))
+        row(2, "Magazyn przyjęcia zwrotu:", tb.Combobox(grid, textvariable=mag_var, values=list(WAREHOUSES.keys()) + ["niewpisana"], state="readonly", width=20))
         row(3, "Wydanie (ID, opcjonalnie):", tb.Entry(grid, textvariable=issue_var, width=28))
         row(4, "PV/REP (naprawa):", tb.Entry(grid, textvariable=pv_var, width=28))
         row(5, "Stan części:", tb.Combobox(grid, textvariable=cond_var,
@@ -5218,7 +6001,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         _fill_info()
 
         def _save():
-            code = code_var.get().strip().replace(" ", "").upper()
+            code = norm_code(code_var.get())
             if not code:
                 return messagebox.showwarning("Zwrot", "Podaj kod części.", parent=win)
             qty = _var_int(qty_var, 1)
@@ -5229,35 +6012,30 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             doc_id = self.generate_next_id("ZWR")
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             mag = mag_var.get()
+            unwritten = is_unwritten_warehouse(mag) or is_unwritten_warehouse(prefill.get("mag"))
+            if mag not in WAREHOUSES and not is_unwritten_warehouse(mag):
+                return messagebox.showwarning("Zwrot", "Wybierz prawidłowy magazyn zwrotu.", parent=win)
             ret_row = [doc_id, now_str, code, name, qty, mag, issue_var.get().strip(), pv_var.get().strip(),
                        cond_var.get(), loc_var.get().strip(), self.current_user or self.get_operator_signature(), note_var.get().strip()]
-            cur_local = self.get_safe_int(info["stocks"].get(mag, 0)) if info else 0
-            if info:
+            cur_local = self.get_safe_int(info["stocks"].get(mag, 0)) if info and mag in WAREHOUSES else 0
+            if info and not unwritten and mag in WAREHOUSES:
                 info["stocks"][mag] = cur_local + qty
             op = {
                 "type": "ZWROT", "row_idx": info.get("row_index", -1) if info else -1,
-                "col_idx": WAREHOUSES[mag]["sheet_col"], "mag_name": mag,
-                "qty": qty, "code": code, "issue_data": ret_row,
+                "col_idx": WAREHOUSES.get(mag, {}).get("sheet_col", -1), "mag_name": mag,
+                "qty": qty, "code": code, "issue_data": ret_row, "niewpisane": unwritten,
                 "stanowisko": self.get_operator_signature(),
-                "expected": cur_local if info else None,
+                "expected": None if unwritten or not info else cur_local,
             }
-            self._queue_op_id(op)
-            if self.is_online and self.ws_zwroty:
-                def _cloud_ret():
-                    try:
-                        self._apply_cloud_return(op)
-                        self._ui_after(0, lambda: self.show_toast("Zwrot zapisany", f"{doc_id}: {code} x{qty} → {mag}", "success"))
-                    except CloudConflict:
-                        self._ui_after(0, lambda: self.notify_conflict(
-                            "Konflikt stanu — zwrot NIE zapisany w chmurze", f"{doc_id} ({code} x{qty})"))
-                    except Exception as e:
-                        self._queue_offline(op)
-                        self.log_error(f"Zwrot -> kolejka offline: {e}")
-                        self._ui_after(0, lambda: self.show_toast("Zapisano lokalnie", f"{doc_id} oczekuje na synchronizację.", "warning"))
-                threading.Thread(target=_cloud_ret, daemon=True).start()
-            else:
-                self._queue_offline(op)
-                self.show_toast("Zapisano lokalnie (offline)", f"{doc_id}: zwrot {code} x{qty}", "info", duration=4000)
+            # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle.
+            self._run_cloud_op(
+                op, self._apply_cloud_return,
+                on_success=lambda: self.show_toast("Zwrot zapisany", f"{doc_id}: {code} x{qty} → {mag}", "success"),
+                on_conflict=lambda: self.notify_conflict(
+                    "Konflikt stanu — zwrot NIE zapisany w chmurze", f"{doc_id} ({code} x{qty})"),
+                on_error=lambda e: self.show_toast(
+                    "Oczekuje na synchronizację", f"{doc_id}: zwrot {code} x{qty} zapisany lokalnie.", "warning", duration=4000),
+            )
             self.log_operation("ZWROT_SERWISANTA", f"{doc_id} | {code} x{qty} | wydanie {issue_var.get().strip() or '-'} | PV {pv_var.get().strip() or '-'}")
             self.refresh_stan_magazynowy()
             self.refresh_dashboard()
@@ -5373,15 +6151,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showinfo("Zwrot", "Zaznacz wydanie na liście, do którego ma być zwrot.", parent=self)
         v = self.tree_wydania.item(sel[0], "values")
         # ID, Data, Kod, Nazwa, PV/REP, FV/REP, Ilość, Magazyn, Status
-        self.open_return_dialog(prefill={"issue": str(v[0]), "code": str(v[2]).replace(" ", "").upper(),
+        self.open_return_dialog(prefill={"issue": str(v[0]), "code": norm_code(v[2]),
                                          "pv": str(v[4]), "qty": 1, "mag": str(v[7])})
 
     def on_wyd_part_selected(self, event=None):
         val = self.search_combo_wyd.get().strip()
         if not val:
             return
-        code = val.split("|")[0].strip().replace(" ", "").upper()
-        info = self.products_db.get(code)
+        _raw, code, info = self.resolve_barcode(val)
         if info:
             st = info.get("stocks", {})
             locs = self._format_locations_display(info.get("locations", {}))
@@ -5402,8 +6179,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             total_st = sum(st.values())
             zamiennik_code = ""
             for r in self.arkusz1_data:
-                if len(r) > 9 and str(r[0]).strip().replace(" ", "").upper() == code:
-                    zamiennik_code = str(r[9]).strip().replace(" ", "").upper()
+                if len(r) > 9 and norm_code(r[0]) == code:
+                    zamiennik_code = norm_code(r[9])
                     break
 
             if total_st == 0 and zamiennik_code and zamiennik_code in self.products_db:
@@ -5492,7 +6269,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return bool(self.db.get("settings", {}).get("remanent_w_toku"))
 
     def _execute_issue(self, raw_code, clean_code, part_info, part_name, mag_name, qty, pv_val, fv_val, is_proforma, return_required=None, is_rep_override=False):
-        if not self._require_write("wydania", "wydania części"):
+        if not self._require_perm("issue", "wydania części", tab_key="wydania"):
             return False
         if self._remanent_in_progress():
             if not messagebox.askyesno("Remanent w toku",
@@ -5505,26 +6282,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showwarning("Błędna ilość", "Ilość musi być liczbą całkowitą większą od zera.")
         if qty < 1:
             return messagebox.showwarning("Błędna ilość", "Ilość musi być liczbą całkowitą większą od zera.")
-        if not self._confirm_reservation_availability(clean_code, part_name, mag_name, qty):
+        unwritten = is_unwritten_warehouse(mag_name)
+        if not self._validate_issue_stock(part_info, mag_name, qty):
+            return False
+        if not unwritten and not self._confirm_reservation_availability(clean_code, part_name, mag_name, qty):
             return False
 
-        cur_local = part_info["stocks"].get(mag_name, 0) if part_info else 0
-        if not self._confirm_large_qty("Wydanie", clean_code, qty, cur_local):
+        cur_local = 0 if unwritten or not part_info else self.get_safe_int(part_info.get("stocks", {}).get(mag_name, 0))
+        if not unwritten and not self._confirm_large_qty("Wydanie", clean_code, qty, cur_local):
             return False
 
         if is_proforma and not fv_val:
             fv_val = "PROFORMA"
 
-        expected_before = cur_local if part_info and mag_name in part_info["stocks"] else None
-        if expected_before is not None and expected_before < qty:
-            if not self.warn_low_stock(clean_code, part_name, mag_name, qty):
-                return False
+        expected_before = None if unwritten or not part_info or mag_name not in part_info.get("stocks", {}) else cur_local
+        stocks_before = dict(part_info["stocks"]) if part_info else None
 
         doc_id = self.generate_next_id("WYD")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-        ponad_stan = expected_before is not None and expected_before < qty
-        pv_out = f"{pv_val} [PONAD STAN: stan {expected_before}, wydano {qty}]" if ponad_stan else pv_val
-        issue_row = [doc_id, now_str, raw_code, part_name, pv_out, fv_val, qty, mag_name]
+        issue_row = [doc_id, now_str, raw_code, part_name, pv_val, fv_val, qty, mag_name]
 
         if is_proforma:
             self.db.setdefault("proformas", {})[doc_id] = {
@@ -5537,9 +6313,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             }
             save_local_db(self.db)
 
-        # REP = naprawa: karta + domyślny wymóg zwrotu. Numer z przedrostkiem „REP”
-        # rozpoznaje się automatycznie; ręczny przełącznik obejmuje też numery bez przedrostka.
-        # Pozycje bez zwrotu (odznaczone) nie trafiają do rozliczeń — nie wiszą jako zaległe.
         if str(pv_val or "").strip().upper().startswith("REP") or is_rep_override:
             req_return = True if return_required is None else bool(return_required)
             cost = self.get_safe_float(part_info.get("cost", 0.0)) if part_info else 0.0
@@ -5549,7 +6322,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         row_idx = part_info["row_index"] if part_info else -1
         col_idx = WAREHOUSES.get(mag_name, {}).get("sheet_col", -1)
 
-        if part_info and mag_name in part_info["stocks"]:
+        if part_info and not unwritten and mag_name in part_info["stocks"]:
             part_info["stocks"][mag_name] = cur_local - qty
 
         op = {
@@ -5559,36 +6332,26 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "mag_name": mag_name,
             "qty": qty,
             "code": clean_code,
+            "niewpisane": unwritten,
             "issue_data": issue_row,
             "stanowisko": self.get_operator_signature(),
             "expected": expected_before,
         }
         self._queue_op_id(op)
-        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": dict(part_info["stocks"]) if part_info else None, "code": clean_code})
+        self.push_undo({"type": "WYDANIE", "op": dict(op), "local": stocks_before, "code": clean_code, "pv": pv_val})
 
-        if self.is_online and self.ws_wydania:
-            def _cloud_issue():
-                try:
-                    self._apply_cloud_issue(op)
-                    self._ui_after(0, self.load_recent_wydania_tree)
-                    self._ui_after(0, lambda: self.show_toast(
-                        "Wydanie zapisane", f"Dokument {doc_id} ({raw_code} x{qty})", "success"))
-                except CloudConflict:
-                    self._ui_after(0, lambda: self.notify_conflict(
-                        "Konflikt stanu — wydanie NIE zapisane w chmurze",
-                        f"Dokument {doc_id} ({raw_code} x{qty}): stan w chmurze różni się od oczekiwanego. "
-                        "Lokalna zmiana pozostała, operacja czeka na decyzję w konfliktach."))
-                except Exception as e:
-                    self._queue_offline(op)
-                    self.log_error(f"Wydanie -> kolejka offline: {e}")
-                    self._ui_after(0, lambda: self.show_toast(
-                        "Zapisano lokalnie", f"{doc_id} oczekuje na synchronizację z chmurą.", "warning", duration=4000))
-            threading.Thread(target=_cloud_issue, daemon=True).start()
-        else:
-            self._queue_offline(op)
-            save_local_db(self.db)
-            self.show_toast("Zapisano lokalnie (offline)", f"Dokument {doc_id} ({raw_code} x{qty}) — synchronizacja po połączeniu.",
-                            "info", duration=4000)
+        self._run_cloud_op(
+            op, self._apply_cloud_issue,
+            on_success=lambda: (self.load_recent_wydania_tree(), self.show_toast(
+                "Wydanie zapisane", f"Dokument {doc_id} ({raw_code} x{qty})", "success")),
+            on_conflict=lambda: self.notify_conflict(
+                "Konflikt stanu — wydanie NIE zapisane w chmurze",
+                f"Dokument {doc_id} ({raw_code} x{qty}): stan w chmurze różni się od oczekiwanego. "
+                "Lokalna zmiana pozostała, operacja czeka na decyzję w konfliktach."),
+            on_error=lambda e: self.show_toast(
+                "Oczekuje na synchronizację", f"{doc_id} zapisane lokalnie; wysyłka do chmury w tle.",
+                "warning", duration=4000),
+        )
 
         self.tree_wydania.insert("", 0, values=(doc_id, now_str, raw_code, part_name, pv_val, fv_val, qty, mag_name, "PROFORMA" if is_proforma else "ZATWIERDZONE"))
         self.search_combo_wyd.set("")
@@ -5677,7 +6440,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Button(
             win,
             text="Wydaj bez pobierania (niewpisana)",
-            command=lambda: self._after_wh_choice_wyd(win, raw_code, clean_code, None, part_name, "niewpisana"),
+            command=lambda: self._after_wh_choice_wyd(win, raw_code, clean_code, part_info, part_name, "niewpisana"),
             bootstyle="secondary-outline",
         ).pack(pady=(2, 10))
 
@@ -5845,7 +6608,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not self.is_online or not self.ws_wydania:
             messagebox.showwarning("Offline", "Cofanie wydań wymaga połączenia z Google Sheets.", parent=parent)
             return
-        clean_c = str(part_code).strip().replace(" ", "").upper()
+        clean_c = norm_code(part_code)
         state = {"msg": ""}
 
         def _worker():
@@ -5867,10 +6630,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             mag_name = str(r[7]).strip() if len(r) > 7 and str(r[7]).strip() else "ILOŚĆ_STOK"
                             pv_val = str(r[4]).strip() if len(r) > 4 else ""
                             break
-                    col_idx = WAREHOUSES.get(mag_name, {}).get("sheet_col", 3)
-                    row_idx = self._find_row_by_code(clean_c)
-                    new_val = "-"
-                    if row_idx > 0:
+                    unwritten = is_unwritten_warehouse(mag_name)
+                    col_idx = WAREHOUSES.get(mag_name, {}).get("sheet_col", -1)
+                    row_idx = -1 if unwritten else self._find_row_by_code(clean_c)
+                    new_val = "niewpisana" if unwritten else "-"
+                    if unwritten:
+                        state["msg"] = f"Wydanie {doc_id} było NIEWPISANE — storno nie zmienia stanu."
+                    elif row_idx > 0:
                         cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
                         new_val = cur + qty
                         self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
@@ -5881,7 +6647,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         doc_id, clean_c, mag_name, col_idx, "STORNO_WYDANIA",
                         f"+{qty} przez {self.get_operator_signature()} {stamp}",
                     ])
-                self.record_historia_operacji("COFNIĘCIE", doc_id, clean_c, part_name, mag_name, f"+{qty} (storno)", str(new_val))
+                history_qty = f"+{qty} (storno bez zmiany stanu)" if unwritten else f"+{qty} (storno)"
+                self.record_historia_operacji("COFNIĘCIE", doc_id, clean_c, part_name, mag_name, history_qty, str(new_val))
                 if pv_val:
                     self._ui_after(0, lambda: self._undo_repair_position(pv_val, clean_c, qty))
                 if not state["msg"]:
@@ -6352,9 +7119,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         tb.Label(r1, text="Magazyn docelowy:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(5, 6))
         self.prz_mag_var = tk.StringVar(value="ILOŚĆ_MAGAZYN")
-        tb.Combobox(
+        self._prz_auto_code = None
+        self.prz_mag_combo = tb.Combobox(
             r1, textvariable=self.prz_mag_var, values=list(WAREHOUSES.keys()), width=18, state="readonly"
-        ).pack(side=tk.LEFT, padx=(0, 10))
+        )
+        self.prz_mag_combo.pack(side=tk.LEFT, padx=(0, 10))
+        self.search_combo_prz.bind("<<ComboboxSelected>>", self.on_prz_part_selected)
 
         tb.Label(r1, text="Ilość (+):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT, padx=(5, 4))
         self.prz_qty_var = tk.IntVar(value=1)
@@ -6368,6 +7138,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         r2.pack(fill=tk.X, pady=6)
 
         tb.Button(r2, text="+ Dodaj zupełnie nową kartotekę części do Arkusz1", command=self.open_add_new_part_dialog, bootstyle="info-outline").pack(side=tk.LEFT)
+        self.prz_print_label_var = tk.BooleanVar(value=False)
+        tb.Checkbutton(r2, text="Drukuj etykietę", variable=self.prz_print_label_var,
+                       bootstyle="info-round-toggle").pack(side=tk.LEFT, padx=(12, 4))
+        self.prz_label_qty_var = tk.IntVar(value=1)
+        tb.Label(r2, text="Liczba:").pack(side=tk.LEFT, padx=(0, 4))
+        tb.Spinbox(r2, from_=1, to=999, textvariable=self.prz_label_qty_var, width=5).pack(side=tk.LEFT)
 
         self.btn_refresh_prz = tb.Button(r2, text="Odśwież", command=self.start_refresh_data, bootstyle="secondary-outline")
         self.btn_refresh_prz.pack(side=tk.RIGHT, padx=4)
@@ -6415,6 +7191,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         ).pack(side=tk.LEFT, padx=4)
         tb.Button(t_btn_bar, text="Szybkie przesunięcie między magazynami (X → Y)", command=self.open_quick_transfer, bootstyle="success-outline").pack(side=tk.LEFT, padx=10)
 
+    def _sync_prz_warehouse_auto(self, clean_code: str, info: dict):
+        if not hasattr(self, "prz_mag_var") or not info:
+            return
+        if getattr(self, "_prz_auto_code", None) == clean_code:
+            return
+        self.prz_mag_var.set(default_receipt_warehouse(info))
+        self._prz_auto_code = clean_code
+
+    def on_prz_part_selected(self, event=None):
+        raw = (self.search_combo_prz.get() or "").strip()
+        if not raw:
+            return
+        _raw, clean, info = self.resolve_barcode(raw)
+        if info:
+            self._prz_auto_code = None
+            self._sync_prz_warehouse_auto(clean, info)
+
     def submit_przyjecie(self):
         if not self._require_write("przyjecia", "przyjęcia towaru"):
             return
@@ -6426,7 +7219,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not part_info:
             return messagebox.showwarning("Nieznana część", "Część nie istnieje w bazie. Dodaj ją najpierw przyciskiem '+ Dodaj nową kartotekę'.")
 
+        self._sync_prz_warehouse_auto(clean_code, part_info)
         mag_name = self.prz_mag_var.get()
+        if mag_name not in WAREHOUSES:
+            return messagebox.showwarning("Przyjęcie", "Wybierz prawidłowy magazyn docelowy.")
         qty = max(1, _var_int(self.prz_qty_var, 1))
         doc_id = self.generate_next_id("PRZ")
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -6434,8 +7230,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         col_idx = WAREHOUSES[mag_name]["sheet_col"]
         issue_row = [doc_id, now_str, raw_code, part_info["name"], mag_name, qty]
 
-        expected_before = part_info["stocks"].get(mag_name, 0)
-        part_info["stocks"][mag_name] = expected_before + qty
+        stocks_before = dict(part_info.get("stocks", {}))
+        expected_before = stocks_before.get(mag_name, 0)
+        part_info.setdefault("stocks", {})[mag_name] = expected_before + qty
 
         op = {
             "type": "PRZYJECIE",
@@ -6447,32 +7244,28 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "issue_data": issue_row,
             "stanowisko": self.get_operator_signature(),
             "expected": expected_before,
+            "stocks_before": stocks_before,
         }
         self._queue_op_id(op)
-        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": dict(part_info["stocks"]), "code": clean_code})
+        self.push_undo({"type": "PRZYJECIE", "op": dict(op), "local": dict(stocks_before), "code": clean_code})
 
-        if self.is_online and self.ws_przyjecia:
-            def _cloud_in():
-                try:
-                    self._apply_cloud_receipt(op)
-                    self._ui_after(0, lambda: self.show_toast(
-                        "Przyjęcie zapisane", f"{doc_id}: +{qty} szt. na {mag_name}", "success"))
-                except CloudConflict:
-                    self._ui_after(0, lambda: self.notify_conflict(
-                        "Konflikt stanu — przyjęcie NIE zapisane w chmurze",
-                        f"Dokument {doc_id} ({clean_code} +{qty}): stan w chmurze różni się od oczekiwanego. "
-                        "Lokalna zmiana pozostała, operacja czeka na decyzję w konfliktach."))
-                except Exception as e:
-                    self._queue_offline(op)
-                    self.log_error(f"Przyjęcie -> kolejka offline: {e}")
-                    self._ui_after(0, lambda: self.show_toast(
-                        "Zapisano lokalnie", f"{doc_id} oczekuje na synchronizację z chmurą.", "warning", duration=4000))
-            threading.Thread(target=_cloud_in, daemon=True).start()
-        else:
-            self._queue_offline(op)
-            save_local_db(self.db)
-            self.show_toast("Zapisano lokalnie (offline)", f"{doc_id}: +{qty} szt. na {mag_name} — synchronizacja po połączeniu.",
-                            "info", duration=4000)
+        # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle;
+        # „Przyjęcie zapisane” dopiero po potwierdzeniu z chmury.
+        self._run_cloud_op(
+            op, self._apply_cloud_receipt,
+            on_success=lambda: self.show_toast(
+                "Przyjęcie zapisane", f"{doc_id}: +{qty} szt. na {mag_name}", "success"),
+            on_conflict=lambda: self.notify_conflict(
+                "Konflikt stanu — przyjęcie NIE zapisane w chmurze",
+                f"Dokument {doc_id} ({clean_code} +{qty}): stan w chmurze różni się od oczekiwanego. "
+                "Lokalna zmiana pozostała, operacja czeka na decyzję w konfliktach."),
+            on_error=lambda e: self.show_toast(
+                "Oczekuje na synchronizację", f"{doc_id} zapisane lokalnie; wysyłka do chmury w tle.",
+                "warning", duration=4000),
+        )
+
+        if self.prz_print_label_var.get():
+            self._print_receipt_labels(clean_code, part_info, mag_name, _var_int(self.prz_label_qty_var, 1))
 
         pv_repair = (self.prz_repair_var.get() or "").strip() if hasattr(self, "prz_repair_var") else ""
         if pv_repair:
@@ -6519,7 +7312,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             name = fields["name"].get().strip()
             if not code or not name:
                 return messagebox.showwarning("Brak danych", "Kod oraz nazwa części są wymagane.")
-            clean_code = code.replace(" ", "").upper()
+            clean_code = norm_code(code)
             if clean_code in self.products_db:
                 return messagebox.showerror("Duplikat", "Część o takim kodzie już istnieje w bazie!")
 
@@ -6533,22 +7326,20 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             loc_json = json.dumps({"ILOŚĆ_STOK": loc_str}, ensure_ascii=False) if loc_str else ""
             new_row = [code, name, stok_q, mag_q, 0, 0, "", now_str, loc_json, ""]
 
-            appended_cloud = False
-            if self.is_online and self.ws_arkusz1:
-                try:
-                    with self.gsheets_lock:
-                        self.gw.queue_row(self.ws_arkusz1, list(new_row))
-                    appended_cloud = True
-                except Exception as e:
-                    self.log_error(f"Blad dopisywania nowej części do Arkusz1: {e}")
-            if not appended_cloud:
-                self._queue_offline({
+            # ETAP 1 pkt 4+5: nowa część NIE czeka w buforze — operacja PART_APPEND
+            # trafia do trwałej kolejki i jest wysyłana od razu (append_row w tle,
+            # bez buforowania); przy braku sieci czeka w kolejce do synchronizacji.
+            self._run_cloud_op(
+                {
                     "type": "PART_APPEND",
                     "row": list(new_row),
                     "code": clean_code,
                     "name": name,
                     "stanowisko": self.get_operator_signature(),
-                })
+                },
+                self._apply_cloud_part_append,
+                on_error=lambda e: self.log_error(f"Nowa część {clean_code}: {e or 'tryb offline'} — operacja w kolejce"),
+            )
 
             stocks_local = {"ILOŚĆ_STOK": stok_q, "ILOŚĆ_MAGAZYN": mag_q, "ILOŚĆ_S2I3": 0, "ILOŚĆ_SPR": 0}
             self.products_db[clean_code] = {
@@ -6580,9 +7371,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def populate_transfers(self):
         if not hasattr(self, "tree_transfers"):
             return
-        for item in self.tree_transfers.get_children():
-            self.tree_transfers.delete(item)
-
+        rows = []
         for code, info in self.products_db.items():
             req = self.stok_wymagane_dict.get(code, self.stock_limits.get(code, {}).get("ILOŚĆ_STOK", 0))
             if req <= 0:
@@ -6599,9 +7388,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     sug = f"Z S2I3: {min(deficit, s2_av)} szt."
                 else:
                     sug = "BRAK ZAPASU (Zamów)"
-                self.tree_transfers.insert(
-                    "", tk.END, values=(code, info["name"], stok_cur, req, deficit, mag_av, s2_av, sug)
-                )
+                rows.append((code, (code, info["name"], stok_cur, req, deficit, mag_av, s2_av, sug), ()))
+        self._sync_tree_rows(self.tree_transfers, rows)
 
     def execute_selected_transfer(self):
         sel = self.tree_transfers.selection()
@@ -6629,6 +7417,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         info = self.products_db.get(code)
         if not info:
             return
+        current_av = self.get_safe_int(info.get("stocks", {}).get(src_wh, 0))
+        if move_qty > current_av:
+            return messagebox.showwarning("Brak towaru", f"Na {src_wh} jest tylko {current_av} szt.", parent=self)
         info["stocks"][src_wh] -= move_qty
         info["stocks"]["ILOŚĆ_STOK"] += move_qty
 
@@ -6650,24 +7441,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self._queue_op_id(op)
         self.push_undo({"type": "PRZESUNIECIE", "op": op, "code": code})
 
-        def _cloud_move():
-            try:
-                ok = self._apply_cloud_transfer(op)
-            except CloudConflict:
-                return
-            except Exception as e:
-                ok = False
-                self.log_error(f"Przesunięcie STOK (sieć): {e}")
-            if not ok:
-                self._queue_offline(op)
-                self.log_error("Przesunięcie STOK -> kolejka offline")
-
-        if self.is_online and self.ws_arkusz1:
-            threading.Thread(target=_cloud_move, daemon=True).start()
-        else:
-            self._queue_offline(op)
-            save_local_db(self.db)
-            self.record_historia_operacji("PRZESUNIĘCIE", doc_id, code, name, f"{src_wh} -> STOK", str(move_qty), str(info["stocks"]["ILOŚĆ_STOK"]))
+        # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle
+        # (wpis historii zapisuje się przy potwierdzeniu w _apply_cloud_transfer).
+        self._run_cloud_op(
+            op, self._apply_cloud_transfer,
+            on_error=lambda e: self.log_error(f"Przesunięcie STOK {doc_id}: {e or 'tryb offline'} — operacja w kolejce"),
+        )
 
         self.populate_transfers()
         self.refresh_stan_magazynowy()
@@ -6773,11 +7552,39 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         items = [(self.tree_stan.set(k, col), k) for k in self.tree_stan.get_children("")]
         try:
             items.sort(key=lambda t: float(t[0]), reverse=reverse)
-        except ValueError:
-            items.sort(key=lambda t: t[0].lower(), reverse=reverse)
+        except (ValueError, TypeError):
+            items.sort(key=lambda t: str(t[0]).lower(), reverse=reverse)
         for idx, (_, k) in enumerate(items):
             self.tree_stan.move(k, "", idx)
         self.stan_sort_state[col] = not reverse
+        self.stan_sort_column = col
+        self.stan_sort_reverse = reverse
+
+    def _sync_tree_rows(self, tree, rows):
+        existing = {str(iid) for iid in tree.get_children()}
+        desired = []
+        for iid, values, tags in rows:
+            iid = str(iid)
+            desired.append(iid)
+            if iid in existing:
+                tree.item(iid, values=values, tags=tags)
+                existing.discard(iid)
+            else:
+                tree.insert("", tk.END, iid=iid, values=values, tags=tags)
+        for iid in existing:
+            tree.delete(iid)
+
+        sort_col = getattr(self, "stan_sort_column", None)
+        if tree is getattr(self, "tree_stan", None) and sort_col:
+            reverse = getattr(self, "stan_sort_reverse", False)
+            try:
+                desired.sort(key=lambda iid: float(tree.set(iid, sort_col)), reverse=reverse)
+            except (ValueError, TypeError):
+                desired.sort(key=lambda iid: str(tree.set(iid, sort_col)).lower(), reverse=reverse)
+        move = getattr(tree, "move", None)
+        if move:
+            for idx, iid in enumerate(desired):
+                move(iid, "", idx)
 
     def refresh_stan_magazynowy(self):
         if not hasattr(self, "tree_stan"):
@@ -6786,9 +7593,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         only_def = self.stan_only_deficits_var.get() if hasattr(self, "stan_only_deficits_var") else False
         hide_zero = self.stan_hide_zero_var.get() if hasattr(self, "stan_hide_zero_var") else False
         
-        for item in self.tree_stan.get_children():
-            self.tree_stan.delete(item)
-
+        rows = []
         for code, info in self.products_db.items():
             name = info.get("name", "")
             st = info.get("stocks", {})
@@ -6808,7 +7613,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 hay = f"{code} {name} {loc_disp} {alt_hay}".lower()
                 if not all(t in hay for t in query.split()):
                     continue
-            if only_def and not (req > 0 and stok < req):
+            s2_deficit = req_s2 > 0 and self.get_safe_int(s2) < req_s2
+            if only_def and not ((req > 0 and stok < req) or s2_deficit):
                 continue
 
             tag = "neutral"
@@ -6819,15 +7625,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     tag = "deficit"
                 else:
                     tag = "ok"
+            if s2_deficit and tag in ("neutral", "ok"):
+                tag = "s2i3_deficit"
 
             dem = self.demobil_stock.get(code)
             dem_txt = (str(dem) if dem else "0") if self.ws_demobil_czesci else "-"
-            self.tree_stan.insert(
-                "",
-                tk.END,
-                values=(code, name, stok, mag, s2, spr, total, req if req > 0 else "-", loc_disp, ", ".join(info.get("alts", [])), req_s2 if req_s2 > 0 else "-", dem_txt),
-                tags=(tag,),
-            )
+            rows.append((code, (code, name, stok, mag, s2, spr, total, req if req > 0 else "-", loc_disp, ", ".join(info.get("alts", [])), req_s2 if req_s2 > 0 else "-", dem_txt), (tag,)))
+        self._sync_tree_rows(self.tree_stan, rows)
 
     def edit_selected_stan_required(self):
         sel = self.tree_stan.selection()
@@ -6852,6 +7656,64 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         vals = self.tree_stan.item(sel[0], "values")
         self._open_multi_location_dialog(vals[0], on_save_callback=self.refresh_stan_magazynowy)
 
+    def open_korekta_dialog(self, code: str):
+        """ETAP 2: korekta ilości DOKUMENTEM KOREKTA z powodem — zamiast
+        nadpisywania stanu przy edycji kartoteki."""
+        code = norm_code(code)
+        info = self.products_db.get(code)
+        if not info:
+            return messagebox.showwarning("Korekta", "Nie znaleziono części w kartotece.")
+        win = tb.Toplevel(self)
+        win.title(f"Korekta ilości — {code}")
+        win.geometry("480x320")
+        win.grab_set()
+        tb.Label(win, text=f"{code} — {info.get('name', '')}", font=("Segoe UI", 10, "bold")).pack(pady=(12, 6))
+        wh_var = tk.StringVar(value=list(WAREHOUSES.keys())[0])
+        tb.Label(win, text="Magazyn:").pack(anchor="w", padx=14)
+        tb.Combobox(win, textvariable=wh_var, values=list(WAREHOUSES.keys()),
+                    state="readonly", width=22).pack(anchor="w", padx=14, pady=4)
+        new_var = tk.StringVar(value="")
+        tb.Label(win, text="Nowy stan (szt.):").pack(anchor="w", padx=14)
+        tb.Entry(win, textvariable=new_var, width=12).pack(anchor="w", padx=14, pady=4)
+        reason_var = tk.StringVar(value="")
+        tb.Label(win, text="Powód korekty *:").pack(anchor="w", padx=14)
+        tb.Entry(win, textvariable=reason_var, width=42).pack(anchor="w", padx=14, pady=4)
+
+        def _save():
+            reason = reason_var.get().strip()
+            if not reason:
+                return messagebox.showwarning("Korekta", "Podaj powód korekty.", parent=win)
+            try:
+                new_val = int(new_var.get().strip())
+            except ValueError:
+                return messagebox.showwarning("Korekta", "Nowy stan musi być liczbą całkowitą.", parent=win)
+            wh = wh_var.get()
+            cur = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
+            delta = new_val - cur
+            if delta == 0:
+                return messagebox.showinfo("Korekta", "Nowy stan jest taki sam jak obecny — nic do korekty.", parent=win)
+            doc_id = self.generate_next_id("KOR")
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+            historia_row = [now_str, f"KOREKTA: {reason}", doc_id, code, info.get("name", ""),
+                            wh, str(delta), str(new_val), self.get_operator_signature()]
+            op = {
+                "type": "KOREKTA", "code": code, "name": info.get("name", ""),
+                "mag_name": wh, "qty": delta, "expected": cur, "doc_id": doc_id,
+                "historia_row": historia_row, "stanowisko": self.get_operator_signature(),
+            }
+            info.setdefault("stocks", {})[wh] = new_val
+            # ETAP 2: gdy Apps Script jest skonfigurowany, _run_cloud_op sam
+            # przełączy zapis na _apply_cloud_via_apps_script (delta + op_id).
+            self._run_cloud_op(
+                op, self._apply_cloud_korekta,
+                on_success=lambda: self.show_toast("Korekta zapisana", f"{code} {wh}: {cur} → {new_val} ({reason})", "success"),
+                on_error=lambda e: self.show_toast("Oczekuje na synchronizację", f"Korekta {doc_id} zapisana lokalnie.", "warning"),
+            )
+            self.refresh_stan_magazynowy()
+            win.destroy()
+
+        tb.Button(win, text="Zapisz dokument KOREKTA", command=_save, bootstyle="success").pack(pady=14)
+
     def edit_part(self):
         if not self._require_perm("edit_part", "edycji części", "stan"):
             return
@@ -6859,7 +7721,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not sel:
             return messagebox.showinfo("Wybór", "Zaznacz część w tabeli stanu magazynowego, którą chcesz edytować.")
         vals = self.tree_stan.item(sel[0], "values")
-        old_code = str(vals[0]).strip().replace(" ", "").upper()
+        old_code = norm_code(vals[0])
         info = self.products_db.get(old_code)
         if not info:
             return
@@ -6878,10 +7740,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         specs = [
             ("code", "Kod części *:", old_code),
             ("name", "Nazwa części *:", info.get("name", "")),
-            ("stok", "Stan ILOŚĆ_STOK:", str(st.get("ILOŚĆ_STOK", 0))),
-            ("mag", "Stan ILOŚĆ_MAGAZYN:", str(st.get("ILOŚĆ_MAGAZYN", 0))),
-            ("s2i3", "Stan ILOŚĆ_S2I3:", str(st.get("ILOŚĆ_S2I3", 0))),
-            ("spr", "Stan ILOŚĆ_SPR:", str(st.get("ILOŚĆ_SPR", 0))),
+            ("stok", "Stan STOK (odczyt):", str(st.get("ILOŚĆ_STOK", 0))),
+            ("mag", "Stan MAGAZYN (odczyt):", str(st.get("ILOŚĆ_MAGAZYN", 0))),
+            ("s2i3", "Stan S2I3 (odczyt):", str(st.get("ILOŚĆ_S2I3", 0))),
+            ("spr", "Stan SPR (odczyt):", str(st.get("ILOŚĆ_SPR", 0))),
             ("req", "Wymagane minimum STOK:", str(cur_req)),
             ("req_s2", "Wymagane minimum S2I3 (Stok 2/3):", str(cur_req_s2)),
             ("loc", "Lokalizacja (JSON / tekst):", cur_loc),
@@ -6892,23 +7754,26 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             tb.Label(r, text=lbl, width=25).pack(side="left")
             ent = tb.Entry(r)
             ent.insert(0, init_val)
+            if key in ("stok", "mag", "s2i3", "spr"):
+                # ETAP 2: stany NIE są edytowane w kartotece — korekta tylko
+                # dokumentem KOREKTA z powodem (przycisk poniżej).
+                ent.config(state="readonly")
             ent.pack(side="left", fill="x", expand=True)
             fields[key] = ent
+        tb.Label(win, text="Stany magazynowe zmienia się dokumentem KOREKTA z powodem (przycisk poniżej).",
+                 bootstyle="secondary", wraplength=440, justify=tk.LEFT).pack(anchor="w", padx=15, pady=(4, 0))
 
         def save_edited():
-            new_code = fields["code"].get().strip().replace(" ", "").upper()
+            new_code = norm_code(fields["code"].get())
             new_name = fields["name"].get().strip()
             if not new_code or not new_name:
                 return messagebox.showwarning("Błąd", "Kod oraz nazwa części nie mogą być puste.")
             if new_code != old_code and new_code in self.products_db:
                 return messagebox.showerror("Duplikat", f"Kod '{new_code}' już istnieje w bazie!")
 
-            new_stocks = {
-                "ILOŚĆ_STOK": self.get_safe_int(fields["stok"].get()),
-                "ILOŚĆ_MAGAZYN": self.get_safe_int(fields["mag"].get()),
-                "ILOŚĆ_S2I3": self.get_safe_int(fields["s2i3"].get()),
-                "ILOŚĆ_SPR": self.get_safe_int(fields["spr"].get()),
-            }
+            # ETAP 2: edycja kartoteki NIE nadpisuje stanów — stany pozostają
+            # bez zmian; ilości koryguje się osobnym dokumentem KOREKTA z powodem.
+            new_stocks = dict(info.get("stocks", {}))
             new_req = self.get_safe_int(fields["req"].get())
             new_req_s2 = self.get_safe_int(fields["req_s2"].get())
             raw_loc_in = fields["loc"].get().strip()
@@ -6921,7 +7786,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 try:
                     remote = self.gw.cell(self.ws_arkusz1, row_idx, 1)
                     remote_name = self.gw.cell(self.ws_arkusz1, row_idx, 2)
-                    if str(remote.value or "").strip().replace(" ", "").upper() == old_code and \
+                    if norm_code(remote.value or "") == old_code and \
                        str(remote_name.value or "").strip() != str(info.get("name", "")).strip():
                         if not messagebox.askyesno(
                             "Zmiana równoczesna",
@@ -6960,10 +7825,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 def _cloud_edit():
                     try:
                         with self.gsheets_lock:
+                            # ETAP 2: kartoteka aktualizuje TYLKO kod i nazwę (A:B);
+                            # kolumny stanów C:F nie są nadpisywane.
                             self.gw.retry(
                                 self.ws_arkusz1.update,
-                                values=[[new_code, new_name, new_stocks["ILOŚĆ_STOK"], new_stocks["ILOŚĆ_MAGAZYN"], new_stocks["ILOŚĆ_S2I3"], new_stocks["ILOŚĆ_SPR"]]],
-                                range_name=f"A{row_idx}:F{row_idx}",
+                                values=[[new_code, new_name]],
+                                range_name=f"A{row_idx}:B{row_idx}",
                             )
                             self.gw.retry(self.ws_arkusz1.update_cell, row_idx, 9, serialized_loc)
                     except Exception as e:
@@ -6979,6 +7846,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.update_gui_after_refresh()
             self.show_toast("Zapisano zmiany", f"Zaktualizowano część {new_code}.", "success")
 
+        tb.Button(win, text="Korekta ilości z powodem...", command=lambda: self.open_korekta_dialog(old_code),
+                  bootstyle="warning-outline").pack(pady=(10, 2))
         tb.Button(win, text="Zapisz zmiany w kartotece", command=save_edited, bootstyle="success").pack(pady=14)
 
     def delete_part(self):
@@ -6988,7 +7857,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not sel:
             return messagebox.showinfo("Wybór", "Zaznacz część w tabeli stanu magazynowego, którą chcesz usunąć.")
         vals = self.tree_stan.item(sel[0], "values")
-        code = str(vals[0]).strip().replace(" ", "").upper()
+        code = norm_code(vals[0])
         name = str(vals[1]).strip()
 
         if not messagebox.askyesno(
@@ -7014,7 +7883,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             self._ui_after(0, self.start_refresh_data)
                             return
                         remote = self.gw.cell(self.ws_arkusz1, live_idx, 1)
-                        if str(remote.value or "").strip().replace(" ", "").upper() != code:
+                        if norm_code(remote.value or "") != code:
                             self.log_error(f"Usuwanie: niezgodnosc kodu w wierszu {live_idx} ({remote.value} != {code})")
                             self._ui_after(0, self.start_refresh_data)
                             return
@@ -7035,7 +7904,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             vals = self.tree_stan.item(sel[0], "values")
             kod, nazwa, loc_disp = str(vals[0]).strip(), str(vals[1]).strip(), str(vals[8]).strip()
         elif prefill_code:
-            clean = prefill_code.replace(" ", "").upper()
+            clean = norm_code(prefill_code)
             info = self.products_db.get(clean, {})
             kod = prefill_code
             nazwa = info.get("name", prefill_code)
@@ -7047,7 +7916,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showerror("Brak bibliotek", "Zainstaluj Pillow oraz python-barcode:\npip install Pillow python-barcode")
 
         templates = self.get_label_templates()
-        clean = kod.replace(" ", "").upper()
+        clean = norm_code(kod)
         info = self.products_db.get(clean, {})
         zam = info.get("zamiennik", "")
 
@@ -7057,6 +7926,21 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         var_tmpl = tk.StringVar(value=(templates[0].get("name", "") if templates else ""))
         var_mode = tk.StringVar(value=(templates[0].get("number_mode", "numer") if templates else "numer"))
+        initial_template = dict(_default_label_layout())
+        if templates:
+            initial_template.update(templates[0])
+
+        def _layout_int(template, key, default=0):
+            try:
+                return int(float(template.get(key, default) or default))
+            except Exception:
+                return default
+
+        var_content_rotation = tk.IntVar(value=_layout_int(initial_template, "content_rotation"))
+        var_center_h = tk.BooleanVar(value=bool(initial_template.get("center_h", False)))
+        var_center_v = tk.BooleanVar(value=bool(initial_template.get("center_v", False)))
+        var_line_spacing = tk.IntVar(value=_layout_int(initial_template, "line_spacing"))
+        var_manual_length = tk.IntVar(value=_layout_int(initial_template, "manual_length_mm"))
 
         var_mag = tk.StringVar(value="MAGAZYN")
         var_part = tk.StringVar(value=nazwa)
@@ -7085,17 +7969,30 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             combo_tmpl.config(values=new_names)
             if var_tmpl.get() not in new_names and new_names:
                 var_tmpl.set(new_names[0])
-                update_preview()
+            current = next((x for x in self.get_label_templates()
+                            if x.get("name") == var_tmpl.get()), None)
+            if current:
+                load_layout_vars(current)
+            update_preview()
         tb.Button(top_bar, text="Kreator szablonów...", command=open_kreator,
+                  bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
+        tb.Button(top_bar, text="Drukarka...", command=self.open_label_printer_settings,
                   bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
         tb.Label(top_bar, text="Treść:").pack(side=tk.LEFT, padx=(16, 0))
         for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(top_bar, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=4)
 
-        preview_frame = tb.LabelFrame(win, text="Podgląd na żywo (Taśma DK-22212 62 mm)", padding=8)
+        preview_frame = tb.LabelFrame(win, text="Podgląd wydruku na żywo (Taśma DK-22212 62 mm)", padding=8)
         preview_frame.pack(fill=tk.X, padx=15, pady=8)
         canvas = tk.Canvas(preview_frame, width=860, height=320, bg="#333333", highlightthickness=1)
         canvas.pack()
+
+        def load_layout_vars(template):
+            var_content_rotation.set(_label_content_rotation(template.get("content_rotation", 0)))
+            var_center_h.set(bool(template.get("center_h", False)))
+            var_center_v.set(bool(template.get("center_v", False)))
+            var_line_spacing.set(max(0, _layout_int(template, "line_spacing")))
+            var_manual_length.set(max(0, _layout_int(template, "manual_length_mm")))
 
         def _build_template():
             t = next((x for x in self.get_label_templates() if x.get("name") == var_tmpl.get()), None) or {}
@@ -7126,6 +8023,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         pass
                 pos[key] = [bx, by_]
             t["pos"] = pos
+            t["content_rotation"] = _label_content_rotation(var_content_rotation.get())
+            t["center_h"] = bool(var_center_h.get())
+            t["center_v"] = bool(var_center_v.get())
+            t["line_spacing"] = max(0, _var_int(var_line_spacing, 0))
+            t["manual_length_mm"] = max(0, _var_int(var_manual_length, 0))
             if var_part.get().strip():
                 t["show_name"] = True
             if var_loc.get().strip():
@@ -7138,15 +8040,41 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                             template=t, zamiennik=zam)
 
         def update_preview(*_):
-            pil_img = _render_img()
-            if pil_img is None:
-                return
-            state["pil_image"] = pil_img
-            scale = min(840 / pil_img.width, 300 / pil_img.height)
-            tk_img = ImageTk.PhotoImage(pil_img.resize((int(pil_img.width * scale), int(pil_img.height * scale))))
-            state["tk_image"] = tk_img
-            canvas.delete("all")
-            canvas.create_image(430, 160, image=tk_img, anchor="center")
+            try:
+                pil_img = _render_img()
+                if pil_img is None:
+                    canvas.delete("all")
+                    canvas.create_text(430, 160, text="Brak Pillow — podgląd niedostępny", fill="white")
+                    return
+                state["pil_image"] = pil_img
+                scale = min(840 / pil_img.width, 300 / pil_img.height)
+                tk_img = ImageTk.PhotoImage(
+                    pil_img.resize((max(1, int(pil_img.width * scale)), max(1, int(pil_img.height * scale)))))
+                state["tk_image"] = tk_img
+                canvas.delete("all")
+                canvas.create_image(430, 160, image=tk_img, anchor="center")
+            except Exception as exc:
+                self.log_error(f"Podgląd etykiety: {exc}")
+                canvas.delete("all")
+                canvas.create_text(430, 160, text=f"Podgląd niedostępny: {exc}", fill="white", width=800)
+
+        layout_bar = tb.Frame(win)
+        layout_bar.pack(fill=tk.X, padx=15, pady=(0, 6))
+        tb.Label(layout_bar, text="Obrót treści:").pack(side=tk.LEFT)
+        rotation_combo = tb.Combobox(layout_bar, textvariable=var_content_rotation,
+                                     values=[0, 90, 180, 270], state="readonly", width=6)
+        rotation_combo.pack(side=tk.LEFT, padx=4)
+        rotation_combo.bind("<<ComboboxSelected>>", update_preview)
+        tb.Label(layout_bar, text="Odstęp wierszy [px]:").pack(side=tk.LEFT, padx=(10, 4))
+        tb.Spinbox(layout_bar, from_=0, to=500, increment=5, textvariable=var_line_spacing,
+                   width=6, command=update_preview).pack(side=tk.LEFT, padx=4)
+        tb.Label(layout_bar, text="Długość [mm] (0=auto):").pack(side=tk.LEFT, padx=(10, 4))
+        tb.Spinbox(layout_bar, from_=0, to=1000, increment=5, textvariable=var_manual_length,
+                   width=7, command=update_preview).pack(side=tk.LEFT, padx=4)
+        tb.Checkbutton(layout_bar, text="Wyśrodkuj w poziomie", variable=var_center_h,
+                       command=update_preview).pack(side=tk.LEFT, padx=4)
+        tb.Checkbutton(layout_bar, text="Wyśrodkuj w pionie", variable=var_center_v,
+                       command=update_preview).pack(side=tk.LEFT, padx=4)
 
         ctrl = tb.Frame(win, padding=10)
         ctrl.pack(fill=tk.BOTH, expand=True, padx=15)
@@ -7159,13 +8087,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Entry(left_c, textvariable=var_part).pack(fill=tk.X, pady=3)
         tb.Label(left_c, text="Lokalizacja:").pack(anchor="w")
         tb.Entry(left_c, textvariable=var_loc).pack(fill=tk.X, pady=3)
-        for v in (var_mag, var_part, var_loc, var_mode):
+        for v in (var_mag, var_part, var_loc, var_mode, var_manual_length):
             v.trace_add("write", update_preview)
 
         def on_tmpl(evt=None):
             t = next((x for x in self.get_label_templates() if x.get("name") == var_tmpl.get()), None)
             if t:
                 var_mode.set(t.get("number_mode", "numer"))
+                load_layout_vars(t)
+                update_preview()
         combo_tmpl.bind("<<ComboboxSelected>>", on_tmpl)
 
         right_c = tb.LabelFrame(ctrl, text="Pozycjonowanie X / Y (px)", padding=8)
@@ -7177,16 +8107,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         def save_and_print():
             out_dir = os.path.join(os.getcwd(), "etykiety")
-            os.makedirs(out_dir, exist_ok=True)
             out_path = os.path.join(out_dir, f"etykieta_{re.sub(r'[^A-Za-z0-9_-]', '_', kod)}.png")
-            state["pil_image"].save(out_path, dpi=(300, 300))
             try:
-                os.startfile(out_path, "print")
-                self.show_toast("Drukowanie", f"Wysłano etykietę {kod} do drukarki.", "success")
-            except Exception:
-                messagebox.showinfo("Zapisano etykietę", f"Zapisano w:\n{out_path}", parent=win)
+                os.makedirs(out_dir, exist_ok=True)
+                pil_img = _render_img()
+                if pil_img is None:
+                    return messagebox.showwarning("Drukowanie", "Brak Pillow — nie można wygenerować etykiety.", parent=win)
+                state["pil_image"] = pil_img
+                pil_img.save(out_path, dpi=(300, 300))
+                self.print_label_images_direct([pil_img])
+                self.show_toast("Drukowanie", f"Wysłano etykietę {kod} bezpośrednio do drukarki.", "success")
+            except Exception as exc:
+                self.log_error(f"Bezpośredni druk etykiety {kod}: {exc}")
+                messagebox.showerror(
+                    "Bezpośredni druk",
+                    f"Nie udało się przygotować lub wysłać etykiety:\n{exc}\n\nPNG: {out_path}",
+                    parent=win)
 
-        tb.Button(win, text="Drukuj na Brother QL-600 / Zapisz PNG (./etykiety/)", command=save_and_print, bootstyle="success").pack(pady=10)
+        tb.Button(win, text="Drukuj bezpośrednio na Brother QL-600 / Zapisz PNG (./etykiety/)", command=save_and_print, bootstyle="success").pack(pady=10)
         update_preview()
 
     # =========================================================================
@@ -7278,6 +8216,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.inventory_mode, f"Wyrywkowy ({self.cycle_filter_text})")
         self.session_title = f"Remanent {mode_lbl} [{', '.join(WAREHOUSES[w]['short'] for w in selected)}]"
         self.warehouse_scans = {wh: {} for wh in selected}
+        self.remanent_session_baseline = {
+            code: dict(info.get("stocks", {}))
+            for code, info in self.products_db.items()
+        }
+        self.remanent_baseline = {}
         self.all_scans_log = []
         self.accumulated_time = 0.0
         self.start_time = time.time()
@@ -7300,6 +8243,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         mins, secs = divmod(rem, 60)
         self.lbl_timer.config(text=f"Czas: {hrs:02d}:{mins:02d}:{secs:02d}")
         self._ui_after(1000, self._update_timer_loop)
+
+    def _capture_remanent_item_baseline(self, code: str, warehouse: str):
+        if warehouse in self.remanent_baseline.get(code, {}):
+            return
+        info = self.products_db.get(code, {})
+        current = self.get_safe_int(info.get("stocks", {}).get(warehouse, 0))
+        self.remanent_baseline.setdefault(code, {})[warehouse] = current
 
     def handle_barcode_scan(self, event, target_warehouse: str):
         if not self.session_id:
@@ -7344,18 +8294,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "stanowisko": self.get_operator_signature(),
             }
 
-            def _cloud_append():
-                try:
-                    with self.gsheets_lock:
-                        self.gw.queue_row(self.ws_arkusz1, list(new_row))
-                except Exception as e:
-                    self._queue_offline(part_op)
-                    self.log_error(f"Nowa część ze skanu -> kolejka offline: {e}")
-
-            if self.is_online and self.ws_arkusz1:
-                threading.Thread(target=_cloud_append, daemon=True).start()
-            else:
-                self._queue_offline(part_op)
+            self._run_cloud_op(
+                part_op,
+                self._apply_cloud_part_append,
+                on_error=lambda e: self.log_error(
+                    f"Nowa część ze skanu {clean_code}: {e or 'tryb offline'} — operacja w kolejce"
+                ),
+            )
 
         try:
             import winsound
@@ -7363,6 +8308,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception:
             self.bell()
 
+        self._capture_remanent_item_baseline(clean_code, target_warehouse)
         self.warehouse_scans.setdefault(target_warehouse, {})
         self.warehouse_scans[target_warehouse][clean_code] = self.warehouse_scans[target_warehouse].get(clean_code, 0) + 1
         self.all_scans_log.append((target_warehouse, clean_code, 1, datetime.now().strftime("%H:%M:%S")))
@@ -7435,7 +8381,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not sel:
             return self.show_toast("Lokalizacje", "Zaznacz pozycję w tabeli.", "warning")
         code = str(self.tree_scan.item(sel[0], "values")[0]).strip()
-        clean = code.replace(" ", "").upper()
+        clean = norm_code(code)
         info = self.products_db.get(clean)
         if not info:
             return self.show_toast("Lokalizacje", f"Kod {code} poza bazą.", "warning")
@@ -7651,6 +8597,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "mode": self.inventory_mode,
             "filter": self.cycle_filter_text,
             "scans": self.warehouse_scans,
+            "baseline": self.remanent_baseline,
+            "session_baseline": self.remanent_session_baseline,
             "log": self.all_scans_log,
         }
         save_local_db(self.db)
@@ -7682,6 +8630,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         self.inventory_mode = sess.get("mode", "full")
         self.cycle_filter_text = sess.get("filter", "")
         self.warehouse_scans = sess.get("scans", {})
+        self.remanent_baseline = sess.get("baseline") or {}
+        self.remanent_session_baseline = sess.get("session_baseline") or sess.get("baseline") or {
+            code: dict(info.get("stocks", {}))
+            for code, info in self.products_db.items()
+        }
         self.all_scans_log = sess.get("log", [])
         self.accumulated_time = float(sess.get("elapsed_sec", 0))
         self.start_time = time.time()
@@ -7709,10 +8662,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 rows = [r for r in csv.reader(f, delimiter=";") if r and r[0]]
         added = 0
         for r in rows:
-            code = str(r[0]).strip().replace(" ", "").upper()
+            code = norm_code(r[0])
             if not code or code.startswith("KOD"):
                 continue
             qty = max(1, self.get_safe_int(r[1])) if len(r) > 1 and r[1] is not None else 1
+            self._capture_remanent_item_baseline(code, wh)
             wh_dict = self.warehouse_scans.setdefault(wh, {})
             wh_dict[code] = wh_dict.get(code, 0) + qty
             self.all_scans_log.append((wh, code, qty, datetime.now().strftime("%H:%M:%S")))
@@ -7769,73 +8723,74 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 return
 
             _rem_warehouses = [w for w in self.selected_warehouses if w]
-            _rem_scans = {wh: dict(sc) for wh, sc in self.warehouse_scans.items()}
-            _rem_products = {c: {**v, "stocks": dict(v.get("stocks", {}))} for c, v in self.products_db.items()}
+            _rem_scans = {
+                wh: {norm_code(c): q for c, q in sc.items()}
+                for wh, sc in self.warehouse_scans.items()
+            }
             _rem_session_id = self.session_id
             _rem_mode = self.inventory_mode
+            _rem_baseline = getattr(self, "remanent_baseline", {})
+            _rem_session_baseline = getattr(self, "remanent_session_baseline", {}) or {
+                code: dict(info.get("stocks", {}))
+                for code, info in self.products_db.items()
+            }
+            _rem_elapsed = int(self.accumulated_time)
+            _rem_started = (
+                datetime.now() - timedelta(seconds=_rem_elapsed)
+            ).strftime("%Y-%m-%d %H:%M") if _rem_elapsed else datetime.now().strftime("%Y-%m-%d %H:%M")
+            _rem_diff_value = sum(
+                abs(d[5]) * float(self.products_db.get(d[0], {}).get("cost", 0.0) or 0.0)
+                for d in diffs
+            )
+            rem_op = {
+                "type": "REMANENT",
+                "session_id": _rem_session_id,
+                "warehouses": list(_rem_warehouses),
+                "mode": _rem_mode,
+                "scans": {wh: dict(sc) for wh, sc in _rem_scans.items()},
+                "baseline": _rem_baseline,
+                "session_baseline": _rem_session_baseline,
+                "diffs": diffs,
+                "title": self.session_title,
+                "started": _rem_started,
+                "elapsed": _rem_elapsed,
+                "diff_value": _rem_diff_value,
+                "stanowisko": self.get_operator_signature(),
+            }
+            try:
+                self._backup_arkusz1_csv("remanent")
+            except Exception as e:
+                self.log_error(f"Kopia przed remanentem: {e}")
 
-            def _cloud_remanent():
-                try:
-                    self._backup_arkusz1_csv("remanent")
-                    warehouses = _rem_warehouses
-                    scans = _rem_scans
-                    with self.gsheets_lock:
-                        rows = self.gw.get_all_values(self.ws_arkusz1)
-                    batch_data = []
-                    changed_pairs = []
-                    corrected = 0
-                    diff_value = 0.0
-                    for i, r in enumerate(rows[1:], start=2):
-                        code = str(r[0]).strip() if r else ""
-                        if not code:
-                            continue
-                        info = _rem_products.get(code)
-                        for wh in warehouses:
-                            col = WAREHOUSES[wh]["sheet_col"]
-                            cloud_val = self.get_safe_int(r[col - 1]) if len(r) >= col else 0
-                            if code in scans.get(wh, {}):
-                                new_val = self.get_safe_int(scans[wh][code])
-                            elif _rem_mode != "cycle":
-                                new_val = 0
-                            else:
-                                continue
-                            if new_val == cloud_val:
-                                continue
-                            batch_data.append({
-                                "range": f"{self.gspread_a1(col, i)}:{self.gspread_a1(col, i)}",
-                                "values": [[new_val]],
-                            })
-                            if info is not None:
-                                changed_pairs.append((code, wh, new_val))
-                            corrected += 1
-                            cost = float(info.get("cost", 0.0) or 0.0) if info else 0.0
-                            diff_value += abs(new_val - cloud_val) * cost
-                            with self.gsheets_lock:
-                                self.gw.queue_row(self.ws_log_data, [
-                                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                    "KOREKTA_REMANENTOWA",
-                                    f"{code} | {info.get('name', '') if info else ''} | {wh}: {cloud_val} -> {new_val} (różnica {new_val - cloud_val:+d})",
-                                ])
-                    if batch_data:
-                        self.gw.update_ranges(self.ws_arkusz1, batch_data, value_input_option="USER_ENTERED")
-                    self.record_historia_operacji("REMANENT", _rem_session_id, "BATCH", f"Zaktualizowano {corrected} korekt ({len(warehouses)} magazyny)", ", ".join(warehouses), "-", "OK")
-                    self._write_remanent_history_row(diffs, corrected, diff_value, session_id=_rem_session_id, mode=_rem_mode, warehouses=", ".join(warehouses))
-                    if changed_pairs:
-                        self._ui_after(0, lambda: self._apply_remanent_local_updates(changed_pairs))
-                except Exception as e:
-                    self._queue_offline({
-                        "type": "REMANENT",
-                        "session_id": _rem_session_id,
-                        "warehouses": list(_rem_warehouses),
-                        "mode": _rem_mode,
-                        "scans": {wh: dict(sc) for wh, sc in _rem_scans.items()},
-                        "stanowisko": self.get_operator_signature(),
-                    })
-                    self.log_error(f"Remanent -> kolejka offline: {e}")
-            threading.Thread(target=_cloud_remanent, daemon=True).start()
+            def _remanent_success():
+                self._apply_remanent_local_updates(rem_op.get("changed_pairs", []))
+                self.show_toast("Remanent zapisany", "Stany i historia remanentu zostały zapisane.", "success")
+
+            def _remanent_pending(e=None):
+                self._finalize_remanent_session()
+                self.show_toast(
+                    "Remanent oczekuje",
+                    "Sesja zakończona lokalnie; operacja i historia czekają w kolejce.",
+                    "warning",
+                )
+
+            self._run_cloud_op(
+                rem_op,
+                self._apply_cloud_remanent,
+                on_success=_remanent_success,
+                on_conflict=_remanent_pending,
+                on_error=_remanent_pending,
+            )
+
+        else:
+            # ETAP 1 pkt 2: „NIE” = zakończ sesję lokalnie bez zmiany stanów
+            # (zdjęcie blokady i status FINISHED — wcześniej ten scenariusz nic nie robił).
+            self._finalize_remanent_session()
+            self.show_toast("Sesja zakończona", "Sesja zakończona lokalnie — stany nie zostały zmienione.", "info")
 
     def _apply_remanent_local_updates(self, pairs):
-        """Aplikuje w głównym wątku poprawki stanów z remanentu (wywoływane po sukcesie w chmurze)."""
+        """Aplikuje w głównym wątku poprawki stanów z remanentu (po sukcesie w chmurze)
+        i ZAWSZE finalizuje sesję — także gdy różnic nie było (pusta lista par)."""
         for code, wh, new_val in pairs:
             info = self.products_db.get(code)
             if not info:
@@ -7844,7 +8799,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             sqlite_upsert_part(code, info, req_stok=self.stok_wymagane_dict.get(code, 0))
         self.refresh_stan_magazynowy()
         self.refresh_dashboard()
+        self._finalize_remanent_session()
 
+    def _finalize_remanent_session(self):
+        """Zamyka sesję remanentu i zdejmuje blokadę REMANENT_W_TOKU (wątek UI).
+        ETAP 1 pkt 2: wywoływana po sukcesie chmury, przy odpowiedzi „NIE”
+        oraz przy błędzie chmury/offline — sesja ma się kończyć w każdym scenariuszu."""
+        if not self.session_id:
+            return
         self._set_remanent_lock(False)
         self._save_current_session_state(status="FINISHED")
         finished_id = self.session_id
@@ -8009,11 +8971,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showinfo("Dostawa", "To zamówienie jest już w pełni przyjęte.", parent=self)
         win = tb.Toplevel(self)
         win.title(f"Dostawa do {order['id']}")
-        win.geometry("460x280")
+        win.geometry("560x340")
         win.grab_set()
         tb.Label(win, text=f"{order['code']} — {order.get('name', '')}", font=("Segoe UI", 10, "bold")).pack(pady=(12, 2))
         tb.Label(win, text=f"Do przyjęcia: {left} szt. (zamówiono {order['qty_ordered']}, już przyjęto {order['qty_received']})").pack()
-        wh_var = tk.StringVar(value="ILOŚĆ_STOK")
+        order_info = self.products_db.get(norm_code(order.get("code", "")), {})
+        wh_var = tk.StringVar(value=default_receipt_warehouse(order_info))
         qty_var = tk.IntVar(value=left)
         row = tb.Frame(win)
         row.pack(pady=8)
@@ -8023,9 +8986,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         row2.pack(pady=4)
         tb.Label(row2, text="Ilość dostawy:").pack(side=tk.LEFT)
         tb.Spinbox(row2, from_=1, to=max(1, left), textvariable=qty_var, width=8).pack(side=tk.LEFT, padx=4)
+        print_var = tk.BooleanVar(value=False)
+        tb.Checkbutton(row2, text="Drukuj etykietę", variable=print_var, bootstyle="info-round-toggle").pack(side=tk.LEFT, padx=(12, 4))
+        label_qty_var = tk.IntVar(value=1)
+        tb.Label(row2, text="Liczba:").pack(side=tk.LEFT)
+        tb.Spinbox(row2, from_=1, to=999, textvariable=label_qty_var, width=5).pack(side=tk.LEFT, padx=4)
 
         def _ok():
-            if self.register_delivery(order, _var_int(qty_var, left), wh_var.get()):
+            if self.register_delivery(order, _var_int(qty_var, left), wh_var.get(),
+                                      print_labels=print_var.get(), label_count=_var_int(label_qty_var, 1)):
                 win.destroy()
         tb.Button(win, text="Przyjmij dostawę", command=_ok, bootstyle="success").pack(pady=8)
 
@@ -8039,8 +9008,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def refresh_required_stock_table(self):
         if not hasattr(self, "tree_req"):
             return
-        for item in self.tree_req.get_children():
-            self.tree_req.delete(item)
+        rows = []
         for code, info in self.products_db.items():
             req = self.stok_wymagane_dict.get(code, self.stock_limits.get(code, {}).get("ILOŚĆ_STOK", 0))
             req_s2 = self.stok_wymagane_s2i3_dict.get(code, self.stock_limits.get(code, {}).get("ILOŚĆ_S2I3", 0))
@@ -8055,15 +9023,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             else:
                 status = "BRAK (0)" if s2_cur == 0 else ("PONIŻEJ MIN S2I3" if s2_cur < req_s2 else "OK")
                 tag = "brak" if s2_cur == 0 else ("deficit" if s2_cur < req_s2 else "ok")
-            self.tree_req.insert("", tk.END, values=(code, info.get("name", ""), avail, req if req > 0 else "-", s2_cur,
-                                                     req_s2 if req_s2 > 0 else "-", status,
-                                                     ", ".join(info.get("alts", []))), tags=(tag,))
+            rows.append((code, (code, info.get("name", ""), avail, req if req > 0 else "-", s2_cur,
+                                req_s2 if req_s2 > 0 else "-", status,
+                                ", ".join(info.get("alts", []))), (tag,)))
+        self._sync_tree_rows(self.tree_req, rows)
 
     def refresh_reorder_table(self):
         if not hasattr(self, "tree_reorder"):
             return
-        for item in self.tree_reorder.get_children():
-            self.tree_reorder.delete(item)
+        rows = []
         for code, info in self.products_db.items():
             req = self.stok_wymagane_dict.get(code, self.stock_limits.get(code, {}).get("ILOŚĆ_STOK", 0))
             req_s2 = self.stok_wymagane_s2i3_dict.get(code, self.stock_limits.get(code, {}).get("ILOŚĆ_S2I3", 0))
@@ -8073,11 +9041,12 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             on_way = self.open_ordered_qty(code)
             to_order = max(0, req - comb - on_way) if req > 0 else 0
             if (req > 0 and (comb < req or on_way > 0)) or (req_s2 > 0 and s2_cur < req_s2):
-                self.tree_reorder.insert("", tk.END, values=(code, info.get("name", ""), comb,
-                                                             req if req > 0 else "-", to_order if req > 0 else "-",
-                                                             on_way if on_way > 0 else "-",
-                                                             req_s2 if req_s2 > 0 else "-", (req_s2 - s2_cur) if req_s2 > 0 else "-",
-                                                             ", ".join(info.get("alts", []))), tags=("deficit",))
+                rows.append((code, (code, info.get("name", ""), comb,
+                                    req if req > 0 else "-", to_order if req > 0 else "-",
+                                    on_way if on_way > 0 else "-",
+                                    req_s2 if req_s2 > 0 else "-", (req_s2 - s2_cur) if req_s2 > 0 else "-",
+                                    ", ".join(info.get("alts", []))), ("deficit",)))
+        self._sync_tree_rows(self.tree_reorder, rows)
 
     # =========================================================================
     # ZAKŁADKA 7: HISTORIA CZĘŚCI & ARCHIWUM SESJI REMANENTOWYCH
@@ -8358,7 +9327,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return multi, sell_net, sell_gross
 
     def _on_pricer_part_selected(self, event=None):
-        code = self.pricer_barcode_combo.get().split("|")[0].strip().replace(" ", "").upper()
+        code = norm_code(self.pricer_barcode_combo.get().split("|")[0])
         info = self.products_db.get(code)
         if info:
             locs = self._format_locations_display(info.get("locations", {}))
@@ -8368,7 +9337,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             self.update_status(f"Wybrano: {info['name']} | Ost. cena: {info.get('cost', 0):.2f} zł | Lokalizacja: {locs or 'brak'}")
 
     def _on_mv_part_selected(self, event=None):
-        code = self.mv_barcode_combo.get().split("|")[0].strip().replace(" ", "").upper()
+        code = norm_code(self.mv_barcode_combo.get().split("|")[0])
         info = self.products_db.get(code)
         if info and info.get("cost", 0) > 0:
             self.mv_cost_ent.delete(0, tk.END)
@@ -8379,7 +9348,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         labor = self.get_safe_float(self.pricer_labor_ent.get())
         if cost <= 0 and labor <= 0:
             return messagebox.showwarning("Brak kwoty", "Podaj dodatnią cenę zakupu lub robocizny.")
-        raw_code = self.pricer_barcode_combo.get().split("|")[0].strip().replace(" ", "").upper()
+        raw_code = norm_code(self.pricer_barcode_combo.get().split("|")[0])
         _, raw_code, _ = self.resolve_barcode(raw_code)
         multi, part_net, _ = self._compute_sell_price(cost, raw_code)
         total_net = round(part_net + labor, 2)
@@ -8675,7 +9644,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         qty_entry.insert(0, "1")
 
         tb.Label(row_frame, text="Magazyn:").pack(side="left", padx=(5, 0))
-        wh_combo = tb.Combobox(row_frame, values=["STOK", "MAGAZYN", "S2I3", "SPR"], width=11, state="readonly")
+        wh_combo = tb.Combobox(row_frame, values=["STOK", "MAGAZYN", "S2I3", "SPR", "NIEWPISANA"], width=11, state="readonly")
         wh_combo.pack(side="left", padx=5)
         wh_combo.set("STOK")
 
@@ -8741,60 +9710,54 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return
 
         if self.panasonic_wz_var.get():
-            now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+            requested = {}
             for code, qty, wh_short in parts_list:
-                clean_code = code.replace(" ", "").upper()
-                wh_full = f"ILOŚĆ_{wh_short}"
+                clean_code = norm_code(code)
+                unwritten = wh_short.strip().lower() in {"niewpisana", "niewpisane"}
+                wh_full = "niewpisana" if unwritten else (
+                    wh_short.strip().upper() if wh_short.strip().upper().startswith("ILOŚĆ_")
+                    else f"ILOŚĆ_{wh_short.strip().upper()}"
+                )
+                part_info = self.products_db.get(clean_code)
+                if not unwritten:
+                    key = (clean_code, wh_full)
+                    requested[key] = requested.get(key, 0) + qty
+                    total = requested[key]
+                    if not self._validate_issue_stock(part_info, wh_full, total, show_warning=False):
+                        cur = self.get_safe_int((part_info or {}).get("stocks", {}).get(wh_full, 0))
+                        return messagebox.showerror(
+                            "WZ Panasonic",
+                            f"Nie można wydać {code} z {wh_full}: stan {cur} szt., łączna żądana ilość {total} szt.",
+                            parent=self,
+                        )
+
+            for code, qty, wh_short in parts_list:
+                clean_code = norm_code(code)
+                unwritten = wh_short.strip().lower() in {"niewpisana", "niewpisane"}
+                wh_full = "niewpisana" if unwritten else (
+                    wh_short.strip().upper() if wh_short.strip().upper().startswith("ILOŚĆ_")
+                    else f"ILOŚĆ_{wh_short.strip().upper()}"
+                )
                 part_info = self.products_db.get(clean_code)
                 part_name = part_info["name"] if part_info else f"CZĘŚĆ PANASONIC {code}"
                 doc_id = self.generate_next_id("WYD")
+                now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
                 issue_row = [doc_id, now_str, code, part_name, repair_no, "", qty, wh_full]
-
                 row_idx = part_info["row_index"] if part_info else -1
                 col_idx = WAREHOUSES.get(wh_full, {}).get("sheet_col", -1)
-
-                if part_info and wh_full in part_info["stocks"]:
-                    part_info["stocks"][wh_full] = max(0, part_info["stocks"][wh_full] - qty)
-
-                if self.is_online and self.ws_wydania:
-                    def _cloud_pan_wz(r_idx=row_idx, c_idx=col_idx, w_full=wh_full, q=qty, i_row=issue_row, d_id=doc_id, c_str=code, p_nm=part_name):
-                        try:
-                            new_stock_str = "niewpisana"
-                            if r_idx > 0 and c_idx > 0:
-                                cur_val = self.get_safe_int(self.ws_arkusz1.cell(r_idx, c_idx).value)
-                                new_val = max(0, cur_val - q)
-                                self.ws_arkusz1.update_cell(r_idx, c_idx, new_val)
-                                self.ws_arkusz1.update_cell(r_idx, 7, now_str)
-                                new_stock_str = str(new_val)
-                            self.ws_wydania.append_row(i_row)
-                            self.record_historia_operacji("WYDANIE", d_id, c_str, p_nm, w_full, f"-{q}", new_stock_str)
-                        except Exception as e:
-                            self._queue_offline({
-                                "type": "WYDANIE",
-                                "row_idx": r_idx,
-                                "col_idx": c_idx,
-                                "mag_name": w_full,
-                                "qty": q,
-                                "code": c_str,
-                                "issue_data": i_row,
-                                "stanowisko": self.get_clean_hostname(),
-                            })
-                            save_local_db(self.db)
-                            self.log_error(f"Kolejka offline WZ Panasonic: {e}")
-
-                    threading.Thread(target=_cloud_pan_wz, daemon=True).start()
-                else:
-                    self._queue_offline({
-                        "type": "WYDANIE",
-                        "row_idx": row_idx,
-                        "col_idx": col_idx,
-                        "mag_name": wh_full,
-                        "qty": qty,
-                        "code": clean_code,
-                        "issue_data": issue_row,
-                        "stanowisko": self.get_clean_hostname(),
-                    })
-                    save_local_db(self.db)
+                expected = None if unwritten or not part_info else self.get_safe_int(part_info.get("stocks", {}).get(wh_full, 0))
+                if part_info and not unwritten and wh_full in part_info["stocks"]:
+                    part_info["stocks"][wh_full] = expected - qty
+                op = {
+                    "type": "WYDANIE", "row_idx": row_idx, "col_idx": col_idx,
+                    "mag_name": wh_full, "qty": qty, "code": clean_code, "name": part_name,
+                    "issue_data": issue_row, "stanowisko": self.get_operator_signature(),
+                    "expected": expected, "niewpisane": unwritten,
+                }
+                self._run_cloud_op(
+                    op, self._apply_cloud_issue,
+                    on_error=lambda e, d=doc_id: self.log_error(f"WZ Panasonic {d}: {e or 'tryb offline'} — operacja w kolejce"),
+                )
 
             self.refresh_stan_magazynowy()
             self.refresh_dashboard()
@@ -8988,6 +9951,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     pass
 
     def _network_watch_tick(self):
+        self.net_watch_job = None
         if self.closing:
             return
 
@@ -9063,6 +10027,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             pass  # okno zniszczone
 
     def _backup_tick(self):
+        self.backup_job = None
         if not self.closing:
             self.backup_now(False)
             self.setup_backup_scheduler()
@@ -9070,11 +10035,38 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # =========================================================================
     # OBSŁUGA ZAMKNIĘCIA (on close): sesja, kopia, bezpieczne wątki
     # =========================================================================
+    def _cancel_periodic_jobs(self):
+        jobs = [self.auto_refresh_job, self.net_watch_job, self.backup_job,
+                getattr(self, "_drain_ui_job", None)]
+        panel = getattr(self, "fgaz_panel", None)
+        if panel is not None:
+            jobs.append(getattr(panel, "_periodic_sync_job", None))
+        for job in jobs:
+            if job:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+        timers = list(getattr(self, "_ui_timers", set()))
+        for timer in timers:
+            timer.cancel()
+        timers_lock = getattr(self, "_ui_timers_lock", None)
+        if timers_lock is not None:
+            with timers_lock:
+                self._ui_timers.clear()
+        self.auto_refresh_job = None
+        self.net_watch_job = None
+        self.backup_job = None
+        self._drain_ui_job = None
+        if panel is not None:
+            panel._periodic_sync_job = None
+
     def on_close(self):
         if self.closing:
             self.destroy()
             return
         self.closing = True
+        self._cancel_periodic_jobs()
         try:
             self.update_status("Zamykanie: zapis sesji, buforów i kopia zapasowa...")
             if self.session_id:
@@ -9085,19 +10077,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         except Exception as e:
             self.log_error(f"on_close: zapis sesji: {e}")
         try:
-            unsent = self.gw.flush_batches()
-            if unsent:
-                with _DB_LOCK:
-                    self.db.setdefault("offline_logs", []).extend(unsent)
-                self.log_error(f"on_close: {len(unsent)} niewysłanych wierszy bufora przeniesiono do offline_logs")
+            self._handle_unsent_buffers(self.gw.flush_batches())
         except Exception as e:
             self.log_error(f"on_close: flush buforów: {e}")
         try:
-            self._sync_lock.acquire(timeout=3)
-            try:
-                self.gw.flush_batches()
-            except Exception:
-                pass
+            if self._sync_lock.acquire(timeout=3):
+                try:
+                    self._handle_unsent_buffers(self.gw.flush_batches())
+                finally:
+                    self._sync_lock.release()
         except Exception:
             pass
         try:
@@ -9109,12 +10097,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             create_full_backup(save_as=False, sheets_dump={}, reason="on_close")
         except Exception as e:
             self.log_error(f"on_close: kopia zapasowa: {e}")
-        for job in (self.auto_refresh_job, self.net_watch_job, self.backup_job):
-            if job:
-                try:
-                    self.after_cancel(job)
-                except Exception:
-                    pass
         deadline = time.time() + 3
         for t in threading.enumerate():
             if t is not threading.current_thread() and not t.daemon and t.is_alive():
@@ -9132,6 +10114,116 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if len(self.undo_stack) > 25:
             self.undo_stack.pop(0)
 
+    def _undo_progress(self, op: dict) -> dict:
+        op_id = self._queue_op_id(op)
+        store = self.db.setdefault("undo_cloud_progress", {})
+        saved = store.get(op_id)
+        flags = op.setdefault("_undo_cloud", {})
+        if saved is not None:
+            flags.update(saved)
+        else:
+            store[op_id] = flags
+        return flags
+
+    def _save_undo_progress(self, op: dict):
+        op_id = self._queue_op_id(op)
+        self.db.setdefault("undo_cloud_progress", {})[op_id] = op.setdefault("_undo_cloud", {})
+        with _DB_LOCK:
+            save_local_db(self.db, force=True)
+
+    def _revert_cloud_operation(self, entry: dict, raise_errors: bool = False):
+        etype = entry.get("type")
+        op = entry.get("op", {})
+        code = entry.get("code", "")
+        try:
+            cloud_flags = op.get("_cloud", {}) or {}
+            undo_flags = self._undo_progress(op)
+            doc_id = str((op.get("issue_data") or [op.get("doc_id", "")])[0])
+            doc_exists = False
+            if etype in ("WYDANIE", "PRZYJECIE"):
+                ws_doc = self.ws_wydania if etype == "WYDANIE" else self.ws_przyjecia
+                doc_exists = False if undo_flags.get("doc_deleted") else self._sheet_has_doc(ws_doc, doc_id)
+                if not doc_exists and not cloud_flags.get("stock") and not undo_flags.get("stock"):
+                    self._ui_after(0, lambda: self.show_toast(
+                        "Cofanie", "Operacja nie dotarła jeszcze do chmury — nic nie cofnięto.", "info"))
+                    return
+            with self.gsheets_lock:
+                if etype == "WYDANIE":
+                    row_idx, col_idx = op.get("row_idx", -1), op.get("col_idx", -1)
+                    qty = op.get("qty", 1)
+                    unwritten = is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
+                    can_change_stock = row_idx > 0 and col_idx > 0 and not unwritten and (
+                        doc_exists or cloud_flags.get("stock") or undo_flags.get("stock")
+                    )
+                    if can_change_stock and not undo_flags.get("stock"):
+                        cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
+                        undo_flags["stock"] = True
+                        self._save_undo_progress(op)
+                    if doc_exists and not undo_flags.get("doc_deleted"):
+                        self._delete_row_by_first_cell(self.ws_wydania, doc_id)
+                        undo_flags["doc_deleted"] = True
+                        self._save_undo_progress(op)
+                    elif not doc_exists and not undo_flags.get("doc_deleted"):
+                        undo_flags["doc_deleted"] = True
+                        self._save_undo_progress(op)
+                    if not undo_flags.get("history"):
+                        self.record_historia_operacji("COFNIĘCIE", doc_id, code, "", op.get("mag_name", ""), f"+{qty} (undo)", "-")
+                        undo_flags["history"] = True
+                        self._save_undo_progress(op)
+                elif etype == "PRZYJECIE":
+                    row_idx, col_idx = op.get("row_idx", -1), op.get("col_idx", -1)
+                    qty = op.get("qty", 1)
+                    can_change_stock = row_idx > 0 and col_idx > 0 and (
+                        doc_exists or cloud_flags.get("stock") or undo_flags.get("stock")
+                    )
+                    if can_change_stock and not undo_flags.get("stock"):
+                        cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, max(0, cur - qty))
+                        undo_flags["stock"] = True
+                        self._save_undo_progress(op)
+                    if doc_exists and not undo_flags.get("doc_deleted"):
+                        self._delete_row_by_first_cell(self.ws_przyjecia, doc_id)
+                        undo_flags["doc_deleted"] = True
+                        self._save_undo_progress(op)
+                    elif not doc_exists and not undo_flags.get("doc_deleted"):
+                        undo_flags["doc_deleted"] = True
+                        self._save_undo_progress(op)
+                    if not undo_flags.get("history"):
+                        self.record_historia_operacji("COFNIĘCIE", doc_id, code, "", op.get("mag_name", ""), f"-{qty} (undo)", "-")
+                        undo_flags["history"] = True
+                        self._save_undo_progress(op)
+                elif etype == "PRZESUNIECIE" and (cloud_flags.get("stock") or cloud_flags.get("done") or undo_flags.get("stock")):
+                    if not undo_flags.get("stock"):
+                        row_idx = op.get("row_idx", -1)
+                        qty = op.get("qty", 0)
+                        col_from, col_to = op.get("col_from"), op.get("col_to")
+                        if row_idx > 0 and col_from and col_to:
+                            cf = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_from).value)
+                            ct = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_to).value)
+                            self.gw.update_ranges(self.ws_arkusz1, [
+                                {"range": f"{self.gspread_a1(col_from, row_idx)}:{self.gspread_a1(col_from, row_idx)}", "values": [[cf + qty]]},
+                                {"range": f"{self.gspread_a1(col_to, row_idx)}:{self.gspread_a1(col_to, row_idx)}", "values": [[max(0, ct - qty)]]},
+                            ], value_input_option="USER_ENTERED")
+                        undo_flags["stock"] = True
+                        self._save_undo_progress(op)
+                    if not undo_flags.get("history"):
+                        self.record_historia_operacji("COFNIĘCIE", op.get("doc_id", "-"), code, "", "PRZESUNIĘCIE", f"undo {op.get('qty', 0)}", "-")
+                        undo_flags["history"] = True
+                        self._save_undo_progress(op)
+            self._ui_after(0, lambda: self.show_toast("Cofnięto", f"Cofnięto operację: {etype}", "warning"))
+            self._ui_after(0, self.start_refresh_data)
+        except Exception as e:
+            self.log_error(f"Cofanie operacji: {e}")
+            if raise_errors:
+                raise
+            try:
+                self._queue_offline({"type": "UNDO", "entry": entry, "cloud": True})
+            except Exception as queue_error:
+                self.log_error(f"Kolejka ponowienia cofania: {queue_error}")
+            self._ui_after(0, lambda e=e: self.show_toast(
+                "Błąd cofania", f"{e} Operacja cofania zostanie ponowiona.", "danger"))
+
     def undo_last_operation(self, event=None):
         if not self._require_perm("undo", "cofania operacji (Ctrl+Z)"):
             return
@@ -9146,52 +10238,78 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         code = entry.get("code", "")
         local = entry.get("local")
 
-        def _revert_cloud():
-            try:
-                if etype in ("WYDANIE", "PRZYJECIE"):
-                    ws_doc = self.ws_wydania if etype == "WYDANIE" else self.ws_przyjecia
-                    doc_id_undo = str((op.get("issue_data") or [""])[0])
-                    if not self._sheet_has_doc(ws_doc, doc_id_undo):
-                        self._ui_after(0, lambda: self.show_toast(
-                            "Cofanie", "Operacja nie dotarła jeszcze do chmury — nic nie cofnięto.", "info"))
-                        return
-                with self.gsheets_lock:
-                    if etype == "WYDANIE":
-                        row_idx, col_idx = op.get("row_idx", -1), op.get("col_idx", -1)
-                        qty = op.get("qty", 1)
-                        if row_idx > 0 and col_idx > 0:
-                            cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                            self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
-                        self._delete_row_by_first_cell(self.ws_wydania, op["issue_data"][0])
-                        self.record_historia_operacji("COFNIĘCIE", op["issue_data"][0], code, "", op.get("mag_name", ""), f"+{qty} (undo)", "-")
-                    elif etype == "PRZYJECIE":
-                        row_idx, col_idx = op.get("row_idx", -1), op.get("col_idx", -1)
-                        qty = op.get("qty", 1)
-                        if row_idx > 0 and col_idx > 0:
-                            cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                            self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, max(0, cur - qty))
-                        self._delete_row_by_first_cell(self.ws_przyjecia, op["issue_data"][0])
-                        self.record_historia_operacji("COFNIĘCIE", op["issue_data"][0], code, "", op.get("mag_name", ""), f"-{qty} (undo)", "-")
-                    elif etype == "PRZESUNIECIE":
-                        row_idx = op.get("row_idx", -1)
-                        qty = op.get("qty", 0)
-                        col_from, col_to = op.get("col_from"), op.get("col_to")
-                        if row_idx > 0 and col_from and col_to:
-                            cf = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_from).value)
-                            ct = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_to).value)
-                            self.gw.update_cell(self.ws_arkusz1, row_idx, col_from, cf + qty)
-                            self.gw.update_cell(self.ws_arkusz1, row_idx, col_to, max(0, ct - qty))
-                        self.record_historia_operacji("COFNIĘCIE", op.get("doc_id", "-"), code, "", "PRZESUNIĘCIE", f"undo {qty}", "-")
-                self._ui_after(0, lambda: self.show_toast("Cofnięto", f"Cofnięto operację: {etype}", "warning"))
-                self._ui_after(0, self.start_refresh_data)
-            except Exception as e:
-                self.log_error(f"Cofanie operacji: {e}")
-                self._ui_after(0, lambda e=e: self.show_toast("Błąd cofania", str(e), "danger"))
+        doc_id = ""
+        if op.get("issue_data"):
+            doc_id = str(op["issue_data"][0])
+        elif op.get("doc_id"):
+            doc_id = str(op["doc_id"])
+        op_id = op.get("op_id") or self._queue_op_id(op)
+        queued = None
+        for q in self.db.get("offline_queue", []):
+            q_doc = str((q.get("issue_data") or [q.get("doc_id", "")])[0]) if (q.get("issue_data") or q.get("doc_id")) else ""
+            same_id = bool(op_id and q.get("op_id") == op_id)
+            same_doc = bool(doc_id and q.get("type") == op.get("type") and q_doc == doc_id)
+            if same_id or same_doc:
+                queued = q
+                break
+        if queued is not None:
+            flags = queued.get("_cloud", {}) or {}
+            in_flight = bool(
+                flags.get("sending") or flags.get("stock") or flags.get("doc")
+                or flags.get("history") or flags.get("done")
+            )
+            if not in_flight:
+                queued["_cancelled"] = True
+                with _DB_LOCK:
+                    self.db["offline_queue"] = [q for q in self.db.get("offline_queue", []) if q is not queued]
+                    save_local_db(self.db, force=True)
+                if local is not None and code in self.products_db and not (
+                    is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
+                ):
+                    self.products_db[code]["stocks"] = dict(local)
+                self.show_toast(
+                    "Cofnięto",
+                    "Operacja była w kolejce — usunięto ją; chmura nie została zmieniona.",
+                    "info",
+                )
+                self.refresh_stan_magazynowy()
+                return
 
-        if local is not None and code in self.products_db:
+            undo_op = {"type": "UNDO", "entry": entry, "cloud": True}
+            already_queued = any(
+                q.get("type") == "UNDO" and q.get("cloud")
+                and q.get("entry", {}).get("op", {}).get("op_id") == op_id
+                for q in self.db.get("offline_queue", [])
+            )
+            if not already_queued:
+                self._queue_op_id(undo_op)
+                with _DB_LOCK:
+                    queue = self.db.setdefault("offline_queue", [])
+                    index = next((i for i, q in enumerate(queue) if q is queued), len(queue) - 1)
+                    queue.insert(index + 1, undo_op)
+                    save_local_db(self.db, force=True)
+            if self.is_online:
+                self.sync_offline_data()
+            self.show_toast(
+                "Cofanie oczekuje",
+                "Operacja jest w trakcie wysyłki lub częściowo wykonana. Cofnięcie w chmurze nastąpi po jej wyniku.",
+                "info",
+            )
+            self.refresh_stan_magazynowy()
+            return
+
+        if etype == "WYDANIE":
+            issue_data = op.get("issue_data") or []
+            pv_val = op.get("pv") or (issue_data[4] if len(issue_data) > 4 else "")
+            if pv_val:
+                self._undo_repair_position(pv_val, code, op.get("qty", 1))
+
+        if local is not None and code in self.products_db and not (
+            is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
+        ):
             self.products_db[code]["stocks"] = dict(local)
         if self.is_online:
-            threading.Thread(target=_revert_cloud, daemon=True).start()
+            threading.Thread(target=self._revert_cloud_operation, args=(entry,), daemon=True).start()
         else:
             doc_id = ""
             if op.get("issue_data"):
@@ -9222,22 +10340,20 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 self.show_toast("Tryb offline", "Operacja do cofnięcia zapisana w kolejce.", "warning")
         self.refresh_stan_magazynowy()
 
-    def _delete_row_by_first_cell(self, ws, doc_id: str):
-        if not ws or not doc_id:
+    def _delete_row_by_first_cell(self, worksheet, first_cell_value: str):
+        if not str(first_cell_value or "").strip():
             return
-        try:
-            rows = self.gw.get_all_values(ws)
-            for i, r in enumerate(rows):
-                if r and str(r[0]).strip() == str(doc_id).strip():
-                    self.gw.retry(ws.delete_rows, i + 1)
-                    break
-        except Exception as e:
-            self.log_error(f"Usuwanie wiersza {doc_id}: {e}")
+        rows = self.gw.get_all_values(worksheet)
+        for idx, row in enumerate(rows, start=1):
+            if row and str(row[0]).strip() == str(first_cell_value).strip():
+                self.gw.retry(worksheet.delete_rows, idx)
+                return
+        raise RuntimeError(f"Nie udało się usunąć dokumentu {first_cell_value}: wiersza nie znaleziono.")
 
     # =========================================================================
     # APLIKATORY OPERACJI CHMUROWYCH (uzywane online i przez kolejke offline)
     # =========================================================================
-    def _record_conflict(self, op: dict, expected, actual):
+    def _store_conflict(self, op: dict, expected, actual):
         with _DB_LOCK:
             self.db.setdefault("conflicts", []).append({
                 "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -9247,8 +10363,22 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "actual": actual,
                 "op": op,
             })
-            save_local_db(self.db)
+            save_local_db(self.db, force=True)
+
+    def _record_conflict(self, op: dict, expected, actual):
+        self._store_conflict(op, expected, actual)
         raise CloudConflict(f"Konflikt wartości: oczekiwano {expected}, w chmurze {actual}")
+
+    def _is_permanent_operation_error(self, exc: Exception) -> bool:
+        if isinstance(exc, CloudConflict):
+            return True
+        text = str(exc).lower()
+        markers = (
+            "brak części", "nie znaleziono części", "brak_czesci",
+            "za_mały_stan", "za_maly_stan", "badna_kolumna", "badna_historia",
+            "stan_zmieniony",
+        )
+        return any(marker in text for marker in markers)
 
     def _find_row_by_code(self, code: str, strict: bool = False) -> int:
         """Znajduje bieżący numer wiersza części w Arkusz1 po KOD (kolumna A).
@@ -9257,7 +10387,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         (zamiast zwracać -1), dzięki czemu operacja NIE jest uznawana za wykonaną."""
         if not self.ws_arkusz1 or not code:
             return -1
-        target = str(code).strip().replace(" ", "").upper()
+        target = norm_code(code)
         try:
             with self.gsheets_lock:
                 rows = self.gw.get_all_values(self.ws_arkusz1)
@@ -9267,12 +10397,14 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 raise
             return -1
         for i, r in enumerate(rows[1:], start=2):
-            if r and str(r[0]).strip().replace(" ", "").upper() == target:
+            if r and norm_code(r[0]) == target:
                 return i
         return -1
 
     def _sheet_has_doc(self, ws, doc_id: str) -> bool:
-        """Idempotencja: sprawdza, czy dokument o tym ID już istnieje w arkuszu."""
+        """Idempotencja: sprawdza, czy dokument o tym ID już istnieje w arkuszu.
+        Błąd sieci RZUCA wyjątek — NIGDY nie zwraca False przy błędzie odczytu,
+        bo False oznaczałby „dokumentu brak" i ryzyko ponownego dopisania."""
         if not ws or not doc_id:
             return False
         try:
@@ -9283,15 +10415,32 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     return True
         except Exception as e:
             self.log_error(f"_sheet_has_doc({doc_id}): {e}")
+            raise
         return False
+
+    def _cloud_op_marker(self, op: dict) -> str:
+        return "OP_ID_" + self._queue_op_id(op)
+
+    def _sheet_has_cloud_op(self, op: dict) -> bool:
+        if not self.ws_ustawienia:
+            return False
+        marker = self._cloud_op_marker(op)
+        rows = self.gw.get_all_values(self.ws_ustawienia)
+        return any(r and str(r[0]).strip() == marker for r in rows[1:])
+
+    def _mark_cloud_op(self, op: dict, op_type: str):
+        if not self.ws_ustawienia:
+            raise RuntimeError("Arkusz USTAWIENIA jest niedostępny — nie można zapisać op_id")
+        self.gw.append_row(self.ws_ustawienia, [self._cloud_op_marker(op), "DONE", op_type])
 
     def _save_cloud_progress(self, op: dict):
         """Zapisuje flagi postępu operacji chmurowej (op["_cloud"]). Op jest
         współdzielonym obiektem z kolejki offline, więc mutacja + zapis lokalny
         gwarantują, że retry pominie kroki już wykonane w chmurze (brak
-        podwójnego odejmowania/dodawania stanu)."""
+        podwójnego odejmowania/dodawania stanu). Zapis natychmiastowy force=True —
+        flagi _cloud muszą przeżyć awarię, inaczej retry wykona krok ponownie."""
         with _DB_LOCK:
-            save_local_db(self.db)
+            save_local_db(self.db, force=True)
 
     def _apply_cloud_issue(self, op: dict) -> bool:
         with self.gsheets_lock:
@@ -9299,39 +10448,43 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             doc_id = str(issue_data[0]) if issue_data else ""
             flags = op.setdefault("_cloud", {})
             if flags.get("doc") or self._sheet_has_doc(self.ws_wydania, doc_id):
-                # Dokument w chmurze => cała operacja wykonana (kolejność kroków:
-                # stan -> dokument), więc nic nie powtarzamy.
                 flags["stock"] = True
                 flags["doc"] = True
                 return True
             qty = op.get("qty", 1)
             code = op.get("code") or (str(issue_data[2]) if len(issue_data) > 2 else "")
+            unwritten = is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
             new_stock_str = "niewpisana"
             if not flags.get("stock"):
-                # strict=True: błąd sieci przerywa operację — dokument NIE zostanie
-                # dopisany bez zmiany stanu, a op zostanie w kolejce do retry.
-                row_idx = self._find_row_by_code(code, strict=True) if code else -1
+                row_idx = -1
                 col_idx = op.get("col_idx", -1)
-                if row_idx > 0 and col_idx > 0 and str(op.get("mag_name", "")).lower() != "niewpisana":
-                    cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                    if op.get("expected") is not None and cur != op["expected"]:
-                        self._record_conflict(op, op["expected"], cur)
-                    new_val = cur - qty
-                    self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
-                    self.gw.update_cell(self.ws_arkusz1, row_idx, 7, datetime.now().strftime("%Y-%m-%d %H:%M"))
-                    new_stock_str = str(new_val)
-                    op["row_idx"] = row_idx
+                if not unwritten:
+                    row_idx = self._find_row_by_code(code, strict=True) if code else -1
+                    if row_idx <= 0:
+                        self._record_conflict(op, op.get("expected"), f"brak części {code} w Arkusz1")
+                    if row_idx > 0 and col_idx > 0:
+                        cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                        if cur < qty:
+                            self._record_conflict(op, op.get("expected"), f"za mały stan: {cur} < {qty}")
+                        if op.get("expected") is not None and cur != op["expected"]:
+                            self._record_conflict(op, op["expected"], cur)
+                        new_val = cur - qty
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, 7, datetime.now().strftime("%Y-%m-%d %H:%M"))
+                        new_stock_str = str(new_val)
+                        op["row_idx"] = row_idx
                 flags["stock"] = True
                 flags["stock_value"] = new_stock_str
                 self._save_cloud_progress(op)
             else:
-                new_stock_str = flags.get("stock_value", "niewpisana")
+                new_stock_str = flags.get("stock_value", new_stock_str)
             if not flags.get("doc"):
                 self.gw.append_row(self.ws_wydania, issue_data)
                 flags["doc"] = True
                 self._save_cloud_progress(op)
                 d = issue_data
-                self.record_historia_operacji("WYDANIE", d[0], d[2], d[3], op.get("mag_name", ""), f"-{qty}", new_stock_str)
+                if not op.get("history_recorded"):
+                    self.record_historia_operacji("WYDANIE", d[0], d[2], d[3], op.get("mag_name", ""), f"-{qty}", new_stock_str)
         return True
 
     def _apply_cloud_receipt(self, op: dict) -> bool:
@@ -9349,10 +10502,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             if not flags.get("stock"):
                 row_idx = self._find_row_by_code(code, strict=True) if code else -1
                 col_idx = op.get("col_idx", -1)
+                if row_idx <= 0:
+                    # Brak części w Arkusz1 NIE może skończyć się przyjęciem bez dodania stanu.
+                    self._record_conflict(op, op.get("expected"), f"brak części {code} w Arkusz1")
                 if row_idx > 0 and col_idx > 0:
                     cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                    if op.get("expected") is not None and cur != op["expected"]:
-                        self._record_conflict(op, op["expected"], cur)
                     new_val = cur + qty
                     self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
                     self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
@@ -9367,12 +10521,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 flags["doc"] = True
                 self._save_cloud_progress(op)
                 d = issue_data
-                self.record_historia_operacji("PRZYJĘCIE", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", str(new_val))
+                if not op.get("history_recorded"):
+                    self.record_historia_operacji("PRZYJĘCIE", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", str(new_val))
         return True
 
     def _apply_cloud_return(self, op: dict) -> bool:
-        """Zwrot od serwisanta: osobny dokument w ZWROTY + powrót sztuki na stan.
-        Powiązany z wydaniem (ID) i numerem PV/REP — to NIE jest cofnięcie operacji."""
         with self.gsheets_lock:
             ret_data = op["issue_data"]
             doc_id = str(ret_data[0]) if ret_data else ""
@@ -9383,50 +10536,92 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 return True
             qty = op.get("qty", 1)
             code = op.get("code", "")
+            unwritten = is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
             if not flags.get("stock"):
-                row_idx = self._find_row_by_code(code, strict=True) if code else -1
-                col_idx = op.get("col_idx", -1)
-                if row_idx > 0 and col_idx > 0:
-                    cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
-                    if op.get("expected") is not None and cur != op["expected"]:
-                        self._record_conflict(op, op["expected"], cur)
-                    self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
-                    self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
-                    op["row_idx"] = row_idx
+                if not unwritten:
+                    row_idx = self._find_row_by_code(code, strict=True) if code else -1
+                    col_idx = op.get("col_idx", -1)
+                    if row_idx <= 0:
+                        self._record_conflict(op, op.get("expected"), f"brak części {code} w Arkusz1")
+                    if row_idx > 0 and col_idx > 0:
+                        cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur + qty)
+                        self.gw.update_cell(self.ws_arkusz1, row_idx, 8, datetime.now().strftime("%Y-%m-%d %H:%M"))
+                        op["row_idx"] = row_idx
                 flags["stock"] = True
+                flags["stock_value"] = "niewpisana" if unwritten else flags.get("stock_value", "-")
                 self._save_cloud_progress(op)
             if not flags.get("doc"):
                 self.gw.append_row(self.ws_zwroty, ret_data)
                 flags["doc"] = True
                 self._save_cloud_progress(op)
                 d = ret_data
-                self.record_historia_operacji("ZWROT", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", "-")
+                if not op.get("history_recorded"):
+                    self.record_historia_operacji("ZWROT", d[0], d[2], d[3], op.get("mag_name", ""), f"+{qty}", flags.get("stock_value", "-"))
         return True
 
     def _apply_cloud_transfer(self, op: dict) -> bool:
         with self.gsheets_lock:
-            code = op.get("code", "")
-            row_idx = self._find_row_by_code(code) if code else op.get("row_idx", -1)
-            col_from, col_to, qty = op.get("col_from"), op.get("col_to"), op.get("qty", 0)
-            if row_idx > 0 and col_from and col_to:
+            if not self.ws_ustawienia:
+                raise RuntimeError("USTAWIENIA: brak trwałego rejestru op_id")
+            op_id = self._queue_op_id(op)
+            flags = op.setdefault("_cloud", {})
+            already = flags.get("done") or self._sheet_has_cloud_op(op)
+            if already:
+                flags["stock"] = True
+                flags["history"] = True
+            if op.get("history_recorded"):
+                flags["history"] = True
+            if not already:
+                code = norm_code(op.get("code", ""))
+                row_idx = self._find_row_by_code(code, strict=True) if code else op.get("row_idx", -1)
+                if row_idx <= 0:
+                    raise RuntimeError(f"Nie znaleziono części '{code}' w Arkusz1 — przesunięcie nie wykonane.")
+                col_from, col_to, qty = op.get("col_from"), op.get("col_to"), op.get("qty", 0)
+                if not col_from or not col_to or col_from == col_to:
+                    raise RuntimeError("Przesunięcie wymaga dwóch różnych magazynów")
                 cf = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_from).value)
                 ct = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_to).value)
                 if op.get("expected") is not None and (cf + ct) != op["expected"]:
                     self._record_conflict(op, op["expected"], cf + ct)
-                self.gw.update_cell(self.ws_arkusz1, row_idx, col_from, cf - qty)
-                self.gw.update_cell(self.ws_arkusz1, row_idx, col_to, ct + qty)
+                if cf - qty < 0:
+                    self._record_conflict(op, op.get("expected"), f"za mało towaru: {cf} < {qty}")
+                batch_data = [
+                    {
+                        "range": f"{self.gspread_a1(col_from, row_idx)}:{self.gspread_a1(col_from, row_idx)}",
+                        "values": [[cf - qty]],
+                    },
+                    {
+                        "range": f"{self.gspread_a1(col_to, row_idx)}:{self.gspread_a1(col_to, row_idx)}",
+                        "values": [[ct + qty]],
+                    },
+                ]
+                self.gw.update_ranges(self.ws_arkusz1, batch_data, value_input_option="USER_ENTERED")
                 op["row_idx"] = row_idx
-            self.record_historia_operacji("PRZESUNIĘCIE", op.get("doc_id", "-"), op.get("code", ""), op.get("name", ""), f"{op.get('from_wh')} -> {op.get('to_wh')}", str(qty), "-")
+                flags["stock"] = True
+                self._save_cloud_progress(op)
+            if not flags.get("history"):
+                self.record_historia_operacji(
+                    "PRZESUNIĘCIE", op.get("doc_id", op_id), op.get("code", ""), op.get("name", ""),
+                    f"{op.get('from_wh')} -> {op.get('to_wh')}", str(op.get("qty", 0)), "-",
+                )
+                flags["history"] = True
+                self._save_cloud_progress(op)
+            if not already:
+                self._mark_cloud_op(op, "PRZESUNIECIE")
+            flags["done"] = True
+            self._save_cloud_progress(op)
         return True
 
     def _apply_cloud_cell_update(self, op: dict) -> bool:
         with self.gsheets_lock:
             code = op.get("code", "")
-            row_idx = self._find_row_by_code(code) if code else op.get("row_idx", -1)
+            row_idx = self._find_row_by_code(code, strict=True) if code else op.get("row_idx", -1)
             col_idx = op.get("col_idx", -1)
-            if row_idx > 0 and col_idx > 0 and self.ws_arkusz1:
-                self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, op.get("value", ""))
-                op["row_idx"] = row_idx
+            if row_idx <= 0 or col_idx <= 0 or not self.ws_arkusz1:
+                raise RuntimeError(f"Nie znaleziono części '{code}' lub kolumny w Arkusz1 — zmiana komórki nie wykonana.")
+            self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, op.get("value", ""))
+            op["row_idx"] = row_idx
         return True
 
     def _apply_offline_undo(self, op: dict):
@@ -9434,6 +10629,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         usuwamy ją (nie zdązyła się wykonać — nie trzeba nic odwracać)."""
         entry = op.get("entry", {})
         orig = entry.get("op", {})
+        if op.get("cloud"):
+            self._revert_cloud_operation(entry, raise_errors=True)
+            local = entry.get("local")
+            code = entry.get("code", "")
+            if local is not None and code in self.products_db and not (
+                is_unwritten_warehouse(orig.get("mag_name")) or bool(orig.get("niewpisane"))
+            ):
+                self.products_db[code]["stocks"] = dict(local)
+            self._ui_after(0, self.refresh_stan_magazynowy)
+            return
         doc_id = ""
         if orig.get("issue_data"):
             doc_id = str(orig["issue_data"][0])
@@ -9466,82 +10671,168 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             save_local_db(self.db)
 
     def _apply_cloud_remanent(self, op: dict) -> bool:
-        """Remanent offline: aktualizuje TYLKO kolumny wybranych magazynów i to na
-        podstawie ŚWIEŻYCH danych z chmury (pozycje do wyzerowania wyznaczane tuż
-        przed zapisem, nie z cache products_db z chwili skanowania)."""
+        """Stosuje zapisany plan różnic; retry nie powtarza delty ani nie nadpisuje ruchu."""
         with self.gsheets_lock:
-            scans = op.get("scans", {})
-            mode = op.get("mode", "full")
-            warehouses = [w for w in op.get("warehouses", []) if w]
-            try:
+            flags = op.setdefault("_cloud", {})
+            if flags.get("stock"):
+                changed_pairs = op.get("changed_pairs", [])
+                changed = len(changed_pairs)
+                skipped = int(op.get("skipped", 0) or 0)
+            else:
+                scans = {
+                    wh: {norm_code(c): q for c, q in sc.items()}
+                    for wh, sc in (op.get("scans") or {}).items()
+                }
+                baseline = op.get("baseline") or {}
+                session_baseline = op.get("session_baseline") or baseline
+                mode = op.get("mode", "full")
+                warehouses = [w for w in op.get("warehouses", []) if w]
                 rows = self.gw.get_all_values(self.ws_arkusz1)
-            except Exception as e:
-                raise RuntimeError(f"Nie udalo sie pobrac swiezych danych Arkusz1: {e}")
-            batch_data = []
-            log_rows = []
-            changed = 0
-            for i, r in enumerate(rows[1:], start=2):
-                code = str(r[0]).strip() if r else ""
-                if not code:
-                    continue
-                scan_q = {}
-                for wh in warehouses:
-                    if code in scans.get(wh, {}):
-                        scan_q[wh] = scans[wh][code]
-                zero_wh = []
-                if mode != "cycle":
-                    for wh in warehouses:
-                        if wh in scan_q:
+                plans = flags.get("planned") or []
+                if not plans:
+                    for i, r in enumerate(rows[1:], start=2):
+                        code = norm_code(r[0]) if r else ""
+                        if not code:
                             continue
-                        col = WAREHOUSES[wh]["sheet_col"]
-                        cur_val = self.get_safe_int(r[col - 1]) if len(r) >= col else 0
-                        if cur_val != 0:
-                            zero_wh.append(wh)
-                for wh, q in scan_q.items():
-                    col = WAREHOUSES[wh]["sheet_col"]
-                    cur_val = self.get_safe_int(r[col - 1]) if len(r) >= col else 0
-                    if cur_val != q:
-                        batch_data.append({"range": f"{self.gspread_a1(col, i)}:{self.gspread_a1(col, i)}", "values": [[q]]})
-                        changed += 1
-                        log_rows.append(f"{code} | {wh}: {cur_val} -> {q}")
-                for wh in zero_wh:
-                    col = WAREHOUSES[wh]["sheet_col"]
-                    batch_data.append({"range": f"{self.gspread_a1(col, i)}:{self.gspread_a1(col, i)}", "values": [[0]]})
-                    changed += 1
-                    log_rows.append(f"{code} | {wh}: -> 0 (niezeskanowane)")
-            if batch_data:
-                self.gw.update_ranges(self.ws_arkusz1, batch_data, value_input_option="USER_ENTERED")
-            for lr in log_rows:
-                self.gw.queue_row(self.ws_log_data, [
+                        for wh in warehouses:
+                            col = WAREHOUSES[wh]["sheet_col"]
+                            cur_val = self.get_safe_int(r[col - 1]) if len(r) >= col else 0
+                            is_scanned = code in scans.get(wh, {})
+                            base_map = baseline if is_scanned else session_baseline
+                            base_val = self.get_safe_int(
+                                (base_map.get(code, {}) or {}).get(wh, cur_val)
+                            )
+                            plan = {
+                                "row": i, "col": col, "code": code, "wh": wh,
+                                "before": cur_val, "after": cur_val, "skip": False,
+                            }
+                            if is_scanned:
+                                scan_q = self.get_safe_int(scans[wh][code])
+                                new_val = cur_val + (scan_q - base_val)
+                                if new_val < 0:
+                                    self._record_conflict(op, base_val, f"remanent dałby stan {new_val} dla {code}/{wh}")
+                                if new_val != cur_val:
+                                    plan["after"] = new_val
+                                    plans.append(plan)
+                            elif mode != "cycle":
+                                if cur_val != base_val:
+                                    plan["skip"] = True
+                                    plans.append(plan)
+                                elif cur_val != 0:
+                                    plan["after"] = 0
+                                    plans.append(plan)
+                    flags["planned"] = plans
+                    self._save_cloud_progress(op)
+
+                batch_data = []
+                changed_pairs = []
+                log_rows = []
+                skipped = 0
+                for plan in plans:
+                    r = rows[plan["row"] - 1]
+                    cur_val = self.get_safe_int(r[plan["col"] - 1]) if len(r) >= plan["col"] else 0
+                    if plan.get("skip"):
+                        skipped += 1
+                        log_rows.append([
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "KOREKTA_REMANENTOWA",
+                            f"{plan['code']} | {plan['wh']}: pominięto — ruch po skanowaniu ({plan['before']} -> {cur_val})",
+                        ])
+                        continue
+                    if cur_val == plan["after"]:
+                        changed_pairs.append((plan["code"], plan["wh"], plan["after"]))
+                        continue
+                    if cur_val != plan["before"]:
+                        skipped += 1
+                        log_rows.append([
+                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "KOREKTA_REMANENTOWA",
+                            f"{plan['code']} | {plan['wh']}: pominięto — zmiana między próbami ({plan['before']} -> {cur_val})",
+                        ])
+                        continue
+                    batch_data.append({
+                        "range": f"{self.gspread_a1(plan['col'], plan['row'])}:{self.gspread_a1(plan['col'], plan['row'])}",
+                        "values": [[plan["after"]]],
+                    })
+                    changed_pairs.append((plan["code"], plan["wh"], plan["after"]))
+                    log_rows.append([
+                        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "KOREKTA_REMANENTOWA",
+                        f"{plan['code']} | {plan['wh']}: {cur_val} -> {plan['after']} (remanent; baza {plan['before']})",
+                    ])
+                if batch_data:
+                    self.gw.update_ranges(self.ws_arkusz1, batch_data, value_input_option="USER_ENTERED")
+                if log_rows and getattr(self, "ws_log_data", None):
+                    self.gw.append_rows(self.ws_log_data, log_rows)
+                op["changed_pairs"] = changed_pairs
+                op["skipped"] = skipped
+                changed = len(changed_pairs)
+                flags["stock"] = True
+                self._save_cloud_progress(op)
+
+            if not flags.get("history"):
+                history_row = op.get("history_row") or [
                     datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "KOREKTA_REMANENTOWA",
-                    f"{lr} | sesja offline {op.get('session_id', '')}",
-                ])
-            self.record_historia_operacji("REMANENT", op.get("session_id", "-"), "BATCH", f"Offline: {changed} korekt", ", ".join(warehouses), "-", "OK")
+                    "REMANENT",
+                    op.get("session_id", "-"),
+                    "BATCH",
+                    f"Remanent: {changed} korekt, {skipped} pominiętych",
+                    ", ".join(op.get("warehouses", [])),
+                    "-",
+                    "OK",
+                    op.get("stanowisko", self.get_operator_signature()),
+                ]
+                if getattr(self, "ws_historia", None):
+                    self.gw.append_row(self.ws_historia, history_row)
+                    sqlite_insert_history(history_row)
+                    flags["history"] = True
+                    self._save_cloud_progress(op)
+            if not flags.get("remanent_history") and getattr(self, "ws_hist_rem", None):
+                rem_history_row = op.get("rem_history_row") or [
+                    op.get("session_id", "-"),
+                    op.get("title", "Sesja remanentu"),
+                    op.get("started", ""),
+                    datetime.now().strftime("%Y-%m-%d %H:%M"),
+                    int(op.get("elapsed", 0) or 0),
+                    op.get("mode", "full"),
+                    ", ".join(op.get("warehouses", [])),
+                    len(op.get("diffs", [])),
+                    changed,
+                    f"{float(op.get('diff_value', 0) or 0):.2f}",
+                    "ZAKOŃCZONA",
+                    op.get("stanowisko", self.get_operator_signature()),
+                ]
+                self.gw.append_row(self.ws_hist_rem, rem_history_row)
+                flags["remanent_history"] = True
+                self._save_cloud_progress(op)
+            op["changed_pairs"] = changed_pairs
         return True
 
     def _apply_cloud_part_update(self, op: dict) -> bool:
         with self.gsheets_lock:
             code = op.get("code", "")
-            row_idx = self._find_row_by_code(code) if code else op.get("row_idx", -1)
-            if row_idx > 0:
-                vals = op.get("values", [])
-                if vals:
-                    self.gw.retry(self.ws_arkusz1.update,
-                                  values=[vals[:6]], range_name=f"A{row_idx}:F{row_idx}")
-                if op.get("loc") is not None:
-                    self.gw.update_cell(self.ws_arkusz1, row_idx, 9, op["loc"])
-                op["row_idx"] = row_idx
+            row_idx = self._find_row_by_code(code, strict=True) if code else op.get("row_idx", -1)
+            if row_idx <= 0:
+                raise RuntimeError(f"Nie znaleziono części '{code}' w Arkusz1 — edycja kartoteki nie wykonana.")
+            vals = op.get("values", [])
+            if vals:
+                self.gw.retry(self.ws_arkusz1.update,
+                              values=[vals[:6]], range_name=f"A{row_idx}:F{row_idx}")
+            if op.get("loc") is not None:
+                self.gw.update_cell(self.ws_arkusz1, row_idx, 9, op["loc"])
+            op["row_idx"] = row_idx
         return True
 
     def _apply_cloud_part_append(self, op: dict) -> bool:
-        """Dopisanie nowej kartoteki (wiersz do Arkusz1); idempotentne po kodzie."""
+        """Dopisanie nowej kartoteki (wiersz do Arkusz1); idempotentne po kodzie.
+        strict=True: błąd sieci przy szukaniu duplikatu przerywa operację
+        (zamiast dopisywać wiersz mimo nieznanego stanu chmury)."""
         with self.gsheets_lock:
             if not self.ws_arkusz1:
                 return False
             row = op.get("row", [])
-            code = str(row[0]).strip().replace(" ", "").upper() if row else ""
-            if code and self._find_row_by_code(code) > 0:
+            code = norm_code(row[0]) if row else ""
+            if code and self._find_row_by_code(code, strict=True) > 0:
                 return True
             self.gw.append_row(self.ws_arkusz1, row)
         return True
@@ -9801,7 +11092,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # GRUPY CZĘŚCI I MARŻE
     # =========================================================================
     def get_part_group(self, code: str) -> str:
-        code = (code or "").replace(" ", "").upper()
+        code = norm_code(code or "")
         return code[:3] if code else ""
 
     def open_margin_groups_editor(self):
@@ -10013,7 +11304,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             movement = Counter()
             for r in rows:
                 if len(r) > 3 and r[3]:
-                    movement[str(r[3]).strip().replace(" ", "").upper()] += 1
+                    movement[norm_code(r[3])] += 1
             scored = []
             for code, info in self.products_db.items():
                 cost = float(info.get("cost", 0.0) or 0.0)
@@ -10089,7 +11380,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if dt_:
             dt_ = dt_.replace(hour=23, minute=59)
         op_up = (op_type or "").strip().upper()
-        code_up = (code or "").strip().replace(" ", "").upper()
+        code_up = norm_code(code or "")
         wh_up = (wh or "").strip().upper()
         emp_up = (emp or "").strip().lower()
 
@@ -10097,7 +11388,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         for n in raw:
             if op_up and op_up not in n[1].upper():
                 continue
-            if code_up and code_up != n[3].replace(" ", "").upper():
+            if code_up and code_up != norm_code(n[3]):
                 continue
             if wh_up and not (wh_up in ("NIEWPISANA",) and not n[5].strip()) and wh_up not in n[5].upper():
                 continue
@@ -10202,6 +11493,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
     def _drain_ui_queue(self):
         """Odbiera zadania UI wrzucone z watkow tla i wykonuje je w watku glownym."""
+        self._drain_ui_job = None
         if getattr(self, "closing", False):
             return
         try:
@@ -10215,21 +11507,239 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             pass
         try:
             if not getattr(self, "closing", False) and self.winfo_exists():
-                self.after(150, self._drain_ui_queue)
+                self._drain_ui_job = self.after(150, self._drain_ui_queue)
         except Exception:
-            pass  # okno zniszczone — koniec pętli UI
+            self._drain_ui_job = None
+
+    def _worksheet_by_title(self, title: str):
+        for name in (
+            "ws_arkusz1", "ws_stok_wym", "ws_historia", "ws_log_data", "ws_wydania",
+            "ws_przyjecia", "ws_zwroty", "ws_rezerwacje", "ws_wyceny", "ws_hist_wyc",
+            "ws_ustawienia", "ws_hist_rem", "ws_cofniecia", "ws_akcje", "ws_zamowienia",
+            "ws_naprawy", "ws_uzytkownicy", "ws_dziennik_upr",
+        ):
+            ws = getattr(self, name, None)
+            if ws is not None and getattr(ws, "title", None) == title:
+                return ws
+        if self.spreadsheet is not None:
+            try:
+                return self.gw.retry(self.spreadsheet.worksheet, title)
+            except Exception:
+                return None
+        return None
+
+    def _handle_unsent_buffers(self, unsent):
+        if not unsent:
+            return
+        log_title = getattr(self.ws_log_data, "title", None)
+        with self.gw._batch_lock:
+            with _DB_LOCK:
+                for buf in unsent:
+                    if buf.get("sheet") != log_title:
+                        continue
+                    self.db.setdefault("offline_logs", []).extend(
+                        [list(row) for row in buf.get("rows", [])]
+                    )
+                    current = self.gw._buffers.get(buf.get("id"))
+                    if current is not None:
+                        self.gw._remove_buffer_locked(current)
+                save_local_db(self.db, force=True)
 
     def _queue_offline(self, op: dict):
-        """Thread-safe dopisanie operacji do kolejki offline (mutacja + zapis pod blokada)."""
+        """Thread-safe dopisanie operacji do kolejki offline (mutacja + natychmiastowy
+        zapis na dysk force=True — throttle save_local_db nie może pominąć zapisu
+        kolejki, bo operacja ma przeżyć awarię aplikacji)."""
         with _DB_LOCK:
             self.db.setdefault("offline_queue", []).append(op)
-            save_local_db(self.db)
+            save_local_db(self.db, force=True)
 
     def _queue_offline_log(self, entry: list):
-        """Thread-safe dopisanie wiersza do offline_logs (mutacja + zapis pod blokada)."""
+        """Thread-safe dopisanie wiersza do offline_logs (mutacja + natychmiastowy zapis force=True)."""
         with _DB_LOCK:
             self.db.setdefault("offline_logs", []).append(entry)
-            save_local_db(self.db)
+            save_local_db(self.db, force=True)
+
+    def _dequeue_op(self, op_id: str):
+        """Usuwa operację z kolejki offline PO potwierdzeniu zapisu w chmurze
+        (lub przy zapisanym konflikcie). Natychmiastowy zapis force=True."""
+        with _DB_LOCK:
+            self.db["offline_queue"] = [o for o in self.db.get("offline_queue", [])
+                                        if o.get("op_id") != op_id]
+            save_local_db(self.db, force=True)
+
+    def _as_client(self):
+        """ETAP 2: klient Google Apps Script, jeśli skonfigurowany w config.json."""
+        if not APPS_SCRIPT_URL or not APPS_SCRIPT_KEY:
+            return None
+        if not hasattr(self, "_as_client_obj"):
+            self._as_client_obj = AppsScriptClient(APPS_SCRIPT_URL, APPS_SCRIPT_KEY)
+        return self._as_client_obj
+
+    def _as_enabled(self) -> bool:
+        return self._as_client() is not None
+
+    def _apply_cloud_via_apps_script(self, op: dict) -> bool:
+        """Wysyła deltę, dokument i jeden wpis historii do Apps Script."""
+        client = self._as_client()
+        if client is None:
+            raise RuntimeError("Apps Script nie skonfigurowany")
+        op_type = op.get("type")
+        op_id = self._queue_op_id(op)
+        qty = self.get_safe_int(op.get("qty", 0))
+        code = norm_code(op.get("code", ""))
+        unwritten = is_unwritten_warehouse(op.get("mag_name")) or bool(op.get("niewpisane"))
+        changes = []
+        doc_sheet = None
+        doc_row = None
+        history_row = None if op.get("history_recorded") else op.get("historia_row")
+        history_col = op.get("col_idx")
+        if unwritten and op_type in {"WYDANIE", "ZWROT"}:
+            history_col = None
+        if op_type == "WYDANIE":
+            if not unwritten:
+                changes.append({"col": op.get("col_idx"), "delta": -qty})
+            doc_sheet = self.ws_wydania.title if self.ws_wydania else None
+            doc_row = op.get("issue_data")
+            history_type = "WYDANIE"
+            history_qty = str(-qty)
+        elif op_type == "PRZYJECIE":
+            changes.append({"col": op.get("col_idx"), "delta": qty})
+            doc_sheet = self.ws_przyjecia.title if self.ws_przyjecia else None
+            doc_row = op.get("issue_data")
+            history_type = "PRZYJĘCIE"
+            history_qty = str(qty)
+        elif op_type == "ZWROT":
+            if not unwritten:
+                changes.append({"col": op.get("col_idx"), "delta": qty})
+            doc_sheet = self.ws_zwroty.title if self.ws_zwroty else None
+            doc_row = op.get("issue_data")
+            history_type = "ZWROT"
+            history_qty = str(qty)
+        elif op_type == "PRZESUNIECIE":
+            changes.append({"col": op.get("col_from"), "delta": -qty})
+            changes.append({"col": op.get("col_to"), "delta": qty})
+            history_type = "PRZESUNIECIE"
+            history_qty = str(qty)
+            history_col = op.get("col_to")
+        elif op_type == "KOREKTA":
+            wh = op.get("mag_name")
+            changes.append({"col": WAREHOUSES[wh]["sheet_col"], "delta": qty})
+            doc_sheet = self.ws_historia.title if getattr(self, "ws_historia", None) else None
+            doc_row = history_row
+            history_row = None
+            history_type = "KOREKTA"
+            history_qty = str(qty)
+            history_col = WAREHOUSES[wh]["sheet_col"]
+        else:
+            raise RuntimeError(f"Apps Script — nieobsługiwany typ operacji {op_type}")
+        if doc_row is not None and not doc_sheet:
+            raise RuntimeError(f"Apps Script — brak arkusza dokumentu dla {op_type}")
+        if history_row is None and op_type != "KOREKTA" and not op.get("history_recorded"):
+            if op_type == "PRZESUNIECIE":
+                doc_id = op.get("doc_id") or op_id
+                warehouse = f"{op.get('from_wh')} -> {op.get('to_wh')}"
+            else:
+                doc_id = (op.get("issue_data") or [op_id])[0]
+                warehouse = op.get("mag_name", "")
+            history_row = [
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                history_type,
+                str(doc_id),
+                code,
+                op.get("name", ""),
+                warehouse,
+                history_qty,
+                "-",
+                op.get("stanowisko", self.get_operator_signature()),
+            ]
+        try:
+            client.call(
+                "apply",
+                op_id=op_id,
+                type=op_type,
+                code=code,
+                changes=changes,
+                doc_sheet=doc_sheet,
+                doc_row=doc_row,
+                history_row=history_row,
+                history_col=history_col,
+                niewpisane=unwritten,
+            )
+        except AppsScriptRejected as rej:
+            if rej.code in {"BRAK_CZESCI", "ZA_MALY_STAN"}:
+                self._record_conflict(op, op.get("expected"), f"{rej.code}: {rej.details}")
+            raise
+        flags = op.setdefault("_cloud", {})
+        flags["stock"] = True
+        flags["doc"] = True
+        flags["history"] = True
+        flags["done"] = True
+        self._save_cloud_progress(op)
+        return True
+
+    def _apply_cloud_korekta(self, op: dict) -> bool:
+        """Fallback gspread: stan oraz dokładnie jeden wpis KOREKTA z powodem."""
+        with self.gsheets_lock:
+            flags = op.setdefault("_cloud", {})
+            already = flags.get("done") or (
+                getattr(self, "ws_ustawienia", None) is not None and self._sheet_has_cloud_op(op)
+            )
+            if already:
+                flags["stock"] = True
+                flags["history"] = True
+            if op.get("history_recorded"):
+                flags["history"] = True
+            if not already:
+                code = norm_code(op.get("code", ""))
+                row_idx = self._find_row_by_code(code, strict=True)
+                if row_idx <= 0:
+                    raise RuntimeError(f"KOREKTA: nie znaleziono części '{code}' w Arkusz1.")
+                wh = op.get("mag_name")
+                col_idx = WAREHOUSES[wh]["sheet_col"]
+                qty = self.get_safe_int(op.get("qty", 0))
+                cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                new_val = cur + qty
+                if new_val < 0:
+                    self._record_conflict(op, op.get("expected"), f"KOREKTA dałaby stan {new_val} (<0)")
+                self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, new_val)
+                op["row_idx"] = row_idx
+                flags["stock"] = True
+                flags["stock_value"] = str(new_val)
+                self._save_cloud_progress(op)
+            if not flags.get("history"):
+                if op.get("historia_row") and getattr(self, "ws_historia", None):
+                    self.gw.append_row(self.ws_historia, op["historia_row"])
+                    sqlite_insert_history(op["historia_row"])
+                else:
+                    self.record_historia_operacji(
+                        "KOREKTA", op.get("doc_id", "-"), op.get("code", ""), op.get("name", ""),
+                        op.get("mag_name", ""), str(op.get("qty", 0)), flags.get("stock_value", "-"),
+                    )
+                flags["history"] = True
+                self._save_cloud_progress(op)
+            if getattr(self, "ws_ustawienia", None) is not None and not already:
+                self._mark_cloud_op(op, "KOREKTA")
+            flags["done"] = True
+            self._save_cloud_progress(op)
+        return True
+
+    def _run_cloud_op(self, op: dict, apply_fn, on_success=None, on_conflict=None, on_error=None):
+        """Kolejka najpierw, wysyłka później przez jeden stały wątek FIFO.
+        Callbacki pozostają w pamięci; trwała kolejka zawiera tylko dane operacji.
+        """
+        op_id = self._queue_op_id(op)
+        self._cloud_callbacks[op_id] = {
+            "apply_fn": apply_fn,
+            "on_success": on_success,
+            "on_conflict": on_conflict,
+            "on_error": on_error,
+        }
+        self._queue_offline(op)
+        if not self.is_online:
+            if on_error:
+                self._ui_after(0, lambda: on_error(None))
+            return
+        self.sync_offline_data()
 
     def _ui_after(self, delay_ms, fn):
         """Bezpieczne planowanie zadania UI (takze z watku tla). delay_ms=0 ->
@@ -10238,7 +11748,24 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if getattr(self, "closing", False):
             return
         if delay_ms and delay_ms > 0:
-            threading.Timer(delay_ms / 1000.0, lambda: self._ui_queue.put(fn)).start()
+            def _enqueue():
+                try:
+                    if not getattr(self, "closing", False):
+                        self._ui_queue.put(fn)
+                finally:
+                    with self._ui_timers_lock:
+                        self._ui_timers.discard(timer)
+
+            timer = threading.Timer(delay_ms / 1000.0, _enqueue)
+            timer.daemon = True
+            with self._ui_timers_lock:
+                self._ui_timers.add(timer)
+            try:
+                timer.start()
+            except Exception:
+                with self._ui_timers_lock:
+                    self._ui_timers.discard(timer)
+                raise
         else:
             self._ui_queue.put(fn)
 
@@ -10386,7 +11913,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             raw = combo.get().strip()
             if not raw:
                 return messagebox.showwarning("Brak części", "Wybierz część.", parent=win)
-            code = raw.split("|")[0].strip().replace(" ", "").upper()
+            code = norm_code(raw.split("|")[0])
             d_from, d_to = e_from.get().strip(), e_to.get().strip()
             btn.config(state="disabled")
             lbl_st.config(text="Generowanie PDF w tle...")
@@ -10415,7 +11942,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         btn.pack(pady=8)
 
     def _build_part_movement_pdf(self, code, d_from, d_to):
-        clean = str(code).replace(" ", "").upper()
+        clean = norm_code(code)
         info = self.products_db.get(clean, {})
         name = info.get("name", "")
         wyd = self._collect_history(op_type="WYDANIE", code=clean, date_from=d_from, date_to=d_to)
@@ -10465,7 +11992,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # =========================================================================
 
     def _get_substitutes(self, code: str) -> list:
-        clean = str(code).replace(" ", "").upper()
+        clean = norm_code(code)
         info = self.products_db.get(clean, {})
         row_idx = info.get("row_index", -1)
         if row_idx < 1 or row_idx - 1 >= len(self.arkusz1_data):
@@ -10479,7 +12006,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             sub_code = token.strip()
             if not sub_code:
                 continue
-            sub_clean = sub_code.replace(" ", "").upper()
+            sub_clean = norm_code(sub_code)
             sub_info = self.products_db.get(sub_clean, {})
             result.append({
                 "code": sub_code,
@@ -10489,7 +12016,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         return result
 
     def warn_low_stock(self, code, part_name, mag_name, qty) -> bool:
-        clean = str(code).replace(" ", "").upper()
+        clean = norm_code(code)
         info = self.products_db.get(clean, {})
         stocks = info.get("stocks", {})
         cur = self.get_safe_int(stocks.get(mag_name, 0))
@@ -10581,7 +12108,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         tb.Label(frm, text=tr("qtrans.part")).grid(row=0, column=0, sticky="w", pady=4)
         combo_code = tb.Combobox(frm, values=self.parts_list, width=42)
         if prefill_code:
-            clean = prefill_code.replace(" ", "").upper()
+            clean = norm_code(prefill_code)
             info = self.products_db.get(clean, {})
             combo_code.set(f"{prefill_code} | {info.get('name', '')}")
         combo_code.grid(row=0, column=1, sticky="ew")
@@ -10641,25 +12168,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                             + self.get_safe_int(info["stocks"].get(to_wh, 0)),
                 "stanowisko": self.get_operator_signature(),
             }
-            self._queue_op_id(op)
-            if self.is_online:
-                def _cloud_tr():
-                    try:
-                        ok = self._apply_cloud_transfer(op)
-                    except CloudConflict:
-                        return
-                    except Exception as e:
-                        ok = False
-                        self.log_error(f"Przesunięcie online: {e}")
-                    if not ok:
-                        self._queue_offline(op)
-                threading.Thread(target=_cloud_tr, daemon=True).start()
-            else:
-                self._queue_offline(op)
+            # ETAP 1 pkt 5: najpierw trwała kolejka, potem wysyłka w tle
+            # (historia zapisuje się przy potwierdzeniu w _apply_cloud_transfer).
+            self._run_cloud_op(
+                op, self._apply_cloud_transfer,
+                on_error=lambda e: self.log_error(f"Przesunięcie {doc_id}: {e or 'tryb offline'} — operacja w kolejce"),
+            )
+            if not self.is_online:
                 info["stocks"][from_wh] = avail - qty
                 info["stocks"][to_wh] = self.get_safe_int(info["stocks"].get(to_wh, 0)) + qty
-                self.record_historia_operacji("PRZESUNIĘCIE", doc_id, clean, info.get("name", ""),
-                                              f"{from_wh} -> {to_wh}", str(qty), "-")
             self.push_undo({"type": "PRZESUNIECIE", "op": op, "code": clean})
             save_local_db(self.db)
             self.update_status(tr("qtrans.done", code=clean, frm=from_wh, to=to_wh, qty=qty))
@@ -10718,7 +12235,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         combo_part.pack(side=tk.LEFT, padx=4)
         combo_part.bind("<KeyRelease>", lambda e: self._combo_filter(combo_part, self.parts_list))
         tb.Label(add, text=tr("basket.wh")).pack(side=tk.LEFT, padx=(8, 4))
-        combo_wh = tb.Combobox(add, values=list(WAREHOUSES.keys()), state="readonly", width=14)
+        combo_wh = tb.Combobox(add, values=list(WAREHOUSES.keys()) + ["niewpisana"], state="readonly", width=14)
         combo_wh.set(list(WAREHOUSES.keys())[0])
         combo_wh.pack(side=tk.LEFT, padx=4)
         tb.Label(add, text=tr("basket.qty")).pack(side=tk.LEFT, padx=(8, 4))
@@ -10734,18 +12251,25 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         def _add_item():
             raw, clean, info = self.resolve_barcode(combo_part.get().split("|")[0].strip())
-            if not info:
-                return messagebox.showwarning(tr("basket.title"), tr("qtrans.unknown_part"), parent=win)
             wh = combo_wh.get()
+            if not info and not is_unwritten_warehouse(wh):
+                return messagebox.showwarning(tr("basket.title"), tr("qtrans.unknown_part"), parent=win)
             qty = max(1, int(var_qty.get() or 1))
-            stan = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
+            if info:
+                clean = norm_code(clean or raw)
+                part_name = info.get("name", "")
+                stan = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
+            else:
+                clean = norm_code(raw)
+                part_name = "CZĘŚĆ SPOZA BAZY"
+                stan = 0
             iid = f"{clean}|{wh}"
             if tree.exists(iid):
                 cur = tree.item(iid, "values")
                 tree.item(iid, values=(cur[0], cur[1], wh, self.get_safe_int(cur[3]) + qty, stan))
             else:
                 tree.insert("", tk.END, iid=iid,
-                            values=(raw, info.get("name", ""), wh, qty, stan))
+                            values=(raw, part_name, wh, qty, stan))
             combo_part.set("")
             combo_part.focus_set()
 
@@ -10766,62 +12290,87 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             if kind == "WYDANIE" and not pv:
                 if not messagebox.askyesno(tr("basket.title"), tr("basket.no_pv"), parent=win):
                     return
+
+            if kind == "WYDANIE":
+                requested = {}
+                for _iid, vals in items:
+                    raw_code = str(vals[0])
+                    wh = str(vals[2])
+                    qty_s = self.get_safe_int(vals[3])
+                    _raw, clean, info = self.resolve_barcode(raw_code)
+                    if not info and not is_unwritten_warehouse(wh):
+                        return messagebox.showwarning(tr("basket.title"), tr("qtrans.unknown_part"), parent=win)
+                    if info and not is_unwritten_warehouse(wh):
+                        requested[(clean, wh)] = requested.get((clean, wh), 0) + qty_s
+                for (clean, wh), total in requested.items():
+                    info = self.products_db.get(clean)
+                    if not self._validate_issue_stock(info, wh, total, show_warning=False):
+                        cur = self.get_safe_int((info or {}).get("stocks", {}).get(wh, 0))
+                        return messagebox.showwarning(
+                            tr("basket.title"),
+                            f"Za mały stan na {wh} dla {clean}: {cur} szt., łącznie w koszu {total} szt.",
+                            parent=win,
+                        )
+
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
             doc_id = self.generate_next_id("WYD" if kind == "WYDANIE" else "PRZ")
             applied = 0
             cloud_ops = []
             for iid, vals in items:
-                raw_code, name, wh, qty_s, _stan = str(vals[0]), str(vals[1]), str(vals[2]), self.get_safe_int(vals[3]), 0
+                raw_code, name, wh, qty_s = str(vals[0]), str(vals[1]), str(vals[2]), self.get_safe_int(vals[3])
                 raw_code, clean, info = self.resolve_barcode(raw_code)
-                if not info:
+                unwritten = kind == "WYDANIE" and is_unwritten_warehouse(wh)
+                if not info and not unwritten:
                     continue
-                row_idx = info.get("row_index", -1)
+                if info:
+                    part_name = info.get("name", name)
+                    row_idx = info.get("row_index", -1)
+                    expected = None if unwritten else self.get_safe_int(info.get("stocks", {}).get(wh, 0))
+                else:
+                    part_name = name or clean
+                    row_idx = -1
+                    expected = None
                 col_idx = WAREHOUSES.get(wh, {}).get("sheet_col", -1)
-                expected = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
                 if kind == "WYDANIE":
-                    row = [doc_id, now_str, raw_code, info.get("name", ""), pv, fv, qty_s, wh]
+                    row = [doc_id, now_str, raw_code, part_name, pv, fv, qty_s, wh]
                     op = {"type": "WYDANIE", "row_idx": row_idx, "col_idx": col_idx, "mag_name": wh,
                           "qty": qty_s, "code": clean, "issue_data": row, "stanowisko": self.get_operator_signature(),
-                          "expected": expected, "doc_id": doc_id}
+                          "expected": expected, "doc_id": doc_id, "niewpisane": unwritten}
                     apply_fn = self._apply_cloud_issue
                     hist_typ = "WYDANIE"
-                    delta = -qty_s
                 else:
-                    row = [doc_id, now_str, raw_code, info.get("name", ""), wh, qty_s]
+                    row = [doc_id, now_str, raw_code, part_name, wh, qty_s]
                     op = {"type": "PRZYJECIE", "row_idx": row_idx, "col_idx": col_idx, "mag_name": wh,
                           "qty": qty_s, "code": clean, "issue_data": row, "stanowisko": self.get_operator_signature(),
                           "expected": expected, "doc_id": doc_id}
                     apply_fn = self._apply_cloud_receipt
                     hist_typ = "PRZYJĘCIE"
-                    delta = qty_s
                 cloud_ops.append((apply_fn, op))
-                new_stan = max(0, expected + delta)
-                info.setdefault("stocks", {})[wh] = new_stan if kind == "PRZYJECIE" else max(0, expected - qty_s)
-                self.record_historia_operacji(hist_typ, doc_id, clean, info.get("name", ""), wh,
-                                              str(qty_s), str(info["stocks"].get(wh, "-")))
+                if kind == "WYDANIE":
+                    if unwritten:
+                        new_stan = "-"
+                    else:
+                        new_stan = expected - qty_s
+                        info.setdefault("stocks", {})[wh] = new_stan
+                else:
+                    new_stan = expected + qty_s
+                    info.setdefault("stocks", {})[wh] = new_stan
+                self.record_historia_operacji(hist_typ, doc_id, clean, part_name, wh,
+                                              str(qty_s), str(new_stan))
+                op["history_recorded"] = True
                 if kind == "PRZYJĘCIE" and pv:
-                    self._create_reservation(clean, info.get("name", name), pv, qty_s, wh)
+                    self._create_reservation(clean, part_name, pv, qty_s, wh)
                 applied += 1
             if kind == "WYDANIE":
                 self.push_undo({"type": "KOSZ_WYDANIE", "doc_id": doc_id,
                                 "items": [(iid, dict(vals)) for iid, vals in items]})
             save_local_db(self.db)
 
-            def _cloud_basket():
-                for apply_fn, op in cloud_ops:
-                    if self.is_online:
-                        try:
-                            ok = apply_fn(op)
-                        except CloudConflict:
-                            continue
-                        except Exception as e:
-                            ok = False
-                            self.log_error(f"Kosz dokumentu: {e}")
-                        if not ok:
-                            self._queue_offline(op)
-                    else:
-                        self._queue_offline(op)
-            threading.Thread(target=_cloud_basket, daemon=True).start()
+            for _apply_fn, op in cloud_ops:
+                self._queue_op_id(op)
+                self._queue_offline(op)
+            if self.is_online:
+                threading.Thread(target=self.sync_offline_data, daemon=True).start()
 
             self.update_status(tr("basket.applied", n=applied, doc=doc_id))
             self.show_toast(tr("basket.title"), tr("basket.applied", n=applied, doc=doc_id))
@@ -10988,11 +12537,16 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         raw = (self.search_combo_prz.get() or "").strip()
         if not raw:
             return
-        clean = raw.split("|")[0].strip().replace(" ", "").upper()
-        info = self.products_db.get(clean)
+        raw_code, clean, info = self.resolve_barcode(raw)
+        if info:
+            self._sync_prz_warehouse_auto(clean, info)
         if self.continuous_scan_var.get():
             wh = self.prz_mag_var.get() if hasattr(self, "prz_mag_var") else list(WAREHOUSES.keys())[0]
-            ok = self._execute_receipt(raw, clean, info, wh, _var_int(self.prz_qty_var, 1))
+            ok = self._execute_receipt(
+                raw_code, clean, info, wh, _var_int(self.prz_qty_var, 1),
+                print_labels=self.prz_print_label_var.get(),
+                label_count=_var_int(self.prz_label_qty_var, 1),
+            )
             if ok:
                 self.search_combo_prz.set("")
                 self._ui_after(150, lambda: self.search_combo_prz.focus_set())
@@ -11001,19 +12555,19 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             return messagebox.showwarning(
                 "Nieznana część",
                 "Części nie ma w bazie — dodaj ją najpierw przyciskiem '+ Dodaj zupełnie nową kartotekę części'.")
-        self.show_warehouse_selection_prz(raw, clean, info)
+        self.show_warehouse_selection_prz(raw_code, clean, info)
 
     def open_prz_kreator(self):
         raw = (self.search_combo_prz.get() or "").strip()
         if not raw:
             return messagebox.showwarning("Brak części", "Wybierz lub zeskanuj część do przyjęcia.")
-        clean = raw.split("|")[0].strip().replace(" ", "").upper()
-        info = self.products_db.get(clean)
+        raw_code, clean, info = self.resolve_barcode(raw)
         if not info:
             return messagebox.showwarning(
                 "Nieznana część",
                 "Części nie ma w bazie — dodaj ją najpierw przyciskiem '+ Dodaj zupełnie nową kartotekę części'.")
-        self.show_warehouse_selection_prz(raw, clean, info)
+        self._sync_prz_warehouse_auto(clean, info)
+        self.show_warehouse_selection_prz(raw_code, clean, info)
 
     # =========================================================================
     # v9.0: SNAPSHOT OFFLINE, AUTO-KONTROLA SPÓJNOŚCI, KOPIE PRZED REMANENTEM,
@@ -11445,7 +12999,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         sb.pack(side=tk.LEFT, fill=tk.Y, pady=4)
 
         def _load_part():
-            raw = combo.get().split("|")[0].strip().replace(" ", "").upper()
+            raw = norm_code(combo.get().split("|")[0])
             tree.delete(*tree.get_children())
             for d, p, s in sqlite_load_price_history(raw):
                 try:
@@ -11476,10 +13030,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         if not self._require_write("przyjecia", "przyjęcia towaru"):
             return
         stocks = info.get("stocks", {})
+        default_wh = default_receipt_warehouse(info)
+        if getattr(self, "_prz_auto_code", None) == clean_code and hasattr(self, "prz_mag_var"):
+            default_wh = self.prz_mag_var.get()
         stok_req = self.get_safe_int(self.stok_wymagane_dict.get(clean_code, 0))
         stok_cur = self.get_safe_int(stocks.get("ILOŚĆ_STOK", 0))
+        s2_req = self.get_safe_int(self.stok_wymagane_s2i3_dict.get(clean_code, 0))
+        s2_cur = self.get_safe_int(stocks.get("ILOŚĆ_S2I3", 0))
         win = tb.Toplevel(title="Przyjęcie do Magazynu")
-        win.geometry("480x560+260+140")
+        win.geometry("520x680+260+140")
         win.grab_set()
         tb.Label(win, text=f"Przyjęcie: {clean_code}", font=("Segoe UI", 12, "bold"),
                  bootstyle="success").pack(pady=(12, 2))
@@ -11504,6 +13063,26 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 bootstyle="success", font=("Segoe UI", 9),
             ).pack()
 
+        if s2_req > 0:
+            if s2_req > s2_cur:
+                warn2 = tb.Labelframe(win, text=" Brak na S2I3 ", padding=8, bootstyle="warning")
+                warn2.pack(fill=tk.X, padx=12, pady=4)
+                tb.Label(
+                    warn2,
+                    text=("⚠ NALEŻY PRZYJĄĆ NA 'S2I3'!\n"
+                          f"Wymagane na S2I3: {s2_req} szt. | Obecnie: {s2_cur} szt. | "
+                          f"Brak: {s2_req - s2_cur} szt."),
+                    bootstyle="warning", font=("Segoe UI", 9, "bold"), justify=tk.LEFT,
+                ).pack()
+            else:
+                okf2 = tb.Labelframe(win, text=" Stan S2I3 ", padding=8, bootstyle="success")
+                okf2.pack(fill=tk.X, padx=12, pady=4)
+                tb.Label(
+                    okf2,
+                    text=f"S2I3 w normie ({s2_cur}/{s2_req}).",
+                    bootstyle="success", font=("Segoe UI", 9),
+                ).pack()
+
         qf = tb.Frame(win)
         qf.pack(fill=tk.X, padx=12, pady=4)
         tb.Label(qf, text="Ilość (+):", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
@@ -11518,15 +13097,35 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         box = tb.Labelframe(win, text=" Wybierz magazyn docelowy ", padding=8, bootstyle="info")
         box.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
+        wh_var = tk.StringVar(value=default_wh)
+        tb.Label(box, text=f"Sugerowany automatycznie: {WAREHOUSES[default_wh]['short']}").pack(anchor="w", pady=(0, 3))
+        tb.Combobox(box, textvariable=wh_var, values=list(WAREHOUSES.keys()), state="readonly", width=20).pack(anchor="w", pady=(0, 5))
+        print_var = tk.BooleanVar(value=bool(getattr(self, "prz_print_label_var", None) and self.prz_print_label_var.get()))
+        tb.Checkbutton(box, text="Drukuj etykietę po przyjęciu", variable=print_var,
+                       bootstyle="info-round-toggle").pack(anchor="w")
+        label_qty_var = tk.IntVar(value=_var_int(getattr(self, "prz_label_qty_var", None), 1))
+        lq = tb.Frame(box)
+        lq.pack(anchor="w", pady=(2, 5))
+        tb.Label(lq, text="Liczba etykiet:").pack(side=tk.LEFT)
+        tb.Spinbox(lq, from_=1, to=999, textvariable=label_qty_var, width=6).pack(side=tk.LEFT, padx=5)
         for wh_key, wh_meta in WAREHOUSES.items():
             cur = self.get_safe_int(stocks.get(wh_key, 0))
             tb.Button(
                 box,
                 text=f"{wh_meta['short']} | Stan: {cur}",
                 command=lambda wk=wh_key: self._commit_receipt_popup(
-                    win, raw_code, clean_code, info, wk, _var_int(qty_var, 1), loc_var.get().strip()),
+                    win, raw_code, clean_code, info, wk, _var_int(qty_var, 1), loc_var.get().strip(),
+                    print_labels=print_var.get(), label_count=_var_int(label_qty_var, 1)),
                 bootstyle="success-outline",
             ).pack(fill=tk.X, pady=3)
+
+        tb.Button(
+            box, text="Zatwierdź wybrany magazyn",
+            command=lambda: self._commit_receipt_popup(
+                win, raw_code, clean_code, info, wh_var.get(), _var_int(qty_var, 1), loc_var.get().strip(),
+                print_labels=print_var.get(), label_count=_var_int(label_qty_var, 1)),
+            bootstyle="success",
+        ).pack(fill=tk.X, pady=(5, 2))
 
         btns = tb.Frame(win)
         btns.pack(pady=(2, 10))
@@ -11534,12 +13133,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                   bootstyle="secondary-outline").pack(side=tk.LEFT, padx=4)
         tb.Button(btns, text="Anuluj", command=win.destroy, bootstyle="danger-outline").pack(side=tk.LEFT, padx=4)
 
-    def _commit_receipt_popup(self, win, raw_code, clean_code, info, wh, qty, new_loc=""):
+    def _commit_receipt_popup(self, win, raw_code, clean_code, info, wh, qty, new_loc="", print_labels=False, label_count=1):
         win.destroy()
-        if self._execute_receipt(raw_code, clean_code, info, wh, qty, new_loc=new_loc):
+        if self._execute_receipt(raw_code, clean_code, info, wh, qty, new_loc=new_loc,
+                                 print_labels=print_labels, label_count=label_count):
             threading.Thread(target=self._safe_refresh_data, daemon=True).start()
 
-    def _execute_receipt(self, raw_code, clean_code, info, wh, qty, new_loc=""):
+    def _execute_receipt(self, raw_code, clean_code, info, wh, qty, new_loc="", print_labels=False, label_count=1):
         if not self._require_write("przyjecia", "przyjęcia towaru"):
             return False
         if not info or wh not in WAREHOUSES:
@@ -11553,22 +13153,9 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         expected = self.get_safe_int(info.get("stocks", {}).get(wh, 0))
         op = {"type": "PRZYJECIE", "row_idx": row_idx, "col_idx": col_idx, "mag_name": wh,
               "qty": qty, "code": clean_code, "issue_data": row, "stanowisko": self.get_operator_signature(),
-              "expected": expected, "doc_id": doc_id}
-        self._queue_op_id(op)
-        if self.is_online:
-            def _cloud_pz():
-                try:
-                    ok = self._apply_cloud_receipt(op)
-                except CloudConflict:
-                    return
-                except Exception as e:
-                    ok = False
-                    self.log_error(f"PZ scan: {e}")
-                if not ok:
-                    self._queue_offline(op)
-            threading.Thread(target=_cloud_pz, daemon=True).start()
-        else:
-            self._queue_offline(op)
+              "expected": expected, "doc_id": doc_id, "history_recorded": True}
+        stocks_before = dict(info.get("stocks", {}))
+        self._run_cloud_op(op, self._apply_cloud_receipt)
         info.setdefault("stocks", {})[wh] = expected + qty
         if str(new_loc or "").strip() and str(new_loc).strip() != self._serialize_locations(info.get("locations", {})):
             info["locations"] = self._parse_locations(new_loc)
@@ -11579,12 +13166,13 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                     except Exception as e:
                         self.log_error(f"Zapis lokalizacji (przyjęcie): {e}")
                 threading.Thread(target=_cloud_loc, daemon=True).start()
-        self.push_undo({"type": "PRZYJECIE", "op": op, "code": clean_code,
-                        "local": {"wh": wh, "from": expected, "to": expected + qty}})
+        self.push_undo({"type": "PRZYJECIE", "op": op, "code": clean_code, "local": stocks_before})
         self.record_historia_operacji("PRZYJĘCIE", doc_id, clean_code, info.get("name", ""), wh,
                                       str(qty), str(expected + qty))
         save_local_db(self.db)
         self.update_status(tr("scan.receipt_ok", code=clean_code, qty=qty, wh=wh))
+        if print_labels:
+            self._print_receipt_labels(clean_code, info, wh, label_count)
         return True
 
     # =========================================================================
@@ -11758,7 +13346,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def _last_movement_date(self, clean_code, typ):
         try:
             for r in reversed(self._get_historia_rows()):
-                if len(r) > 3 and str(r[3]).replace(" ", "").upper() == clean_code and typ in str(r[1]):
+                if len(r) > 3 and norm_code(r[3]) == clean_code and typ in str(r[1]):
                     d = datetime.strptime(str(r[0])[:10], "%Y-%m-%d")
                     return d
         except Exception:
@@ -12080,8 +13668,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                         with self.gsheets_lock:
                             row_idx = self._find_row_by_code(code)
                             if row_idx > 0:
-                                cur = self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value
-                                self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, self.get_safe_int(cur) - qty)
+                                cur = self.get_safe_int(self.gw.cell(self.ws_arkusz1, row_idx, col_idx).value)
+                                if cur < qty:
+                                    raise RuntimeError(f"Za mały stan na {wh}: {cur} szt., cofnięcie {qty} szt.")
+                                self.gw.update_cell(self.ws_arkusz1, row_idx, col_idx, cur - qty)
                         self.record_historia_operacji("COFNIĘCIE", doc, code, name, wh, f"-{qty} (storno przyjęcia)", "-")
                         self._ui_after(0, self.start_refresh_data)
                     except Exception as e:
@@ -12147,8 +13737,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         rows = self.arkusz1_data[1:] if self.arkusz1_data and self.arkusz1_data[0] and \
             str(self.arkusz1_data[0][0]).strip().upper() in ("KOD", "KOD CZĘŚCI", "KOD KRESKOWY") else self.arkusz1_data
         for i, r in enumerate(rows, start=2):
-            code = str(r[0]).strip() if r else ""
-            clean = code.replace(" ", "").upper()
+            code = norm_code(r[0]) if r else ""
+            clean = norm_code(code)
             name = str(r[1]).strip() if len(r) > 1 else ""
             if not clean and not name:
                 continue
@@ -12334,18 +13924,336 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     # ETYKIETY — DRUK WIELU NARAZ
     # =========================================================================
 
+    def _label_qt_modules(self):
+        try:
+            from PySide6 import QtCore, QtGui, QtWidgets
+            from PySide6.QtPrintSupport import QPrinter, QPrinterInfo
+        except ImportError as exc:
+            raise RuntimeError(
+                "Bezpośredni druk wymaga PySide6. Zainstaluj: pip install PySide6"
+            ) from exc
+        if QtWidgets.QApplication.instance() is None:
+            self._label_qt_app = QtWidgets.QApplication([])
+        return QtCore, QtGui, QPrinter, QPrinterInfo
+
+    def _label_printer_info(self, QPrinterInfo):
+        names = list(QPrinterInfo.availablePrinterNames())
+        configured = str(self.db.get("settings", {}).get("label_printer", "") or "").strip()
+        printer_name = configured or next(
+            (name for name in names if "QL-600" in name.upper() or "BROTHER" in name.upper()), "")
+        if not printer_name:
+            raise RuntimeError(
+                "Nie wykryto Brother QL-600. Wybierz drukarkę w Ustawienia → Drukarka etykiet.")
+        info = QPrinterInfo.printerInfo(printer_name)
+        if info.isNull():
+            raise RuntimeError(f"Drukarka „{printer_name}” jest niedostępna na tym stanowisku.")
+        return printer_name, info
+
+    def _label_page_size(self, info, QtCore, QtGui, image_width_mm, image_height_mm):
+        candidates = []
+        for page_size in info.supportedPageSizes():
+            try:
+                size_mm = page_size.size(QtGui.QPageSize.Unit.Millimeter)
+            except Exception:
+                continue
+            if not (58.0 <= min(size_mm.width(), size_mm.height()) <= 64.0):
+                continue
+            candidates.append((page_size, size_mm))
+        named = [item for item in candidates
+                 if "62" in item[0].name() and "100" not in item[0].name()
+                 and "29" not in item[0].name()]
+        pool = named or candidates
+        if pool:
+            chosen = min(
+                pool,
+                key=lambda item: abs(item[1].width() - image_width_mm)
+                + abs(item[1].height() - image_height_mm),
+            )
+            size_mm = chosen[1]
+            tolerance_mm = 2 * 25.4 / 300.0
+            if (abs(size_mm.width() - image_width_mm) <= tolerance_mm
+                    and abs(size_mm.height() - image_height_mm) <= tolerance_mm):
+                return chosen[0]
+        return QtGui.QPageSize(
+            QtCore.QSizeF(image_width_mm, image_height_mm),
+            QtGui.QPageSize.Unit.Millimeter, "Brother QL-600 — dynamiczna etykieta 62 mm",
+            QtGui.QPageSize.SizeMatchPolicy.ExactMatch)
+
+    def _label_raster_image(self, image):
+        if image is None:
+            raise RuntimeError("Etykieta ma pusty obraz.")
+        normalized = image
+        if normalized.width > LABEL_PRINT_HEIGHT_PX:
+            if normalized.width != LABEL_TAPE_WIDTH_PX:
+                raise RuntimeError(
+                    f"Obraz etykiety ma nieobsługiwaną szerokość {normalized.width} px; "
+                    "nie będę go pomniejszał ani przycinał.")
+            extra = normalized.width - LABEL_PRINT_HEIGHT_PX
+            left = extra // 2
+            normalized = normalized.crop((left, 0, left + LABEL_PRINT_HEIGHT_PX, normalized.height))
+        elif normalized.width < LABEL_PRINT_HEIGHT_PX:
+            canvas = Image.new("RGB", (LABEL_PRINT_HEIGHT_PX, normalized.height), "white")
+            canvas.paste(normalized, ((LABEL_PRINT_HEIGHT_PX - normalized.width) // 2, 0))
+            normalized = canvas
+        if normalized.height < LABEL_QL_MIN_HEIGHT_PX:
+            canvas = Image.new("RGB", (LABEL_PRINT_HEIGHT_PX, LABEL_QL_MIN_HEIGHT_PX), "white")
+            canvas.paste(normalized, (0, 0))
+            normalized = canvas
+        if normalized.height > LABEL_QL_MAX_HEIGHT_PX:
+            raise RuntimeError(
+                f"Długość etykiety {normalized.height} px przekracza limit QL-600 "
+                f"({LABEL_QL_MAX_HEIGHT_PX} px).")
+        device = Image.new("RGB", (LABEL_QL_DEVICE_WIDTH_PX, normalized.height), "white")
+        device.paste(normalized, ((LABEL_QL_DEVICE_WIDTH_PX - LABEL_PRINT_HEIGHT_PX) // 2, 0))
+        inverted = ImageChops.invert(device.convert("L"))
+        binary = inverted.point(lambda value: 0 if value < 76 else 255, mode="1")
+        transpose = getattr(Image, "Transpose", Image).FLIP_LEFT_RIGHT
+        return binary.transpose(transpose)
+
+    def _label_raster_job(self, image):
+        raster = self._label_raster_image(image)
+        height = raster.height
+        row_size = LABEL_QL_DEVICE_WIDTH_PX // 8
+        data = bytearray(b"\x1b\x69\x61\x01")
+        data += b"\x00" * 200
+        data += b"\x1b\x40"
+        data += b"\x1b\x69\x61\x01"
+        data += b"\x1b\x69\x53"
+        data += b"\x1b\x69\x7a"
+        data += bytes([0xCE, 0x0A, 62, 0x00])
+        data += struct.pack("<L", height)
+        data += b"\x00\x00"
+        data += b"\x1b\x69\x4d\x40"
+        data += b"\x1b\x69\x41\x01"
+        data += b"\x1b\x69\x4b\x08"
+        data += b"\x1b\x69\x64\x23\x00"
+        pixels = raster.tobytes("raw")
+        for row_no in range(height):
+            row = pixels[row_no * row_size:(row_no + 1) * row_size]
+            data += b"\x67\x00" + bytes([len(row)]) + row
+        data += b"\x1a"
+        return bytes(data)
+
+    def _label_raw_write(self, printer_name, data):
+        if os.name != "nt":
+            raise RuntimeError("Natywny raster QL-600 jest dostępny tylko w Windows.")
+        import ctypes
+        from ctypes import wintypes
+
+        class DocInfo(ctypes.Structure):
+            _fields_ = [
+                ("pDocName", wintypes.LPWSTR),
+                ("pOutputFile", wintypes.LPWSTR),
+                ("pDataType", wintypes.LPWSTR),
+            ]
+
+        spooler = ctypes.WinDLL("winspool.drv", use_last_error=True)
+        handle_type = wintypes.HANDLE
+        spooler.OpenPrinterW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(handle_type), ctypes.c_void_p]
+        spooler.OpenPrinterW.restype = wintypes.BOOL
+        spooler.StartDocPrinterW.argtypes = [handle_type, wintypes.DWORD, ctypes.POINTER(DocInfo)]
+        spooler.StartDocPrinterW.restype = wintypes.DWORD
+        spooler.StartPagePrinter.argtypes = [handle_type]
+        spooler.StartPagePrinter.restype = wintypes.BOOL
+        spooler.WritePrinter.argtypes = [handle_type, ctypes.c_void_p, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.DWORD)]
+        spooler.WritePrinter.restype = wintypes.BOOL
+        spooler.EndPagePrinter.argtypes = [handle_type]
+        spooler.EndPagePrinter.restype = wintypes.BOOL
+        spooler.EndDocPrinter.argtypes = [handle_type]
+        spooler.EndDocPrinter.restype = wintypes.BOOL
+        spooler.AbortPrinter.argtypes = [handle_type]
+        spooler.AbortPrinter.restype = wintypes.BOOL
+        spooler.ClosePrinter.argtypes = [handle_type]
+        spooler.ClosePrinter.restype = wintypes.BOOL
+
+        def error(operation):
+            return RuntimeError(
+                f"{operation} nie powiodło się dla „{printer_name}” "
+                f"(kod Windows {ctypes.get_last_error()}).")
+
+        handle = handle_type()
+        if not spooler.OpenPrinterW(printer_name, ctypes.byref(handle), None):
+            raise error("OpenPrinterW")
+        doc = DocInfo()
+        doc.pDocName = "Magazyn — etykieta QL-600"
+        doc.pOutputFile = None
+        doc.pDataType = "RAW"
+        doc_started = False
+        page_started = False
+        completed = False
+        try:
+            if not spooler.StartDocPrinterW(handle, 1, ctypes.byref(doc)):
+                raise error("StartDocPrinterW")
+            doc_started = True
+            if not spooler.StartPagePrinter(handle):
+                raise error("StartPagePrinter")
+            page_started = True
+            buffer = ctypes.create_string_buffer(data)
+            written = wintypes.DWORD()
+            if not spooler.WritePrinter(handle, ctypes.cast(buffer, ctypes.c_void_p),
+                                        len(data), ctypes.byref(written)):
+                raise error("WritePrinter")
+            if written.value != len(data):
+                raise RuntimeError(
+                    f"Zapisano tylko {written.value} z {len(data)} bajtów rasteru QL-600.")
+            if not spooler.EndPagePrinter(handle):
+                raise error("EndPagePrinter")
+            page_started = False
+            if not spooler.EndDocPrinter(handle):
+                raise error("EndDocPrinter")
+            doc_started = False
+            completed = True
+        finally:
+            if not completed and doc_started:
+                spooler.AbortPrinter(handle)
+            if page_started:
+                spooler.EndPagePrinter(handle)
+            if doc_started:
+                spooler.EndDocPrinter(handle)
+            spooler.ClosePrinter(handle)
+
+    def _print_label_images_raw(self, printer_name, images):
+        jobs = [self._label_raster_job(image) for image in images]
+        for job in jobs:
+            self._label_raw_write(printer_name, job)
+        return len(jobs)
+
+    def _pil_to_label_qimage(self, QtGui, image):
+        rgb = image.convert("RGB")
+        width, height = rgb.size
+        data = rgb.tobytes("raw", "RGB")
+        qimage = QtGui.QImage(data, width, height, width * 3,
+                              QtGui.QImage.Format.Format_RGB888)
+        return qimage.copy()
+
+    def print_label_images_direct(self, images):
+        """Drukuje obraz 1:1; kreator, podgląd i druk używają tego samego obrazu."""
+        if not images:
+            return 0
+        QtCore, QtGui, QPrinter, QPrinterInfo = self._label_qt_modules()
+        printer_name, info = self._label_printer_info(QPrinterInfo)
+        printer_key = re.sub(r"[^A-Z0-9]", "", printer_name.upper())
+        if os.name == "nt" and "QL600" in printer_key:
+            return self._print_label_images_raw(printer_name, images)
+        printed = 0
+        for image in images:
+            if image is None or image.width < 1 or image.height < 1:
+                raise RuntimeError("Etykieta ma pusty obraz.")
+            image_width_mm = image.width * 25.4 / 300.0
+            image_height_mm = image.height * 25.4 / 300.0
+            printer = QPrinter(info, QPrinter.PrinterMode.ScreenResolution)
+            printer.setPrinterName(printer_name)
+            printer.setResolution(300)
+            page_size = self._label_page_size(
+                info, QtCore, QtGui, image_width_mm, image_height_mm)
+            layout = QtGui.QPageLayout(
+                page_size,
+                QtGui.QPageLayout.Orientation.Portrait,
+                QtCore.QMarginsF(0.0, 0.0, 0.0, 0.0),
+                QtGui.QPageLayout.Unit.Millimeter)
+            printer.setPageLayout(layout)
+            try:
+                printer.setFullPage(True)
+            except Exception:
+                pass
+            painter = QtGui.QPainter()
+            if not painter.begin(printer):
+                raise RuntimeError(f"Nie można otworzyć zadania drukowania dla „{printer_name}”.")
+            try:
+                rect = printer.pageLayout().paintRectPixels(printer.resolution())
+                if rect.width() <= 0 or rect.height() <= 0:
+                    raise RuntimeError("Sterownik drukarki zwrócił pusty obszar druku.")
+                qimage = self._pil_to_label_qimage(QtGui, image)
+                expected_width, expected_height = qimage.width(), qimage.height()
+                if (abs(rect.width() - expected_width) > 2
+                        or abs(rect.height() - expected_height) > 2):
+                    raise RuntimeError(
+                        "Sterownik drukarki nie obsługuje dynamicznej długości etykiety "
+                        f"({image_width_mm:.1f} × {image_height_mm:.1f} mm). "
+                        "Nie drukuję pomniejszonej lub obciętej etykiety. "
+                        "Wybierz w sterowniku Brother taśmę ciągłą 62 mm i format niestandardowy."
+                    )
+                x = int(rect.x() + (rect.width() - qimage.width()) / 2)
+                y = int(rect.y() + (rect.height() - qimage.height()) / 2)
+                painter.fillRect(rect, QtGui.QColor("white"))
+                painter.drawImage(x, y, qimage)
+            finally:
+                painter.end()
+            printed += 1
+        return printed
+
+    def open_label_printer_settings(self):
+        settings = self.db.setdefault("settings", {})
+        discovery_error = ""
+        try:
+            _QtCore, _QtGui, _QPrinter, QPrinterInfo = self._label_qt_modules()
+            names = list(QPrinterInfo.availablePrinterNames())
+        except Exception as exc:
+            names = []
+            discovery_error = str(exc)
+        current = str(settings.get("label_printer", "") or "").strip()
+        if current and current not in names:
+            names.insert(0, current)
+
+        win = tb.Toplevel(self)
+        win.title("Drukarka etykiet Brother — druk bez okna Windows")
+        win.geometry("620x300")
+        win.grab_set()
+        tb.Label(win, text=discovery_error or
+                 "Wybierz drukarkę Brother QL-600 zainstalowaną w systemie.",
+                 bootstyle="secondary", wraplength=580, justify=tk.LEFT).pack(
+                     anchor="w", padx=14, pady=(14, 6))
+        tb.Label(win, text="Nazwa drukarki:").pack(anchor="w", padx=14)
+        var_name = tk.StringVar(value=current)
+        tb.Combobox(win, textvariable=var_name, values=names, state="normal", width=52).pack(
+            fill=tk.X, padx=14, pady=6)
+        tb.Label(win, text="Druk bezpośredni bez QPrintDialog i bez okna „Dopasuj do rozmiaru”.",
+                 bootstyle="info", wraplength=580, justify=tk.LEFT).pack(
+                     anchor="w", padx=14, pady=6)
+
+        def _save():
+            settings["label_printer"] = var_name.get().strip()
+            save_local_db(self.db)
+            win.destroy()
+            self.show_toast("Drukarka etykiet", "Ustawienia zapisane lokalnie na tym stanowisku.", "success")
+
+        def _test():
+            try:
+                image = self._render_label_image(
+                    "TEST-001", "Test drukarki", "STOK", "A-01", zamiennik="")
+                if image is None:
+                    raise RuntimeError("Brak Pillow — nie można wygenerować etykiety testowej.")
+                self.print_label_images_direct([image])
+                messagebox.showinfo("Test druku", "Zadanie wysłane bezpośrednio do drukarki.", parent=win)
+            except Exception as exc:
+                self.log_error(f"Test drukarki etykiet: {exc}")
+                messagebox.showerror("Test druku", str(exc), parent=win)
+
+        buttons = tb.Frame(win)
+        buttons.pack(pady=12)
+        tb.Button(buttons, text="Zapisz", command=_save, bootstyle="success").pack(side=tk.LEFT, padx=6)
+        tb.Button(buttons, text="Test druku", command=_test, bootstyle="info-outline").pack(side=tk.LEFT, padx=6)
+        tb.Button(buttons, text="Anuluj", command=win.destroy, bootstyle="secondary-outline").pack(side=tk.LEFT, padx=6)
+
     def _render_label_image(self, kod, nazwa, mag_txt, loc_txt, template=None, zamiennik=""):
         if Image is None:
             return None
         t = dict(template) if template else _default_label_templates()[0]
-        height = LABEL_PRINT_HEIGHT_PX  # stała: szerokość taśmy 62 mm @ 300 dpi
+        rotation = _label_content_rotation(t.get("content_rotation", 0))
         zamiennik = str(zamiennik or "").strip()
         number_mode = t.get("number_mode", "numer")
         barcode_mode = t.get("barcode_mode", "numer")
         align = t.get("text_align", "center")
         if align not in ("left", "center", "right"):
             align = "center"
+        try:
+            line_spacing = max(0, int(float(t.get("line_spacing", 0) or 0)))
+        except Exception:
+            line_spacing = 0
         margin = 40
+        printable_width = LABEL_PRINT_HEIGHT_PX
+        content_width = printable_width - 2 * margin
 
         def _pos(key):
             p = t.get("pos") or {}
@@ -12366,7 +14274,6 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         def _font_px(base_sz, key):
             return max(8, int(base_sz * _scale(key)))
 
-        # --- elementy tekstowe (kolejność = pionowy układ na etykiecie) ---
         badge_txt = str(t.get("badge_text", "") or "").strip()
         if not badge_txt and t.get("show_warehouse", True):
             badge_txt = mag_txt or ""
@@ -12376,54 +14283,61 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             main_code = zamiennik or kod
             if not zamiennik:
                 zam_line = "(brak zamiennika — numer części)"
-        elif number_mode == "oba" and zamiennik:
+        if zamiennik and zamiennik != main_code:
             zam_line = f"ZAMIENNIK: {zamiennik}"
         name_txt = str(nazwa or "") if t.get("show_name", True) else ""
         loc_text = str(loc_txt or "") if t.get("show_location", True) else ""
-
-        elements = []
+        text_elements = []
         if badge_txt:
-            elements.append((badge_txt, int(t.get("font_badge", 52)), True, "badge"))
-        elements.append((main_code, int(t.get("font_part", 42)), True, "part"))
-        if zam_line:
-            elements.append((zam_line, int(t.get("font_info", 38)), False, "zam"))
+            text_elements.append((badge_txt, int(t.get("font_badge", 52)), True, "badge"))
         if name_txt:
-            elements.append((name_txt, int(t.get("font_info", 38)), False, "name"))
+            text_elements.append((name_txt, int(t.get("font_info", 38)), False, "name"))
+        text_elements.append((main_code, int(t.get("font_part", 42)), True, "part"))
+        if zam_line:
+            text_elements.append((zam_line, int(t.get("font_info", 38)), False, "zam"))
         if loc_text:
-            elements.append((loc_text, int(t.get("font_info", 38)), False, "loc"))
+            text_elements.append((loc_text, int(t.get("font_info", 38)), False, "loc"))
 
-        # --- QR (po prawej stronie, od góry) ---
-        show_qr = bool(t.get("show_qr", True)) and qrcode is not None
-        qr_side_cfg = 0
-        try:
-            qr_side_cfg = int(t.get("qr_size", 0) or 0)
-        except Exception:
-            qr_side_cfg = 0
-        qr_w = 0
-        if show_qr:
-            qr_w = qr_side_cfg if qr_side_cfg > 0 else 230
-            qr_w = max(120, min(240, qr_w))
-        qr_block = (qr_w + 24) if show_qr else 0
-
-        # --- pomiar szerokości tekstu przy zadanych rozmiarach fontów ---
         meas_img = Image.new("RGB", (8, 8), "white")
         meas_draw = ImageDraw.Draw(meas_img)
 
-        def _text_w(txt, fnt):
+        def _text_width(draw, txt, font):
+            value = str(txt)
             try:
-                return meas_draw.textlength(txt, font=fnt)
+                advance = draw.textlength(value, font=font)
             except Exception:
-                bb = meas_draw.textbbox((0, 0), txt, font=fnt)
-                return bb[2] - bb[0]
+                advance = 0
+            try:
+                bb = draw.textbbox((0, 0), value, font=font)
+                return max(advance, bb[2] - bb[0]) + 4
+            except Exception:
+                return advance + 4
 
-        max_text_w = 0
-        for txt, base_sz, bold, pkey in elements:
-            if not txt:
-                continue
-            fnt = _label_font(_font_px(base_sz, pkey), bold)
-            max_text_w = max(max_text_w, _text_w(str(txt), fnt))
+        elements = []
+        no_wrap = rotation in (90, 270)
+        for txt, base_sz, bold, pkey in text_elements:
+            font = _label_font(_font_px(base_sz, pkey), bold)
+            for line in str(txt).split("\n"):
+                if not line:
+                    element = Image.new("RGB", (1, max(8, _font_px(base_sz, pkey))), "white")
+                else:
+                    bb = meas_draw.textbbox((0, 0), line, font=font)
+                    w = max(1, int(math.ceil(bb[2] - bb[0])) + 4)
+                    h = max(1, int(math.ceil(bb[3] - bb[1])) + 4)
+                    element = Image.new("RGB", (w, h), "white")
+                    element_draw = ImageDraw.Draw(element)
+                    element_draw.text((2 - bb[0], 2 - bb[1]), line, font=font, fill="black")
+                element_rotation = rotation
+                if not no_wrap and _text_width(meas_draw, line, font) > content_width:
+                    element_rotation = (rotation + 90) % 360
+                if element_rotation:
+                    element = element.rotate(-element_rotation, expand=True)
+                if element.width > content_width:
+                    raise RuntimeError(
+                        "Znak lub element tekstu jest szerszy niż obszar druku taśmy 62 mm. "
+                        "Zmniejsz rozmiar fontu; nie obcinam treści.")
+                elements.append((element, pkey))
 
-        # --- minimalna szerokość obszaru kodu kreskowego ---
         bc_codes = []
         if barcode and ImageWriter:
             if barcode_mode == "zamienny":
@@ -12432,115 +14346,167 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 bc_codes = [kod, zamiennik]
             else:
                 bc_codes = [kod]
-        min_bc_w = 0
-        if bc_codes:
-            min_bc_w = 420 if len(bc_codes) == 1 else 820
-
-        # --- dynamiczna szerokość etykiety z treści (length_mm zignorowane) ---
-        content_w = max(max_text_w, min_bc_w)
-        width = int(content_w + qr_block + margin * 2)
-        width = max(300, width)
-
-        img = Image.new("RGB", (width, height), "white")
-        draw = ImageDraw.Draw(img)
-
-        text_left = margin
-        text_right = width - margin - qr_block
-        text_area_w = max(50, text_right - text_left)
-
-        def _draw_element(txt, by, fnt_sz, bold=True, key=None):
-            dx, dy = _pos(key) if key else (0, 0)
-            if not txt:
-                return by
-            fnt = _label_font(max(8, int(fnt_sz)), bold)
-            txt = str(txt)
-            try:
-                w_px = draw.textlength(txt, font=fnt)
-            except Exception:
-                bb0 = draw.textbbox((0, 0), txt, font=fnt)
-                w_px = bb0[2] - bb0[0]
-            if w_px > text_area_w:  # bezpiecznik — szerokość już dopasowana do treści
-                while txt and draw.textlength(txt + "…", font=fnt) > text_area_w:
-                    txt = txt[:-1]
-                txt += "…"
-                w_px = draw.textlength(txt, font=fnt)
-            bb = draw.textbbox((0, 0), txt, font=fnt)
-            h_px = bb[3] - bb[1]
-            if align == "left":
-                x = text_left + dx
-            elif align == "right":
-                x = text_right - w_px + dx
-            else:
-                x = text_left + (text_area_w - w_px) // 2 + dx
-            draw.text((x, by + dy), txt, fill="black", font=fnt)
-            return by + h_px + max(6, int(h_px * 0.28))
-
-        y = 30
-        is_badge = True
-        for txt, base_sz, bold, pkey in elements:
-            if not txt:
-                continue
-            y = _draw_element(txt, y, _font_px(base_sz, pkey), bold=bold, key=pkey)
-            if is_badge and pkey == "badge":
-                draw.line([(margin, y + 2), (text_right, y + 2)], fill="black", width=3)
-                y += 14
-            is_badge = False
-
-        # --- kod kreskowy (dół etykiety) ---
-        if bc_codes:
-            bdx, bdy = _pos("barcode")
-            b2dx, b2dy = _pos("barcode2")
-            zone_top = min(y + 12, height - 130)
-            zone_bottom = height - 26
+        for idx, code in enumerate(bc_codes):
+            pkey = "barcode" if idx == 0 else "barcode2"
+            max_w = content_width if len(bc_codes) == 1 else (content_width - 20) // 2
+            sc = _scale(pkey)
+            bw = max(40, min(max_w, int(min(max_w, 640) * sc)))
             try:
                 bh_cfg = int(t.get("barcode_h", 0) or 0)
             except Exception:
                 bh_cfg = 0
-            n_bc = len(bc_codes)
-            if n_bc == 1:
-                bc_sc = _scale("barcode")
-                each_w = max(80, min(width - 100, int(min(width - 100, 640) * bc_sc)))
-                each_h = max(60, min(330, zone_bottom - zone_top))
-                if bh_cfg > 0:
-                    each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
-                each_h = max(40, min(int(each_h * bc_sc), zone_bottom - zone_top))
-                self._paste_barcode(img, bc_codes[0],
-                                    ((width - each_w) // 2 + bdx, zone_top + bdy, each_w, each_h))
-            else:
-                total_w = width - 2 * margin
-                each_slot = total_w // 2
-                bc_sc = _scale("barcode")
-                bc2_sc = _scale("barcode2")
-                base_w = min(each_slot - 20, 520)
-                each_h = max(80, min(300, zone_bottom - zone_top))
-                if bh_cfg > 0:
-                    each_h = max(40, min(bh_cfg, zone_bottom - zone_top))
-                for i, c in enumerate(bc_codes):
-                    ddx, ddy = (bdx, bdy) if i == 0 else (b2dx, b2dy)
-                    sc_i = bc_sc if i == 0 else bc2_sc
-                    slot_x = margin + i * each_slot
-                    ew = max(60, min(each_slot - 20, int(base_w * sc_i)))
-                    eh = max(40, min(int(each_h * sc_i), zone_bottom - zone_top))
-                    x0 = slot_x + (each_slot - ew) // 2
-                    self._paste_barcode(img, c, (x0 + ddx, zone_top + ddy, ew, eh))
+            bh = max(40, min(content_width, bh_cfg or 180))
+            bh = max(40, min(content_width, int(bh * sc)))
+            bc_img = Image.new("RGB", (bw, bh), "white")
+            self._paste_barcode(bc_img, code, (0, 0, bw, bh))
+            if rotation:
+                bc_img = bc_img.rotate(-rotation, expand=True)
+            elements.append((bc_img, pkey))
 
-        # --- QR ---
+        show_qr = bool(t.get("show_qr", True)) and qrcode is not None
         if show_qr:
-            qdx, qdy = _pos("qr")
-            qr_sc = _scale("qr")
-            qr_side = int(qr_w * qr_sc)
-            qr_side = max(60, min(width - 80, qr_side))
-            self._paste_qr_on_label(img, kod, loc_txt, zamiennik=zamiennik,
-                                    size=qr_side, ox=qdx, oy=qdy)
-        return img
+            try:
+                qr_side_cfg = int(t.get("qr_size", 0) or 0)
+            except Exception:
+                qr_side_cfg = 0
+            qr_w = qr_side_cfg if qr_side_cfg > 0 else 230
+            qr_w = max(120, min(240, qr_w))
+            qr_side = max(120, min(240, int(qr_w * _scale("qr"))))
+            qr_img = Image.new("RGB", (qr_side + 40, qr_side + 40), "white")
+            self._paste_qr_on_label(qr_img, kod, loc_text, zamiennik=zamiennik,
+                                    size=qr_side, ox=-20, oy=-30)
+            if rotation:
+                qr_img = qr_img.rotate(-rotation, expand=True)
+            elements.append((qr_img, "qr"))
+
+        gap = line_spacing if line_spacing > 0 else 8
+        section_gap = max(20, gap + 12)
+        packed = []
+        row = []
+        row_width = 0
+        row_height = 0
+        y = margin
+        swap_axis = rotation in (90, 270)
+        if rotation == 180:
+            elements.reverse()
+
+        def flush_row(extra_gap=0):
+            nonlocal row, row_width, row_height, y
+            if not row:
+                return
+            if swap_axis:
+                band_h = row_height
+                x = printable_width - margin if rotation == 90 else margin
+                for element, pkey in row:
+                    if rotation == 90:
+                        x -= element.width
+                    dx, dy = _pos(pkey)
+                    if align == "left":
+                        ey = y if rotation == 90 else y + band_h - element.height
+                    elif align == "right":
+                        ey = y + band_h - element.height if rotation == 90 else y
+                    else:
+                        ey = y + (band_h - element.height) // 2
+                    max_x = max(margin, printable_width - margin - element.width)
+                    px = max(margin, min(max_x, x + dx))
+                    py = max(0, ey + dy)
+                    packed.append((element, px, py))
+                    x += -gap if rotation == 90 else element.width + gap
+                y += band_h + gap + extra_gap
+                row = []
+                row_width = 0
+                row_height = 0
+                return
+            if align == "left":
+                x = margin
+            elif align == "right":
+                x = margin + content_width - row_width
+            else:
+                x = margin + (content_width - row_width) // 2
+            for element, pkey in row:
+                dx, dy = _pos(pkey)
+                max_x = max(margin, printable_width - margin - element.width)
+                px = max(margin, min(max_x, x + dx))
+                py = max(0, y + dy)
+                packed.append((element, px, py))
+                x += element.width + gap
+            y += row_height + gap + extra_gap
+            row = []
+            row_width = 0
+            row_height = 0
+
+        previous_pkey = None
+        for element, pkey in elements:
+            extra = section_gap if previous_pkey is not None and pkey != previous_pkey else 0
+            if swap_axis:
+                if row and row_width + element.width > content_width:
+                    flush_row(extra_gap=extra)
+                    extra = 0
+                row.append((element, pkey))
+                row_width += element.width + gap
+                row_height = max(row_height, element.height)
+            else:
+                if row:
+                    flush_row()
+                row.append((element, pkey))
+                row_width = element.width
+                row_height = element.height
+                flush_row(extra_gap=extra)
+            previous_pkey = pkey
+        if row:
+            flush_row()
+        bottom = max((py + element.height for element, _px, py in packed), default=margin)
+        pack_height = max(300, int(math.ceil(bottom + margin)))
+        try:
+            manual_length_mm = float(str(t.get("manual_length_mm", 0) or 0).replace(",", "."))
+        except Exception:
+            manual_length_mm = 0
+        if manual_length_mm > 0:
+            pack_height = max(pack_height, int(math.ceil(manual_length_mm * 300 / 25.4)))
+        if pack_height > LABEL_QL_MAX_HEIGHT_PX:
+            raise RuntimeError(
+                f"Długość etykiety przekracza limit QL-600 ({LABEL_QL_MAX_HEIGHT_PX} px). "
+                "Skróć treść lub ręcznie wpisaną długość.")
+        pack = Image.new("RGB", (printable_width, pack_height), "white")
+        for element, px, py in packed:
+            pack.paste(element, (int(px), int(py)))
+        pack = _postprocess_label_image(pack, t)
+        pack = _pad_label_to_tape(pack, rotation)
+        pack.info["label_content_rotation"] = rotation
+        return pack
+
     def _paste_barcode(self, img, code, box):
         x0, y0, tw, th = box
+        nearest = getattr(Image, "Resampling", Image).NEAREST
         try:
             clean_c = re.sub(r'[^\x20-\x7E]', '', str(code)).strip() or "000000"
-            bc_obj = barcode.get_barcode_class('code128')(clean_c, writer=ImageWriter())
-            bc_img = bc_obj.render({"write_text": False, "module_height": 18.0,
-                                    "quiet_zone": 2.0, "dpi": 300})
-            img.paste(bc_img.resize((int(tw), int(th))), (int(x0), int(y0)))
+            bc_class = barcode.get_barcode_class('code128')
+            bc_img = None
+            fallback = None
+            for module_px in (3, 2):
+                dpi = module_px * 127
+                try:
+                    candidate = bc_class(clean_c, writer=ImageWriter(dpi=dpi)).render({
+                        "write_text": False, "module_width": 0.2,
+                        "module_height": th * 25.4 / dpi, "quiet_zone": 2.0, "dpi": dpi,
+                    }).convert("RGB")
+                except Exception:
+                    continue
+                if candidate.height != th:
+                    candidate = candidate.resize((candidate.width, th), nearest)
+                if fallback is None or candidate.width < fallback.width:
+                    fallback = candidate
+                if candidate.width <= tw:
+                    bc_img = candidate
+                    break
+            if bc_img is None and fallback is not None:
+                bc_img = fallback.resize((tw, th), nearest)
+            if bc_img is None:
+                self.log_error(f"Kod kreskowy etykiety ({code}): nie udalo sie wyrenderowac")
+                return
+            px = x0 + max(0, (tw - bc_img.width) // 2)
+            py = y0 + max(0, (th - bc_img.height) // 2)
+            img.paste(bc_img, (int(px), int(py)))
         except Exception as e:
             self.log_error(f"Kod kreskowy etykiety ({code}): {e}")
 
@@ -12578,18 +14544,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         row_m.pack(fill=tk.X, padx=14, pady=2)
         tb.Label(row_m, text="Treść na etykiecie:").pack(side=tk.LEFT)
         var_mode = tk.StringVar(value="numer")
+        var_manual_length = tk.IntVar(value=(templates[0].get("manual_length_mm", 0) if templates else 0))
         for txt, val in (("Numer części", "numer"), ("Zamiennik", "zamienny"), ("Oba", "oba")):
             tb.Radiobutton(row_m, text=txt, value=val, variable=var_mode).pack(side=tk.LEFT, padx=6)
+        tb.Label(row_m, text="Długość [mm] (0=auto):").pack(side=tk.LEFT, padx=(12, 4))
+        tb.Spinbox(row_m, from_=0, to=1000, increment=5, textvariable=var_manual_length,
+                   width=7).pack(side=tk.LEFT, padx=4)
 
         def on_tmpl(evt=None):
             t = next((x for x in templates if x.get("name") == var_tmpl.get()), None)
             if t:
                 var_mode.set(t.get("number_mode", "numer"))
+                var_manual_length.set(t.get("manual_length_mm", 0) or 0)
         combo_tmpl.bind("<<ComboboxSelected>>", on_tmpl)
         on_tmpl()
 
-        tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Wysokość taśmy stała (62 mm), "
-                            "szerokość etykiety dynamiczna — dopasowana do treści. "
+        tb.Label(win, text=(f"Drukarka: {LABEL_PRINTER_INFO}. Druk bezpośredni — bez okna Windows. "
+                            "Taśma 62 mm; wymiary etykiety są dynamiczne i zależą od treści oraz obrotu. "
                             "Kod kreskowy podąża za wybraną treścią "
                             "(Oba = kod części + mniejszy kod zamiennika). QR zawiera zamiennik."),
                  bootstyle="secondary", wraplength=730, justify=tk.LEFT).pack(anchor="w", padx=14, pady=(2, 4))
@@ -12612,10 +14583,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 t["barcode_mode"] = "zamienny"
             elif mode == "numer":
                 t["barcode_mode"] = "numer"
-            done = 0
+            t["manual_length_mm"] = max(0, _var_int(var_manual_length, 0))
+            images = []
             for idx in lst.curselection() or range(lst.size()):
                 kod, nazwa, _loc = items[idx]
-                clean = kod.replace(" ", "").upper()
+                clean = norm_code(kod)
                 info = self.products_db.get(clean, {})
                 loc_txt = self._format_locations_display(info.get("locations", {}),
                                                          filter_warehouses=[wh])
@@ -12623,21 +14595,19 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                                                template=t, zamiennik=info.get("zamiennik", ""))
                 if img is None:
                     break
+                images.append(img)
                 safe = re.sub(r'[^A-Za-z0-9_-]', '_', kod)
                 out_path = os.path.join(out_dir, f"etykieta_{safe}_{short}.png")
                 img.save(out_path, dpi=(300, 300))
-                try:
-                    win32_print = os.startfile
-                except AttributeError:
-                    win32_print = None
-                if win32_print:
-                    try:
-                        win32_print(out_path, "print")
-                        done += 1
-                    except Exception as e:
-                        self.log_error(f"Etykieta print {kod}: {e}")
-                else:
-                    done += 1
+            if not images:
+                return messagebox.showwarning(
+                    tr("labels.multi"), "Nie wygenerowano etykiet do druku.", parent=win)
+
+            try:
+                done = self.print_label_images_direct(images)
+            except Exception as exc:
+                self.log_error(f"Bezpośredni druk wielu etykiet: {exc}")
+                return messagebox.showerror("Bezpośredni druk", str(exc), parent=win)
             self.show_toast(tr("labels.multi"), tr("labels.done", n=done))
             win.destroy()
 
@@ -12755,6 +14725,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             "show_location": tk.BooleanVar(value=True), "show_qr": tk.BooleanVar(value=True),
             "badge_text": tk.StringVar(),
             "text_align": tk.StringVar(value="center"),
+            "content_rotation": tk.IntVar(value=0),
+            "center_h": tk.BooleanVar(value=False),
+            "center_v": tk.BooleanVar(value=False),
+            "line_spacing": tk.IntVar(value=0),
+            "manual_length_mm": tk.IntVar(value=0),
             "barcode_h": tk.IntVar(value=0), "qr_size": tk.IntVar(value=0),
         }
         for _k in ("badge", "part", "zam", "name", "loc", "barcode", "barcode2", "qr"):
@@ -12779,6 +14754,17 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             vars_["show_qr"].set(bool(t.get("show_qr", True)))
             vars_["badge_text"].set(t.get("badge_text", "") or "")
             vars_["text_align"].set(t.get("text_align", "center"))
+            vars_["content_rotation"].set(_label_content_rotation(t.get("content_rotation", 0)))
+            vars_["center_h"].set(bool(t.get("center_h", False)))
+            vars_["center_v"].set(bool(t.get("center_v", False)))
+            try:
+                vars_["line_spacing"].set(max(0, int(float(t.get("line_spacing", 0) or 0))))
+            except Exception:
+                vars_["line_spacing"].set(0)
+            try:
+                vars_["manual_length_mm"].set(max(0, int(float(t.get("manual_length_mm", 0) or 0))))
+            except Exception:
+                vars_["manual_length_mm"].set(0)
             try:
                 vars_["barcode_h"].set(int(float(t.get("barcode_h", 0) or 0)))
                 vars_["qr_size"].set(int(float(t.get("qr_size", 0) or 0)))
@@ -12814,6 +14800,11 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 "show_qr": vars_["show_qr"].get(),
                 "badge_text": vars_["badge_text"].get().strip(),
                 "text_align": vars_["text_align"].get(),
+                "content_rotation": _label_content_rotation(vars_["content_rotation"].get()),
+                "center_h": bool(vars_["center_h"].get()),
+                "center_v": bool(vars_["center_v"].get()),
+                "line_spacing": max(0, min(500, _var_int(vars_["line_spacing"], 0))),
+                "manual_length_mm": max(0, min(1000, _var_int(vars_["manual_length_mm"], 0))),
                 "barcode_h": max(0, min(400, _var_int(vars_["barcode_h"], 0))),
                 "qr_size": max(0, min(400, _var_int(vars_["qr_size"], 0))),
                 "pos": {k: [max(-250, min(250, _var_int(vars_[f"pos_{k}_x"], 0))),
@@ -12831,8 +14822,8 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             widget.grid(row=r, column=1, sticky="w", padx=4, pady=2)
 
         grid_row(0, "Nazwa szablonu:", tb.Entry(f, textvariable=vars_["name"], width=28))
-        tb.Label(f, text="Szerokość etykiety jest dynamiczna — dopasowuje się do treści.\n"
-                         "Wysokość stała: taśma 62 mm (696 px).",
+        tb.Label(f, text="Wymiary etykiety zależą od treści i obrotu.\n"
+                         "Taśma 62 mm; długość jest dynamiczna, bez dopasowywania obrazu.",
                  bootstyle="info", wraplength=440, justify=tk.LEFT).grid(row=1, column=0, columnspan=2,
                                                                          sticky="w", padx=4, pady=2)
         grid_row(2, "Font nagłówka (magazyn/napis):", tb.Spinbox(f, from_=16, to=110,
@@ -12860,10 +14851,23 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         for txt, val in (("Do lewej", "left"), ("Do środka", "center"), ("Do prawej", "right")):
             tb.Radiobutton(row9, text=txt, value=val, variable=vars_["text_align"]).pack(side=tk.LEFT, padx=4)
         grid_row(9, "Wyrównanie tekstu:", row9)
-        grid_row(10, "Wysokość kodu kresk. [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
+        grid_row(10, "Obrót treści [°]:", tb.Combobox(
+            f, textvariable=vars_["content_rotation"], values=[0, 90, 180, 270],
+            state="readonly", width=8))
+        grid_row(11, "Odstęp między wierszami [px] (0 = auto):", tb.Spinbox(
+            f, from_=0, to=500, increment=5, textvariable=vars_["line_spacing"], width=8))
+        center_row = tb.Frame(f)
+        tb.Checkbutton(center_row, text="Wyśrodkuj w poziomie",
+                       variable=vars_["center_h"]).pack(side=tk.LEFT, padx=4)
+        tb.Checkbutton(center_row, text="Wyśrodkuj w pionie",
+                       variable=vars_["center_v"]).pack(side=tk.LEFT, padx=4)
+        grid_row(12, "Wyśrodkowanie treści:", center_row)
+        grid_row(13, "Wysokość kodu kresk. [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
                                                                           textvariable=vars_["barcode_h"], width=8))
-        grid_row(11, "Rozmiar QR [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
+        grid_row(14, "Rozmiar QR [px] (0 = auto):", tb.Spinbox(f, from_=0, to=400, increment=10,
                                                                 textvariable=vars_["qr_size"], width=8))
+        grid_row(15, "Minimalna długość [mm] (0 = auto):", tb.Spinbox(
+            f, from_=0, to=1000, increment=5, textvariable=vars_["manual_length_mm"], width=8))
 
         pos_frame = tb.Labelframe(ed_inner, text=" Przesuwanie elementów (px: X = w bok, Y = w dół) ", padding=6)
         pos_frame.pack(fill=tk.X, pady=(6, 0))
@@ -12897,15 +14901,15 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                   command=reset_scales, bootstyle="secondary-outline").grid(row=len(elems) + 1, column=3,
                                                                             sticky="we", pady=4)
 
-        prev_frame = tb.Labelframe(vpan, text=" Podgląd (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
+        prev_frame = tb.Labelframe(vpan, text=" Podgląd wydruku (dane przykładowe: PRT-001, zamiennik ALT-777) ", padding=6)
         vpan.add(prev_frame, weight=2)
         prev_lbl = tb.Label(prev_frame, text="(brak podglądu)", anchor="center")
         prev_lbl.pack(fill=tk.BOTH, expand=True)
         self._lbl_preview_photo = None
 
         def render_preview():
-            t = current_edited()
             try:
+                t = current_edited()
                 img = self._render_label_image("PRT-001", "Część testowa — łożysko 6204", "STOK",
                                                "R2-04 | PÓŁKA 3", template=t, zamiennik="ALT-777")
                 if img is None:
@@ -12950,14 +14954,18 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
                 pass
 
         def on_select(evt=None):
-            sel = lb.curselection()
-            if not sel:
-                return
-            t = templates[sel[0]]
-            cur["name"] = None
-            load_editor(t)
-            cur["name"] = t.get("name")
-            render_preview()
+            try:
+                sel = lb.curselection()
+                if not sel:
+                    return
+                t = templates[sel[0]]
+                cur["name"] = None
+                load_editor(t)
+                cur["name"] = t.get("name")
+                render_preview()
+            except Exception as exc:
+                self.log_error(f"Kreator etykiet (wybór szablonu): {exc}")
+                messagebox.showerror("Szablony", f"Nie udało się otworzyć szablonu:\n{exc}", parent=win)
         lb.bind("<<ListboxSelect>>", on_select)
 
         def new_template():
@@ -12987,38 +14995,44 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             on_select()
 
         def save_all():
-            if cur["name"] is not None:
-                edited = current_edited()
-                for i, t in enumerate(templates):
-                    if t.get("name") == cur["name"]:
-                        templates[i] = edited
-                        break
-            names = [t.get("name", "") for t in templates]
-            if len(set(names)) != len(names):
-                return messagebox.showerror("Szablony", "Nazwy szablonów muszą być unikalne.")
-            self.save_label_templates(templates, reason="zapis kreatora szablonów etykiet")
-            refresh_listbox(cur["name"])
-            messagebox.showinfo("Szablony", f"Zapisano {len(templates)} szablonów.\n"
-                                            "Dane trafiły do USTAWIENIA — będą widoczne na każdym stanowisku.")
+            try:
+                if cur["name"] is not None:
+                    edited = current_edited()
+                    for i, t in enumerate(templates):
+                        if t.get("name") == cur["name"]:
+                            templates[i] = edited
+                            break
+                names = [t.get("name", "") for t in templates]
+                if len(set(names)) != len(names):
+                    return messagebox.showerror("Szablony", "Nazwy szablonów muszą być unikalne.")
+                self.save_label_templates(templates, reason="zapis kreatora szablonów etykiet")
+                refresh_listbox(cur["name"])
+                messagebox.showinfo("Szablony", f"Zapisano {len(templates)} szablonów.\n"
+                                                "Dane trafiły do USTAWIENIA — będą widoczne na każdym stanowisku.")
+            except Exception as exc:
+                self.log_error(f"Kreator etykiet (zapis): {exc}")
+                messagebox.showerror("Szablony", f"Nie udało się zapisać szablonów:\n{exc}", parent=win)
 
         def print_sample():
-            t = current_edited()
-            out_dir = os.path.join(os.getcwd(), "etykiety")
-            os.makedirs(out_dir, exist_ok=True)
-            img = self._render_label_image("PRT-001", "Część testowa — łożysko 6204", "STOK",
-                                           "R2-04 | PÓŁKA 3", template=t, zamiennik="ALT-777")
-            if img is None:
-                return messagebox.showinfo("Wydruk próbny", "Silnik graficzny niedostępny (brak Pillow).")
-            path = os.path.join(out_dir, "etykieta_probna.png")
-            img.save(path, dpi=(300, 300))
+            path = os.path.join(os.getcwd(), "etykiety", "etykieta_probna.png")
             try:
-                os.startfile(path, "print")
-            except Exception:
-                try:
-                    os.startfile(path)
-                except Exception as e:
-                    self.log_error(f"Wydruk próbny etykiety: {e}")
-            self.log_operation("ETYKIETA_PROBNA", f"szablon: {t.get('name', '')}")
+                t = current_edited()
+                out_dir = os.path.dirname(path)
+                os.makedirs(out_dir, exist_ok=True)
+                img = self._render_label_image("PRT-001", "Część testowa — łożysko 6204", "STOK",
+                                               "R2-04 | PÓŁKA 3", template=t, zamiennik="ALT-777")
+                if img is None:
+                    return messagebox.showinfo("Wydruk próbny", "Silnik graficzny niedostępny (brak Pillow).")
+                img.save(path, dpi=(300, 300))
+                self.print_label_images_direct([img])
+            except Exception as exc:
+                self.log_error(f"Wydruk próbny etykiety: {exc}")
+                messagebox.showerror(
+                    "Wydruk próbny",
+                    f"Nie udało się przygotować lub wysłać etykiety:\n{exc}\n\nPNG: {path}",
+                    parent=win)
+            else:
+                self.log_operation("ETYKIETA_PROBNA", f"szablon: {t.get('name', '')}")
 
         btns = tb.Frame(left)
         btns.pack(fill=tk.X, pady=4)
@@ -13054,7 +15068,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         for line in raw.splitlines():
             token = line.strip().split("|")[0].strip().split(";")[0].strip()
             if token:
-                codes.append(token.replace(" ", "").upper())
+                codes.append(norm_code(token))
         codes = [c for c in codes if c]
         if not codes:
             return messagebox.showwarning(tr("clipval.title"), tr("clipval.empty"), parent=self)
@@ -13101,10 +15115,10 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
         sel = self.tree_stan.selection()
         code = ""
         if sel:
-            code = str(self.tree_stan.item(sel[0], "values")[0]).strip().replace(" ", "").upper()
+            code = norm_code(self.tree_stan.item(sel[0], "values")[0])
         else:
             code = (simpledialog.askstring(tr("pricehist.title"), tr("pricehist.prompt"), parent=self) or "").strip()
-            code = code.replace(" ", "").upper()
+            code = norm_code(code)
         if not code:
             return
 
@@ -13113,7 +15127,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
             try:
                 if self.ws_hist_wyc:
                     for r in self.gw.get_all_values(self.ws_hist_wyc)[1:]:
-                        if len(r) > 2 and str(r[1]).replace(" ", "").upper() == code:
+                        if len(r) > 2 and norm_code(r[1]) == code:
                             hist.append(r)
             except Exception as e:
                 self.log_error(f"Historia cen: {e}")
@@ -13291,7 +15305,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
     def resolve_barcode(self, raw_sel):
         """Zwraca (kod_główny, kod_czysty, part_info). Rozpoznaje też kody zamienne."""
         raw = str(raw_sel or "").split("|")[0].strip()
-        clean = raw.replace(" ", "").upper()
+        clean = norm_code(raw)
         info = self.products_db.get(clean)
         if info is None and clean in self.alt_barcode_map:
             primary = self.alt_barcode_map[clean]
@@ -13329,7 +15343,7 @@ class ZintegrowanySystemMagazynowyApp(tb.Window):
 
         def _save():
             new_val = var_alt.get().strip()
-            alts = [a.strip().replace(" ", "").upper() for a in new_val.split(",") if a.strip()]
+            alts = [norm_code(a) for a in new_val.split(",") if a.strip()]
             alts = [a for a in alts if a != code]
             info["alts"] = alts
             self._rebuild_alt_map()
@@ -14173,6 +16187,7 @@ class FGazPanel:
         self.sync_enabled = True
         self.last_sync_status = "Oczekiwanie..."
         self._sync_lock = threading.Lock()
+        self._periodic_sync_job = None
 
         self.init_database()
         self.seed_database()
@@ -14439,14 +16454,17 @@ class FGazPanel:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _schedule_periodic_sync(self):
+        self._periodic_sync_job = None
         if self.app.closing or getattr(self.parent, "closing", False):
             return
         if self.sync_enabled:
             self.trigger_background_sync()
         try:
-            self.parent.after(self.AUTO_SYNC_MS, self._schedule_periodic_sync)
+            if not self.app.closing and not getattr(self.parent, "closing", False):
+                self._periodic_sync_job = self.parent.after(
+                    self.AUTO_SYNC_MS, self._schedule_periodic_sync)
         except Exception:
-            pass  # okno zniszczone — koniec harmonogramu
+            self._periodic_sync_job = None
 
     # ------------------------------------------------------------- UI
     def _build_ui(self):

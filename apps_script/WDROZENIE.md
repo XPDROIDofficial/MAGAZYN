@@ -88,3 +88,19 @@ Oczekiwane odpowiedzi:
 - Przesunięcie zapisuje dwie delty przed jednym zapisem wiersza i jeden wpis historii.
 - KOREKTA zapisuje jeden wpis z powodem; nie tworzy drugiego wpisu w Pythonie.
 - `NIEWPISANE` może mieć pustą listę `changes`, ale dokument i historia nadal są zapisywane.
+
+## 8. Zgodność pól `history_row` i `history_col`
+`AppsScriptClient` wysyła w akcji `apply` również:
+- `history_row` — dokładnie 9 wartości zgodnych z `HISTORIA_OPERACJI`;
+- `history_col` — numer kolumny stanu w `Arkusz1`; skrypt wpisuje wynik do komórki 8 (`Stan po operacji`) wiersza historii.
+
+Przykład fragmentu żądania:
+
+```json
+{
+  "history_row": ["2026-01-01 10:00", "WYDANIE", "WYD-1", "PRT123", "Test", "ILOŚĆ_STOK", "-1", "-", "operator"],
+  "history_col": 3
+}
+```
+
+Nieprawidłowy `history_col` zwraca `BADNA_KOLUMNA`, a nieprawidłowy `history_row` zwraca `BADNA_HISTORIA`. Walidacja odbywa się przed zapisem stanu. `STAN_ZMIENIONY` chroni przed nadpisaniem zmiany wykonanej między próbami.

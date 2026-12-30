@@ -77,7 +77,7 @@ def test_fifo_single_sender_and_retry():
     names = [
         "_queue_op_id", "_queue_offline", "_dequeue_op", "_run_cloud_op",
         "sync_offline_data", "_ensure_cloud_sender", "_cloud_sender_loop",
-        "_sync_offline_data_locked",
+        "_sync_offline_data_locked", "_is_permanent_operation_error", "_store_conflict",
     ]
     cls = app_methods(names, {
         "_DB_LOCK": DB_LOCK,
@@ -522,6 +522,216 @@ def test_background_refresh_skips_unchanged_ui():
     assert d.finished == [True, False], d.finished
 
 
+def make_queue_dummy():
+    cls = app_methods([
+        "_sync_offline_data_locked", "_queue_op_id", "_dequeue_op",
+        "_is_permanent_operation_error", "_store_conflict",
+    ], {
+        "_DB_LOCK": DB_LOCK,
+        "save_local_db": save_stub,
+        "CloudConflict": CloudConflict,
+        "datetime": datetime,
+        "random": random,
+    })
+    d = cls()
+    d.db = {"offline_queue": [], "conflicts": []}
+    d.closing = False
+    d._cloud_callbacks = {}
+    d.gsheets_lock = threading.RLock()
+    d.ws_log_data = None
+    d.ws_historia = None
+    d.ws_rezerwacje = None
+    d.gw = SimpleNamespace(flush_batches=lambda: [])
+    d._handle_unsent_buffers = lambda rows: None
+    d._update_offline_queue_label = lambda: None
+    d._post_sync_consistency_check = lambda: None
+    d._ui_after = lambda delay, fn: fn()
+    d.log_error = lambda message: None
+    d.show_toast = lambda *args, **kwargs: None
+    d._as_enabled = lambda: False
+    return d
+
+
+def test_permanent_error_does_not_block_but_network_error_does():
+    d = make_queue_dummy()
+    calls = []
+    bad = {"type": "TEST_BAD", "op_id": "BAD"}
+    good = {"type": "TEST_GOOD", "op_id": "GOOD"}
+    d.db["offline_queue"] = [bad, good]
+    d._cloud_callbacks["BAD"] = {"apply_fn": lambda op: (_ for _ in ()).throw(RuntimeError("Nie znaleziono części 'X'"))}
+    d._cloud_callbacks["GOOD"] = {"apply_fn": lambda op: calls.append("good") or True}
+    d._sync_offline_data_locked()
+    assert calls == ["good"]
+    assert d.db["offline_queue"] == []
+    assert len(d.db["conflicts"]) == 1
+
+    d = make_queue_dummy()
+    calls = []
+    bad = {"type": "TEST_BAD", "op_id": "BAD"}
+    good = {"type": "TEST_GOOD", "op_id": "GOOD"}
+    d.db["offline_queue"] = [bad, good]
+    d._cloud_callbacks["BAD"] = {"apply_fn": lambda op: (_ for _ in ()).throw(RuntimeError("network unreachable"))}
+    d._cloud_callbacks["GOOD"] = {"apply_fn": lambda op: calls.append("good") or True}
+    d._sync_offline_data_locked()
+    assert calls == []
+    assert [op["op_id"] for op in d.db["offline_queue"]] == ["BAD", "GOOD"]
+    assert d.db["conflicts"] == []
+
+
+def test_remanent_uses_stock_at_item_scan():
+    cls = app_methods(["_capture_remanent_item_baseline", "_apply_cloud_remanent"], {
+        "_DB_LOCK": DB_LOCK,
+        "save_local_db": save_stub,
+        "datetime": datetime,
+        "norm_code": lambda value: str(value or "").strip().upper().replace(" ", ""),
+        "WAREHOUSES": {"ILOŚĆ_STOK": {"sheet_col": 3}},
+        "sqlite_insert_history": lambda row: None,
+        "CloudConflict": CloudConflict,
+    })
+
+    class GW:
+        def __init__(self):
+            self.rows = [["KOD", "NAZWA", "STOK"], ["X", "Część", "8"]]
+            self.batch_calls = []
+
+        def get_all_values(self, ws):
+            return copy.deepcopy(self.rows)
+
+        def update_ranges(self, ws, batch_data, value_input_option="USER_ENTERED"):
+            self.batch_calls.append(batch_data)
+
+        def append_rows(self, ws, rows):
+            return None
+
+        def append_row(self, ws, row):
+            return None
+
+    d = cls()
+    d.gsheets_lock = threading.RLock()
+    d.ws_arkusz1 = FakeWS("Arkusz1")
+    d.ws_log_data = FakeWS("log_data")
+    d.ws_historia = FakeWS("HISTORIA_OPERACJI")
+    d.ws_hist_rem = FakeWS("HISTORIA_REMANENTÓW")
+    d.gw = GW()
+    d.products_db = {"X": {"stocks": {"ILOŚĆ_STOK": 8}}}
+    d.remanent_baseline = {}
+    d.get_safe_int = lambda value: int(value or 0)
+    d.gspread_a1 = lambda col, row: f"R{row}C{col}"
+    d._save_cloud_progress = lambda op: None
+    d.get_operator_signature = lambda: "test"
+    d._record_conflict = lambda *args: (_ for _ in ()).throw(CloudConflict(args))
+
+    d._capture_remanent_item_baseline("X", "ILOŚĆ_STOK")
+    assert d.remanent_baseline["X"]["ILOŚĆ_STOK"] == 8
+    op = {
+        "type": "REMANENT", "session_id": "REM-TEXT", "warehouses": ["ILOŚĆ_STOK"],
+        "mode": "full", "scans": {"ILOŚĆ_STOK": {"X": 8}},
+        "baseline": d.remanent_baseline,
+        "session_baseline": {"X": {"ILOŚĆ_STOK": 10}},
+    }
+    assert d._apply_cloud_remanent(op) is True
+    assert d.gw.rows[1][2] == "8"
+    assert d.gw.batch_calls == []
+
+
+def test_undo_waits_for_in_flight_operation():
+    cls = app_methods(["undo_last_operation"], {
+        "_DB_LOCK": DB_LOCK,
+        "save_local_db": save_stub,
+        "messagebox": SimpleNamespace(askyesno=lambda *args, **kwargs: True),
+        "threading": SimpleNamespace(Thread=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("nie wolno uruchamiać wątku")),),
+    })
+    d = cls()
+    op = {"type": "PRZYJECIE", "op_id": "OP-FLIGHT", "issue_data": ["DOC-1"], "_cloud": {"sending": True}}
+    other = {"type": "TEST", "op_id": "OTHER"}
+    d.undo_stack = [{"type": "PRZYJECIE", "op": op, "code": "X", "local": {"ILOŚĆ_STOK": 5}}]
+    d.db = {"offline_queue": [op, other]}
+    d.products_db = {"X": {"stocks": {"ILOŚĆ_STOK": 9}}}
+    d.is_online = True
+    d._require_perm = lambda *args: True
+    d._queue_op_id = lambda value: value.setdefault("op_id", "OP-UNDO-NEW")
+    d.sync_offline_data = lambda: None
+    d.show_toast = lambda *args, **kwargs: None
+    d.refresh_stan_magazynowy = lambda: None
+    d.undo_last_operation()
+    assert d.db["offline_queue"][0] is op
+    assert not op.get("_cancelled")
+    assert d.db["offline_queue"][1]["cloud"] is True
+    assert d.db["offline_queue"][1]["type"] == "UNDO"
+
+
+def test_cloud_undo_runs_after_operation_result():
+    cls = app_methods(["_apply_offline_undo", "_revert_cloud_operation"], {
+        "_DB_LOCK": DB_LOCK,
+        "save_local_db": save_stub,
+        "datetime": datetime,
+    })
+    d = cls()
+    d.gsheets_lock = threading.RLock()
+    d.ws_przyjecia = FakeWS("PRZYJĘCIA")
+    d.ws_arkusz1 = FakeWS("Arkusz1")
+    d.products_db = {"X": {"stocks": {"ILOŚĆ_STOK": 9}}}
+    d._sheet_has_doc = lambda ws, doc_id: True
+    d._delete_row_by_first_cell = lambda ws, doc_id: None
+    d.record_historia_operacji = lambda *args: None
+    d._ui_after = lambda delay, fn: fn()
+    d.start_refresh_data = lambda: None
+    d.refresh_stan_magazynowy = lambda: None
+    d.show_toast = lambda *args, **kwargs: None
+    d.log_error = lambda message: None
+    d.get_safe_int = lambda value: int(value or 0)
+    updates = []
+    d.gw = SimpleNamespace(
+        cell=lambda ws, row, col: SimpleNamespace(value=7),
+        update_cell=lambda ws, row, col, value: updates.append((row, col, value)),
+    )
+    entry = {
+        "type": "PRZYJECIE", "code": "X", "local": {"ILOŚĆ_STOK": 5},
+        "op": {
+            "type": "PRZYJECIE", "op_id": "OP-1", "issue_data": ["DOC-1"],
+            "row_idx": 2, "col_idx": 3, "qty": 2, "_cloud": {"stock": True, "done": True},
+        },
+    }
+    d._apply_offline_undo({"type": "UNDO", "cloud": True, "entry": entry})
+    assert updates == [(2, 3, 5)]
+    assert d.products_db["X"]["stocks"] == {"ILOŚĆ_STOK": 5}
+
+
+def test_tree_rows_keep_stable_iid_and_selection():
+    cls = app_methods(["_sync_tree_rows"], {"tk": SimpleNamespace(END="end")})
+
+    class Tree:
+        def __init__(self):
+            self.rows = {}
+            self.selected = ("X",)
+            self.insert_count = 0
+
+        def get_children(self):
+            return list(self.rows)
+
+        def insert(self, parent, index, iid, values, tags):
+            self.insert_count += 1
+            self.rows[iid] = {"values": values, "tags": tags}
+
+        def item(self, iid, values, tags):
+            self.rows[iid] = {"values": values, "tags": tags}
+
+        def delete(self, iid):
+            self.rows.pop(iid, None)
+            self.selected = tuple(x for x in self.selected if x != iid)
+
+        def selection(self):
+            return self.selected
+
+    d = cls()
+    tree = Tree()
+    d._sync_tree_rows(tree, [("X", ("X", 1), ("ok",)), ("Y", ("Y", 1), ())])
+    d._sync_tree_rows(tree, [("X", ("X", 2), ("ok",)), ("Y", ("Y", 1), ())])
+    assert tree.insert_count == 2
+    assert tree.selection() == ("X",)
+    assert tree.rows["X"]["values"] == ("X", 2)
+
+
 def run():
     tests = [
         test_fifo_single_sender_and_retry,
@@ -532,6 +742,11 @@ def run():
         test_remanent_retry_does_not_apply_delta_twice,
         test_batch_read_uses_one_spreadsheet_call,
         test_background_refresh_skips_unchanged_ui,
+        test_permanent_error_does_not_block_but_network_error_does,
+        test_remanent_uses_stock_at_item_scan,
+        test_undo_waits_for_in_flight_operation,
+        test_cloud_undo_runs_after_operation_result,
+        test_tree_rows_keep_stable_iid_and_selection,
     ]
     for test in tests:
         test()

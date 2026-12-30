@@ -252,6 +252,13 @@ function actionApply_(payload) {
       if (!docSheet) return { ok: false, error: 'BRAK_ARKUSZA_DOKUMENTU: ' + payload.doc_sheet };
     }
     var histSheet = historySheet_(ss);
+    var historyCol = payload.history_col ? parseInt(payload.history_col, 10) : 0;
+    if (payload.history_col && (!historyCol || historyCol < 1)) {
+      return { ok: false, error: 'BADNA_KOLUMNA', col: payload.history_col };
+    }
+    if (payload.history_row && (!Array.isArray(payload.history_row) || payload.history_row.length !== 9)) {
+      return { ok: false, error: 'BADNA_HISTORIA' };
+    }
     var stockWriteNeeded = false;
     for (var afterKey in after) {
       var afterCol = parseInt(afterKey, 10);
@@ -285,8 +292,8 @@ function actionApply_(payload) {
     }
     if (payload.history_row) {
       var historyRow = payload.history_row.slice();
-      if (payload.history_col && after[payload.history_col] !== undefined) {
-        historyRow[7] = String(after[payload.history_col]);
+      if (historyCol && after[historyCol] !== undefined) {
+        historyRow[7] = String(after[historyCol]);
       }
       appendRowOnce_(histSheet, historyRow);
     }
